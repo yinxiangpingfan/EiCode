@@ -27,7 +27,7 @@ status: draft
 
 - **三家均支持思考展示**(需求):anthropic 原生 thinking 文本;responses 官方仅返回思考摘要(summary);openaichat 按事实标准 `delta.reasoning_content` 展示,内容有无取决于后端模型(OpenAI 自家旧协议不回思考)。
 - **anthropic**:messages 数组 `{role, content:[{type:"text",text}]}`;SSE:`message_start`(input usage)→ `content_block_start/delta`(`thinking_delta`/`text_delta`)→ `message_delta`(output usage、stop_reason)→ `message_stop`;`ping` 忽略,`error` 事件转 Error。thinking 开启时 body 带 `thinking:{type:"enabled",budget_tokens}`,且 `max_tokens > budget_tokens`。
-- **openaichat**:messages `{role, content}` 纯文本;`stream_options:{include_usage:true}`;`delta.reasoning_content`→ThinkingDelta、`delta.content`→TextDelta;末 chunk `usage` 汇总;thinking 请求侧无可标准化的开关,内容到达即展示。
+- **openaichat**:messages `{role, content}` 纯文本;`stream_options:{include_usage:true}`;`delta.reasoning_content`→ThinkingDelta、`delta.content`→TextDelta;末 chunk `usage` 汇总。DeepSeek V4.1 官方在 body 提供 `thinking:{type:enabled|disabled}` 开关且默认开启——EiCode 不发送该字段(OpenAI 官方端点会拒未知字段),思考内容到达即展示;末来若需关闭思考再引入 provider 专属参数表。
 - **openairesponses**:input 为 message items;thinking 开启时 `reasoning:{effort, summary:"auto"}`(budget 折算:<4096→low、<16384→medium、其余 high)、`store:false`;SSE:`response.reasoning_summary_text.delta`→ThinkingDelta、`response.output_text.delta`→TextDelta、`response.completed` 取 usage;其余事件类型忽略但记入开发日志。
 
 ## 测试
