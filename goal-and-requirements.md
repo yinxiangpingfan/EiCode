@@ -1,0 +1,53 @@
+---
+id: eicode
+type: goal-and-requirements
+title: EiCode — AI 辅助编程助手
+status: active
+---
+
+# EiCode — AI 辅助编程助手
+
+> 终端里的 AI 编程助手:打开即聊,多协议可切换,流式输出。
+
+## Overview
+
+EiCode 是一个类 Claude Code 的终端 AI 编程助手,用 Go 开发。当前阶段是最小可用形态:纯对话 TUI——启动后进入交互界面,输入问题,EiCode 调用大模型 API,把回复以 SSE 流式打到界面上,并支持多轮会话。通过 YAML 配置在 Anthropic 协议、OpenAI 旧版(Chat Completions)与新版(Responses)协议之间切换。
+
+## Problem
+
+开发者本人需要在终端里直接向各家大模型提问。现有 CLI 助手通常绑定单一生态(Claude Code 绑 Anthropic,Codex 绑 OpenAI),换模型/换协议就得换工具;调试不同协议、对比不同模型时缺少一个轻量、后端可切换的终端客户端。
+
+## Capabilities
+
+最小可用首版必须做到:
+
+1. **交互式 TUI 对话**:启动即进入全屏 TUI(中文界面文案);多行输入问题,Enter 发送;回复流式渲染;上下文多轮累积。
+2. **思考过程展示**:模型 reasoning / extended thinking 以暗色样式流式显示;正文开始后折叠为一行摘要(如「✻ 思考了 Ns」),可再展开查看。
+3. **多协议 Provider 层**:统一 Provider 接口,首批实现 anthropic、openai-chat-completions(旧)、openai-responses(新)三种协议;流式一律走 SSE;新增后端只需实现该接口。
+4. **YAML 配置**:配置文件声明协议类型、model、base_url、api_key;改配置文件即可切换 Provider。
+5. **会话持久化与使用记录**:多轮会话落盘保存(每轮追加的 JSONL,会话一个文件);每轮附带使用元数据(时间戳、model、tokens 输入/输出、耗时),会话文件即使用记录的源头;重启后可查看、可继续上次会话。
+6. **双通道日志**:
+   - 开发日志——详细调试信息(SSE 原始事件、HTTP 请求/响应摘要、协议适配细节),分级控制、默认低级别,写入独立日志文件;
+   - 使用日志——常规运行记录(会话开始/结束、每轮请求耗时与用量、错误摘要),默认开启;
+   - TUI 模式下均写文件,不污染终端界面。
+
+## Non-Goals
+
+- 不做 tool use / agent 能力(工具调用、文件读写代理、自动执行)——明确排除,后续再说。
+- 不做非流式(整体生成完再返回)的请求方式。
+
+## Tech Notes
+
+- 语言:Go。
+- TUI 框架:`github.com/grindlemire/go-tui`(声明式 GSX 模板 + 响应式状态)。
+- 流式:各协议 SSE 事件在 Provider 层归一化为统一内部事件流(思考增量 / 正文增量 / 完成 / 错误)。
+- 配置:YAML,单个配置文件,位置未确认(暂定 `~/.eicode/config.yaml`)。
+- 会话存储:本地 JSONL,每会话一个文件,按项目分目录,每轮带使用元数据;参照 Claude Code(`~/.claude/projects/…jsonl`)与 Codex(`~/.codex/sessions/…/rollout-*.jsonl`)的先例,会话文件即使用记录。
+- 日志:双通道均写文件;开发日志级别/开关由配置或环境变量控制(参照 Codex `~/.codex/log/codex-tui.log` 的分级方式)。
+
+## Success Conditions
+
+- 配置任一协议的 model/base_url/api_key 后,TUI 里提问能流式看到思考(如有)与正文回复,连续多轮上下文正确。
+- 三种协议间仅改 YAML 即可切换,无需改代码。
+- 重启后能看到并继续上次会话。
+- 出问题时能从开发日志还原一次请求的全过程。

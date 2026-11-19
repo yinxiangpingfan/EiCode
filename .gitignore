@@ -1,0 +1,6 @@
+# 二进制与本地产物
+/eicode
+*.out
+# 环境与编辑器
+.env
+.DS_Store
