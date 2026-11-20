@@ -12,7 +12,7 @@ status: draft
 
 ## 边界
 
-- 拥有:统一接口、事件/消息模型、SSE 解析器、三个适配器(anthropic、openaichat、openairesponses)。
+- 拥有:统一接口、事件/消息模型(含 ToolUse/ToolResult/ToolDef)、SSE 解析器、三个适配器(anthropic、openaichat、openairesponses)。
 - 依赖:config(仅类型:base_url/api_key/model/thinking)、logx(开发日志记 HTTP 与原始 SSE)。
 - 不做:会话持久化、UI、重试策略(错误以 Error 事件上抛;网络错误不静默重试)。
 
@@ -20,16 +20,19 @@ status: draft
 
 - 事件序列保证:`(ThinkingDelta|TextDelta)* → Done(附 Usage 与聚合的助手 Message)`,或任意时刻一个 `Error` 后 channel 关闭;channel 必关。
 - `Stream` 返回的 error 仅指请求未能建立(网络/构造失败);流中错误走 Error 事件。
-- 上下文重建只送 `Text` 块;Thinking 块不入历史(架构决策)。
+- **工具调用在适配器内聚合**:参数 JSON 碎片(input_json_delta / delta.tool_calls / function_call_arguments.delta)按 id/index 拼接,拼完随 Done 的 Message 以 ToolUse 块交付;不新增事件种类。
+- **上下文重建按思考块三段式政策**(架构决策,源码级对齐 pi):anthropic 带签名 thinking 全量回传、无签名降级文本块、redacted_thinking 原样(Signature 载 data);openaichat 剔除思考文本,DeepSeek 端点(base_url 含 deepseek)工具轮 assistant 消息补 `reasoning_content:""`;openairesponses 剔除明文思考,thinking 块 Signature 存 encrypted reasoning item JSON,回传剥 `rs_` id、无 encrypted_content 且 summary 无文本的跳过。
+- ToolResult 以 user 消息块表示;openaichat 转为 role:"tool" 消息(紧跟 assistant tool_calls),openairesponses 转 function_call_output item。
+- `ToolResult.Diff` 仅供本地展示，协议适配器不发送此字段；模型收到的仍是 `Content`。
 - 请求带 60s 空闲超时与 ctx 取消;用户中断(TUI 退出)必须能中止底层 HTTP。
 
 ## 适配器映射(实现时的权威参照)
 
 - **三家均支持思考展示**(需求):anthropic 原生 thinking 文本;responses 官方仅返回思考摘要(summary);openaichat 按事实标准 `delta.reasoning_content` 展示,内容有无取决于后端模型(OpenAI 自家旧协议不回思考)。
-- **anthropic**:messages 数组 `{role, content:[{type:"text",text}]}`;SSE:`message_start`(input usage)→ `content_block_start/delta`(`thinking_delta`/`text_delta`)→ `message_delta`(output usage、stop_reason)→ `message_stop`;`ping` 忽略,`error` 事件转 Error。thinking 开启时 body 带 `thinking:{type:"enabled",budget_tokens}`,且 `max_tokens > budget_tokens`。
-- **openaichat**:messages `{role, content}` 纯文本;`stream_options:{include_usage:true}`;`delta.reasoning_content`→ThinkingDelta、`delta.content`→TextDelta;末 chunk `usage` 汇总。DeepSeek V4.1 官方在 body 提供 `thinking:{type:enabled|disabled}` 开关且默认开启——EiCode 不发送该字段(OpenAI 官方端点会拒未知字段),思考内容到达即展示;末来若需关闭思考再引入 provider 专属参数表。
-- **openairesponses**:input 为 message items;thinking 开启时 `reasoning:{effort, summary:"auto"}`(budget 折算:<4096→low、<16384→medium、其余 high)、`store:false`;SSE:`response.reasoning_summary_text.delta`→ThinkingDelta、`response.output_text.delta`→TextDelta、`response.completed` 取 usage;其余事件类型忽略但记入开发日志。
+- **anthropic**:messages 数组 content 块五种(text/thinking/redacted_thinking/tool_use/tool_result,tool_result 带 `tool_use_id`/`is_error`);请求体 `tools:[{name,description,input_schema}]`;SSE:`message_start`(input usage)→ `content_block_start`(thinking 或 tool_use{id,name} 或 redacted_thinking{data})→ `content_block_delta`(`thinking_delta`/`text_delta`/`input_json_delta.partial_json`/`signature_delta.signature`)→ `message_delta`(output usage、stop_reason)→ `message_stop`;`ping` 忽略,`error` 事件转 Error。thinking 开启时 body 带 `thinking:{type:"enabled",budget_tokens}`,且 `max_tokens > budget_tokens`;tool_use 的 content_block index → id 映射在适配器内维护。
+- **openaichat**:messages `{role, content}` 纯文本 + assistant `tool_calls:[{id,type:"function",function:{name,arguments}}]`(arguments 为 JSON 字符串)+ `role:"tool"` 消息(`tool_call_id`/content);请求体 `tools:[{type:"function",function:{name,description,parameters}}]`;流:`delta.reasoning_content`→ThinkingDelta、`delta.content`→TextDelta、`delta.tool_calls`(按 index 聚合,首个片段带 id/name,后续拼 arguments)→ToolUse;末 chunk `usage` 汇总。DeepSeek 兼容:base_url 含 deepseek 时,带 tool_calls 的 assistant 消息补 `reasoning_content:""`(缺失 400,pi #3668 同款)。
+- **openairesponses**:input 为异构 item 数组(message{role,content} / function_call{call_id,name,arguments} / function_call_output{call_id,output} / reasoning 原样透传);请求体 `tools:[{type:"function",name,description,parameters,strict:false}]`;thinking 开启时 `reasoning:{effort, summary:"auto"}`(budget 折算:<4096→low、<16384→medium、其余 high)、`store:false`、`include:["reasoning.encrypted_content"]`;SSE:`response.reasoning_summary_text.delta`→ThinkingDelta、`response.output_text.delta`→TextDelta、`response.output_item.added`(function_call)→ToolUseStart、`response.function_call_arguments.delta`(item_id 映射 call_id)→参数拼接、`response.completed` 取 usage 并捕获 reasoning item(剥 id 存思考块 Signature);其余事件类型忽略但记入开发日志。
 
 ## 测试
 
-每个适配器用 `httptest.Server` 回放各家真实 SSE 报文样本,断言:事件序列、usage 提取、思考/正文分流、错误事件、历史构造(思考剔除)。新增后端 = 新适配器目录 + 样本回放测试,不动他处。
+每个适配器用 `httptest.Server` 回放各家真实 SSE 报文样本,断言:事件序列、usage 提取、思考/正文分流、错误事件、历史构造(**三段式思考块政策:anthropic 带签名回传/无签名降级/redacted、openaichat 剔除+DeepSeek 空字段、responses 剥 id 与空 item 跳过**)、**工具调用流式聚合(分片参数拼接)与 tool_use/tool_result 历史回传形态**。新增后端 = 新适配器目录 + 样本回放测试,不动他处。

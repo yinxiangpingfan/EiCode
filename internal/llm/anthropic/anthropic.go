@@ -1,5 +1,5 @@
 // Package anthropic 实现 Anthropic Messages API(/v1/messages)适配器,
-// 含 extended thinking。映射权威见 internal/llm/SPEC.md。
+// 含 extended thinking 与 tool use。映射权威见 internal/llm/SPEC.md。
 package anthropic
 
 import (
@@ -37,13 +37,30 @@ func New(cfg *config.Config) *Provider {
 func (p *Provider) Name() string { return "anthropic" }
 
 // wire 类型(仅本包可见)
-type block struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+type toolDef struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema json.RawMessage `json:"input_schema"`
 }
+
+type contentBlock struct {
+	Type string `json:"type"` // text | thinking | redacted_thinking | tool_use | tool_result
+	Text string `json:"text,omitempty"`
+	// thinking
+	Thinking   string `json:"thinking,omitempty"`
+	Signature  string `json:"signature,omitempty"`
+	Data       string `json:"data,omitempty"` // redacted_thinking 不透明载荷
+	ID         string `json:"id,omitempty"`   // tool_use
+	Name       string `json:"name,omitempty"` // tool_use
+	Input      json.RawMessage `json:"input,omitempty"`
+	ToolUseID  string `json:"tool_use_id,omitempty"` // tool_result
+	Content    string `json:"content,omitempty"`     // tool_result 文本
+	IsError    bool   `json:"is_error,omitempty"`
+}
+
 type wireMsg struct {
-	Role    string  `json:"role"`
-	Content []block `json:"content"`
+	Role    string         `json:"role"`
+	Content []contentBlock `json:"content"`
 }
 type thinkingCfg struct {
 	Type         string `json:"type"`
@@ -55,22 +72,64 @@ type request struct {
 	Stream    bool         `json:"stream"`
 	Messages  []wireMsg    `json:"messages"`
 	Thinking  *thinkingCfg `json:"thinking,omitempty"`
+	Tools     []toolDef    `json:"tools,omitempty"`
+}
+
+// toWire 内部消息 → anthropic wire。三段式思考块政策(权威见 SPEC):
+// 带签名 thinking 原样回传;无签名(流中断等)降级为文本块,防兼容端点 400;
+// redacted_thinking 以 Signature 载荷原样回传。
+func toWire(m llm.Message) (wireMsg, bool) {
+	wm := wireMsg{Role: string(m.Role)}
+	for _, b := range m.Blocks {
+		switch b.Kind {
+		case llm.BlockThinking:
+			switch {
+			case b.Redacted:
+				wm.Content = append(wm.Content, contentBlock{Type: "redacted_thinking", Data: b.Signature})
+			case b.Signature == "":
+				wm.Content = append(wm.Content, contentBlock{Type: "text", Text: b.Text})
+			default:
+				wm.Content = append(wm.Content, contentBlock{Type: "thinking", Thinking: b.Text, Signature: b.Signature})
+			}
+		case llm.BlockText:
+			wm.Content = append(wm.Content, contentBlock{Type: "text", Text: b.Text})
+		case llm.BlockToolUse:
+			in := b.ToolUse.Input
+			if len(in) == 0 {
+				in = json.RawMessage("{}")
+			}
+			wm.Content = append(wm.Content, contentBlock{Type: "tool_use", ID: b.ToolUse.ID, Name: b.ToolUse.Name, Input: in})
+		case llm.BlockToolResult:
+			wm.Content = append(wm.Content, contentBlock{Type: "tool_result", ToolUseID: b.ToolResult.ToolID, Content: b.ToolResult.Content, IsError: b.ToolResult.IsError})
+		}
+	}
+	return wm, len(wm.Content) > 0
 }
 
 type sseEvent struct {
-	Type string `json:"type"`
+	Type  string `json:"type"`
+	Index int    `json:"index"`
 	// message_start
 	Message struct {
 		Usage struct {
-			InputTokens         uint64 `json:"input_tokens"`
+			InputTokens          uint64 `json:"input_tokens"`
 			CacheReadInputTokens uint64 `json:"cache_read_input_tokens"`
 		} `json:"usage"`
 	} `json:"message"`
+	// content_block_start
+	ContentBlock *struct {
+		Type string `json:"type"`
+		ID   string `json:"id"`
+		Name string `json:"name"`
+		Data string `json:"data"`
+	} `json:"content_block"`
 	// content_block_delta
 	Delta struct {
 		Type          string `json:"type"`
 		ThinkingDelta string `json:"thinking"`
 		TextDelta     string `json:"text"`
+		PartialJSON   string `json:"partial_json"`
+		Signature     string `json:"signature"`
 	} `json:"delta"`
 	// message_delta
 	Usage struct {
@@ -101,19 +160,24 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		maxTokens = think.BudgetTokens + 8192
 	}
 
+	// 全量历史(思考块按三段式政策回传,不再统一剔除)
 	msgs := make([]wireMsg, 0, len(req.History))
-	for _, m := range llm.HistoryTextOnly(req.History) {
-		wm := wireMsg{Role: string(m.Role)}
-		for _, b := range m.Blocks {
-			wm.Content = append(wm.Content, block{Type: "text", Text: b.Text})
+	for _, m := range req.History {
+		if wm, ok := toWire(m); ok {
+			msgs = append(msgs, wm)
 		}
-		if len(wm.Content) == 0 {
-			continue
-		}
-		msgs = append(msgs, wm)
 	}
 	if len(msgs) == 0 {
 		return nil, fmt.Errorf("历史为空")
+	}
+
+	var tools []toolDef
+	for _, td := range req.Tools {
+		schema := td.Schema
+		if len(schema) == 0 {
+			schema = json.RawMessage(`{"type":"object"}`)
+		}
+		tools = append(tools, toolDef{Name: td.Name, Description: td.Description, InputSchema: schema})
 	}
 
 	body := request{
@@ -122,6 +186,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		Stream:    true,
 		Messages:  msgs,
 		Thinking:  tc,
+		Tools:     tools,
 	}
 
 	ch := make(chan llm.Event, 16)
@@ -131,8 +196,9 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 
 		var inTok, outTok, cachedTok uint64
 		agg := llm.NewAggregator()
-		var mu sync.Mutex // onEvent 串行,仅防御性使用
-		streamErr := false // 流内错误后不再发 Done(契约:Error 后仅关 channel)
+		var mu sync.Mutex     // onEvent 串行,仅防御性使用
+		idxTool := map[int]string{} // content_block index → tool_use id
+		streamErr := false    // 流内错误后不再发 Done(契约:Error 后仅关 channel)
 
 		err := llm.HTTP{
 			URL: p.baseURL + "/v1/messages",
@@ -152,6 +218,20 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 			case "message_start":
 				inTok = ev.Message.Usage.InputTokens
 				cachedTok = ev.Message.Usage.CacheReadInputTokens
+			case "content_block_start":
+				if cb := ev.ContentBlock; cb != nil {
+					switch cb.Type {
+					case "tool_use":
+						id := cb.ID
+						if id == "" {
+							id = fmt.Sprintf("index-%d", ev.Index)
+						}
+						idxTool[ev.Index] = id
+						agg.ToolUseStart(id, cb.Name)
+					case "redacted_thinking":
+						agg.AddRedactedThinking(cb.Data)
+					}
+				}
 			case "content_block_delta":
 				switch ev.Delta.Type {
 				case "thinking_delta":
@@ -160,6 +240,14 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 				case "text_delta":
 					agg.AddText(ev.Delta.TextDelta)
 					send(ctx, ch, llm.Event{Kind: llm.EventTextDelta, Text: ev.Delta.TextDelta})
+				case "input_json_delta":
+					if id, ok := idxTool[ev.Index]; ok {
+						agg.ToolUseInput(id, ev.Delta.PartialJSON)
+					}
+				case "signature_delta":
+					if ev.Delta.Signature != "" {
+						agg.SignLastThinking(ev.Delta.Signature)
+					}
 				}
 			case "message_delta":
 				if ev.Usage.OutputTokens > 0 {

@@ -1,4 +1,4 @@
-// eicode 启动入口:装配 config → logx → provider → session → TUI。
+// eicode 启动入口:装配 config → logx → provider → tools → agent → session → TUI。
 // 依赖方向铁律见 architecture.md:TUI 不依赖具体适配器,由这里按 config 装配。
 package main
 
@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 
+	"eicode/internal/agent"
 	"eicode/internal/config"
 	"eicode/internal/llm"
 	"eicode/internal/llm/anthropic"
@@ -14,6 +15,7 @@ import (
 	"eicode/internal/llm/openairesponses"
 	"eicode/internal/logx"
 	"eicode/internal/store"
+	"eicode/internal/tool"
 	"eicode/internal/tui"
 )
 
@@ -49,6 +51,11 @@ func main() {
 	if err != nil {
 		die(err)
 	}
+	tools, err := tool.Builtin(cwd)
+	if err != nil {
+		die(err)
+	}
+	ag := agent.New(provider, tools)
 	session, err := store.Open(cwd, provider.Name(), cfg.Model)
 	if err != nil {
 		// 降级为内存会话,提示一次
@@ -56,7 +63,7 @@ func main() {
 	}
 	defer session.Close()
 
-	app := tui.New(provider, session)
+	app := tui.New(ag, session)
 	app.LoadHistory()
 	if err := app.Run(); err != nil {
 		die(err)

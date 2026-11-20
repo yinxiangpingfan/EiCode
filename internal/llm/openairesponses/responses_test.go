@@ -150,3 +150,142 @@ func TestEffortMapping(t *testing.T) {
 		}
 	}
 }
+
+// TestToolRoundTrip function_call 流式聚合 + 历史 function_call/output 回传 + encrypted reasoning。
+func TestToolRoundTrip(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &gotBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, strings.Join([]string{
+			`event: response.output_item.added`,
+			`data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":""}}`,
+			``,
+			`event: response.function_call_arguments.delta`,
+			`data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"path\""}`,
+			``,
+			`event: response.function_call_arguments.delta`,
+			`data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":":\"a.go\"}"}`,
+			``,
+			`event: response.completed`,
+			`data: {"type":"response.completed","response":{"usage":{"input_tokens":15,"output_tokens":8},"output":[{"type":"reasoning","id":"rs_9","summary":[{"type":"summary_text","text":"思考"}],"encrypted_content":"ENC-PAYLOAD"},{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{\"path\":\"a.go\"}"}]}}`,
+			``,
+		}, "\n"))
+		w.(http.Flusher).Flush()
+	}))
+	defer srv.Close()
+
+	hist := []llm.Message{
+		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "读 a.go"}}},
+		{Role: llm.RoleAssistant, Blocks: []llm.Block{
+			{Kind: llm.BlockThinking, Text: "旧思考", Signature: `{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"旧"}],"encrypted_content":"ENC-OLD"}`},
+			{Kind: llm.BlockToolUse, ToolUse: &llm.ToolUse{ID: "call_0", Name: "glob", Input: json.RawMessage(`{"pattern":"**/*.go"}`)}},
+		}},
+		{Role: llm.RoleUser, Blocks: []llm.Block{
+			{Kind: llm.BlockToolResult, ToolResult: &llm.ToolResult{ToolID: "call_0", Name: "glob", Content: "a.go", Diff: "local-edit-diff-preview"}},
+		}},
+	}
+	c := &config.Config{BaseURL: srv.URL, APIKey: "sk-test", Model: "gpt-5",
+		Thinking: config.Thinking{Enabled: true, BudgetTokens: 8192}}
+	ch, err := New(c).Stream(context.Background(), llm.Request{
+		History: hist,
+		Tools:   []llm.ToolDef{{Name: "read", Description: "read", Schema: json.RawMessage(`{"type":"object"}`)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := collect(ch)
+	var done llm.Event
+	for _, e := range evs {
+		if e.Kind == llm.EventDone {
+			done = e
+		}
+	}
+	if done.Message == nil {
+		t.Fatalf("缺 Done: %+v", evs)
+	}
+	var use *llm.ToolUse
+	var sig string
+	for _, b := range done.Message.Blocks {
+		if b.Kind == llm.BlockToolUse {
+			use = b.ToolUse
+		}
+		if b.Kind == llm.BlockThinking && b.Signature != "" {
+			sig = b.Signature
+		}
+	}
+	if use == nil || use.ID != "call_1" || use.Name != "read" || string(use.Input) != `{"path":"a.go"}` {
+		t.Fatalf("function_call 聚合: %+v", done.Message.Blocks)
+	}
+	if !strings.Contains(sig, "ENC-PAYLOAD") || strings.Contains(sig, "rs_9") {
+		t.Fatalf("encrypted reasoning 应剥 id 存 Signature: %s", sig)
+	}
+
+	// wire 断言
+	if inc, _ := gotBody["include"].([]any); len(inc) != 1 || inc[0] != "reasoning.encrypted_content" {
+		t.Fatalf("include: %v", gotBody["include"])
+	}
+	tools := gotBody["tools"].([]any)
+	t0 := tools[0].(map[string]any)
+	if t0["type"] != "function" || t0["strict"] != false {
+		t.Fatalf("tools wire: %+v", t0)
+	}
+	input := gotBody["input"].([]any)
+	if len(input) != 4 {
+		b, _ := json.Marshal(input)
+		t.Fatalf("input 应 4 条(user/reasoning/function_call/output): %s", b)
+	}
+	b1, _ := json.Marshal(input[1])
+	if !strings.Contains(string(b1), `"reasoning"`) || !strings.Contains(string(b1), "ENC-OLD") || strings.Contains(string(b1), "rs_1") {
+		t.Fatalf("reasoning 回传应剥 id: %s", b1)
+	}
+	b2, _ := json.Marshal(input[2])
+	if !strings.Contains(string(b2), `"function_call"`) || !strings.Contains(string(b2), "call_0") {
+		t.Fatalf("function_call 回传: %s", b2)
+	}
+	b3, _ := json.Marshal(input[3])
+	if !strings.Contains(string(b3), `"function_call_output"`) || !strings.Contains(string(b3), "a.go") {
+		t.Fatalf("function_call_output 回传: %s", b3)
+	}
+	if strings.Contains(string(b3), "local-edit-diff-preview") {
+		t.Fatalf("local diff was serialized to the model: %s", b3)
+	}
+}
+
+// TestReasoningWithoutContentSkipped 无 encrypted_content 且 summary 无文本的 reasoning item 不回传。
+func TestReasoningWithoutContentSkipped(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &gotBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{}}\n\n")
+		w.(http.Flusher).Flush()
+	}))
+	defer srv.Close()
+
+	hist := []llm.Message{
+		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "问"}}},
+		{Role: llm.RoleAssistant, Blocks: []llm.Block{
+			{Kind: llm.BlockThinking, Text: "空壳", Signature: `{"type":"reasoning","id":"rs_2","summary":[]}`},
+			{Kind: llm.BlockText, Text: "答"},
+		}},
+		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "再问"}}},
+	}
+	c := &config.Config{BaseURL: srv.URL, APIKey: "sk-test", Model: "m",
+		Thinking: config.Thinking{Enabled: true, BudgetTokens: 8192}}
+	ch, _ := New(c).Stream(context.Background(), llm.Request{History: hist})
+	collect(ch)
+	input := gotBody["input"].([]any)
+	if len(input) != 3 {
+		b, _ := json.Marshal(input)
+		t.Fatalf("空 reasoning item 应跳过: %s", b)
+	}
+	for _, it := range input {
+		b, _ := json.Marshal(it)
+		if strings.Contains(string(b), "reasoning") {
+			t.Fatalf("无内容 reasoning 不应回传: %s", b)
+		}
+	}
+}

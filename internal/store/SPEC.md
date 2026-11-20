@@ -13,8 +13,10 @@ status: draft
 ## 会话存储(internal/store)
 
 - 路径 `projects/<cwd 编码>/<session-<hhmmss>-<rand>.jsonl`,cwd 非字母数字字符替换为 `-`;一文件一会话,**按项目分组**(对齐 Claude Code `~/.claude/projects/` 先例);append-only。
-- 首行 `meta`:`{type:"meta", id, started_at, cwd, provider, model, version}`;其后每轮一行:`{type:"turn", ts, user, blocks, usage, elapsed_ms, error?}`。
-- API:`Open(cwd)` 装载该项目最近会话(无则新建)、`AppendTurn(turn)`、`New()`。加锁保证追加串行;进程崩溃最多丢当前流式中那轮(与 TUI 不变式一致)。
+- 首行 `meta`:`{type:"meta", id, started_at, cwd, provider, model, version}`;其后每轮一行:`{type:"turn", ts, user, messages, usage, error?}`——`messages` 为本轮全部消息交换(含工具轮:user → assistant(thinking/tool_use) → user(tool_result) → …),顺序保留;旧格式行(无 `messages`,有 `blocks`)回放时转为等价 messages,继续可读。
+- 块 JSON:`kind = thinking|text|tool_use|tool_result`,thinking 带 `signature`/`redacted`(anthropic 签名与 responses encrypted reasoning 的载体),tool_use 带 `tool_id/tool_name/tool_input`,tool_result 带 `tool_id/tool_name/content/is_error`。
+- `tool_result` 可选的 `diff` 保存本地编辑差异；旧记录缺少此字段时照常恢复。`write` 正文沿用已保存的 `tool_input`，不另存一份。
+- API:`Open(cwd)` 装载该项目最近会话(无则新建)、`AppendTurn(turn)`(优先 `Messages`,旧 `User`+`Blocks` 字段兼容)、`New()`。加锁保证追加串行;进程崩溃最多丢当前流式中那轮(与 TUI 不变式一致)。
 - 会话文件即使用记录:usage 字段(model、tokens、耗时)按轮可审计。
 - 双通道日志目录不分项目(全局 `~/.eicode/logs/`),与 Codex/claude code 先例一致。
 

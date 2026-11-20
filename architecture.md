@@ -13,8 +13,10 @@ status: draft
 ## 模块图
 
 ```
-cmd/eicode ──> internal/config, internal/logx, internal/llm, internal/store, internal/tui
-internal/tui ──> internal/llm(仅类型)、internal/store
+cmd/eicode ──> internal/config, internal/logx, internal/llm/<adapters>, internal/tool, internal/agent, internal/store, internal/tui
+internal/tui ──> internal/agent(仅事件契约)、internal/store、internal/llm(仅类型)
+internal/agent ──> internal/llm、internal/tool、internal/logx
+internal/tool ──> internal/llm(仅 ToolDef 类型)
 internal/llm/<adapters> ──> internal/llm(接口与 SSE 解析)、internal/config(类型)、internal/logx
 ```
 
@@ -27,15 +29,17 @@ type Provider interface {
     Name() string
     Stream(ctx context.Context, req Request) (<-chan Event, error)
 }
-// Request{ Model string; History []Message; Thinking *ThinkingOpts }
-// Message{ Role; Blocks []Block },Block = Thinking{Text} | Text{Text},顺序保留
+// Request{ Model; History []Message; Thinking *ThinkingOpts; Tools []ToolDef }
+// Message{ Role; Blocks []Block };Block = Thinking{Text,Signature,Redacted} | Text{Text}
+//          | ToolUse{ID,Name,Input} | ToolResult{ToolID,Name,Content,IsError}
+// ToolResult 以 user 消息块表示(anthropic 语义原生;openai 系适配器转 role:"tool"/function_call_output)
 // Event{ Kind: ThinkingDelta|TextDelta|Done|Error; Text; Usage; Err }
 // Usage{ InputTokens, OutputTokens, CachedTokens uint64; ElapsedMS int64 } —— 附在 Done 上
 ```
 
 - 事件流是唯一对上层暴露的协议形态;适配器负责把各家 SSE 事件映射为上述四种。
-- 助手回复在适配器内聚合为 `Message`,随 Done 一并交付(供会话存储与下轮上下文)。
-- 多轮上下文重建:**思考块不入历史**(纯对话下三家均允许剔除,anthropic thinking 块仅 tool-use 场景要求回传)。
+- 助手回复在适配器内聚合为 `Message`,随 Done 一并交付(供会话存储与下轮上下文);**流式工具调用参数碎片同样在适配器内聚合,拼完随 Done 交付**,不新增事件种类。
+- 多轮上下文重建按**思考块三段式政策**(源码级对齐 pi,推翻早期「思考块不入历史」):anthropic 带签名 thinking 块全量原样回传,无签名(流中断)降级为文本块,redacted_thinking 原样;openaichat 剔除思考文本,但 DeepSeek 端点(URL 识别)工具轮 assistant 消息补 `reasoning_content:""` 空字段(缺失会 400);openairesponses 剔除明文思考,回传 encrypted reasoning item(`include:["reasoning.encrypted_content"]`,剥 `rs_` id,无内容跳过)。
 
 ## 三适配器要点(internal/llm/{anthropic,openaichat,openairesponses})
 
@@ -83,16 +87,19 @@ log:
 
 ## TUI(internal/tui,go-tui)
 
-- GSX 模板 + `tui generate` 代码生成(`go:generate` 指令);构建含生成步骤。
-- 布局:flex-col = 标题栏(EiCode · provider/model)/ 聊天滚动区(grow,ref+scrollOffset)/ 底部 `textarea`(Enter 提交、Shift/Alt+Enter 换行)+ 状态行(累计 tokens、轮耗时)。
-- 流式:适配器事件 channel 经 `tui.Watch` 回调更新 `State`,正文用内置 `markdown` 组件绑定 `State[string]` 流式重渲染。
-- 思考展示:流式期间暗色斜体展开;正文首字到达后折叠为「✻ 思考了 Ns」,keybind/点击可再展开。
-- 命令:`/new` 新会话、`/exit`(或 Ctrl+C)退出;界面文案中文。
+GSX 描述全屏布局，go-tui 主线程处理键鼠、Agent 增量及视口渲染；会话存储与协议适配不在 TUI 层。输入、滚动和排版缓存的契约见 `eicode-tui`。
+
+## 工具与循环拓扑
+
+- `internal/tool` 统一 Tool 接口与注册层:Registry.Execute 三步链(参数 JSON 对象 → Validate 无副作用预检 → Execute),错误文案即工具结果回灌;edit 唯一匹配语义;结果 50KB 截断;详见其 SPEC。
+- `internal/agent` 朴素循环(无护栏):流式 → Done 见 ToolUse → 执行(全部 CanParallel 才并发,结果按原 tool_use 顺序回灌)→ 回灌再请求,直到无工具调用;对 TUI 只暴露事件 channel。ReAct 护栏(上限/优雅收尾)与审批、system prompt 为后续日程。
+- 工具命名对齐 Claude Code(read/write/edit/glob/grep/bash),LLM 熟悉度高;description 文案取 pi 与 opencode 长处。
 
 ## 决策记录
 
 - **SSE 而非整段返回**:需求明定;三家适配器都以流式实现,不做非流式回退。
-- **思考块不入历史**:免去各家 thinking 回传/签名约束,纯对话语义不变。
+- **思考块回传三段式**(推翻原「思考块不入历史」):anthropic 全回传(带签名)、无签名降级文本、redacted 原样;openaichat 剔除+DeepSeek 空字段补丁;openairesponses 回传 encrypted reasoning。依据:Anthropic 官方工具循环硬性要求 + pi/opencode 源码级先例(漏传即 400)。
+- **工具调用拼完随 Done 交付,不新增流式事件**:工具参数量小,聚合延迟无感;事件契约保持四种。
 - **会话 JSONL 兼作使用记录**:对齐 Claude Code/Codex 先例,避免第三套记账。
-- **TUI 隔离于协议**:事件流模型是两者的唯一契约,TUI 可用任意 Provider 做冒烟。
+- **TUI 隔离于协议与 Provider**:TUI 只消费 agent 事件,事件流模型是唯一契约。
 - go-tui 选型:声明式 GSX、响应式 State、channel Watcher 与 SSE 事件流天然契合。

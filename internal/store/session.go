@@ -26,13 +26,15 @@ const Version = "0.1.0"
 // rootOverride 测试用:覆盖 ~/.eicode 根目录。
 var rootOverride string
 
-// Turn 一轮对话的完整记录。
+// Turn 一轮对话的完整记录。Messages 为本轮全部消息交换(含工具轮);
+// 旧字段 User/Blocks 保留向后兼容(旧调用/旧文件),有 Messages 时优先。
 type Turn struct {
-	TS     time.Time
-	User   string
-	Blocks []llm.Block
-	Usage  llm.Usage
-	Err    string // 本轮失败时的错误摘要
+	TS       time.Time
+	User     string
+	Blocks   []llm.Block // 兼容旧调用
+	Messages []llm.Message
+	Usage    llm.Usage
+	Err      string // 本轮失败时的错误摘要
 }
 
 // Session 一个会话:文件句柄 + 已恢复的历史。
@@ -51,8 +53,67 @@ type Session struct {
 
 // wire 类型(JSONL 行)
 type blockJSON struct {
-	Kind string `json:"kind"` // thinking | text
-	Text string `json:"text"`
+	Kind      string `json:"kind"` // thinking | text | tool_use | tool_result
+	Text      string `json:"text,omitempty"`
+	Signature string `json:"signature,omitempty"` // anthropic 思考签名 / responses encrypted reasoning
+	Redacted  bool   `json:"redacted,omitempty"`  // anthropic redacted_thinking
+	// tool_use
+	ToolID    string          `json:"tool_id,omitempty"`
+	ToolName  string          `json:"tool_name,omitempty"`
+	ToolInput json.RawMessage `json:"tool_input,omitempty"`
+	// tool_result
+	Content string `json:"content,omitempty"`
+	IsError bool   `json:"is_error,omitempty"`
+	Diff    string `json:"diff,omitempty"`
+}
+
+func toBlockJSON(b llm.Block) blockJSON {
+	j := blockJSON{Kind: "text", Text: b.Text, Signature: b.Signature, Redacted: b.Redacted}
+	switch b.Kind {
+	case llm.BlockThinking:
+		j.Kind = "thinking"
+	case llm.BlockToolUse:
+		j.Kind = "tool_use"
+		j.Text = ""
+		if b.ToolUse != nil {
+			j.ToolID = b.ToolUse.ID
+			j.ToolName = b.ToolUse.Name
+			j.ToolInput = b.ToolUse.Input
+		}
+	case llm.BlockToolResult:
+		j.Kind = "tool_result"
+		j.Text = ""
+		if b.ToolResult != nil {
+			j.ToolID = b.ToolResult.ToolID
+			j.ToolName = b.ToolResult.Name
+			j.Content = b.ToolResult.Content
+			j.IsError = b.ToolResult.IsError
+			j.Diff = b.ToolResult.Diff
+		}
+	}
+	return j
+}
+
+func fromBlockJSON(j blockJSON) llm.Block {
+	b := llm.Block{Text: j.Text, Signature: j.Signature, Redacted: j.Redacted}
+	switch j.Kind {
+	case "thinking":
+		b.Kind = llm.BlockThinking
+	case "tool_use":
+		b.Kind = llm.BlockToolUse
+		b.ToolUse = &llm.ToolUse{ID: j.ToolID, Name: j.ToolName, Input: j.ToolInput}
+	case "tool_result":
+		b.Kind = llm.BlockToolResult
+		b.ToolResult = &llm.ToolResult{ToolID: j.ToolID, Name: j.ToolName, Content: j.Content, IsError: j.IsError, Diff: j.Diff}
+	default:
+		b.Kind = llm.BlockText
+	}
+	return b
+}
+
+type msgJSON struct {
+	Role   string      `json:"role"`
+	Blocks []blockJSON `json:"blocks"`
 }
 type usageJSON struct {
 	InputTokens  uint64 `json:"input_tokens"`
@@ -70,12 +131,13 @@ type metaJSON struct {
 	Version   string `json:"version"`
 }
 type turnJSON struct {
-	Type   string      `json:"type"`
-	TS     string      `json:"ts"`
-	User   string      `json:"user"`
-	Blocks []blockJSON `json:"blocks,omitempty"`
-	Usage  usageJSON   `json:"usage"`
-	Error  string      `json:"error,omitempty"`
+	Type     string      `json:"type"`
+	TS       string      `json:"ts"`
+	User     string      `json:"user"`
+	Messages []msgJSON   `json:"messages,omitempty"` // 新格式:本轮全部交换
+	Blocks   []blockJSON `json:"blocks,omitempty"`   // 旧格式字段(仅读兼容)
+	Usage    usageJSON   `json:"usage"`
+	Error    string      `json:"error,omitempty"`
 }
 
 // Root 返回 EiCode 数据根目录 ~/.eicode。
@@ -178,6 +240,7 @@ func (s *Session) NewFile() error {
 }
 
 // AppendTurn 追加一轮记录并更新历史;同时写使用日志摘要。
+// 优先 Messages(新格式,含工具交换);旧字段 User/Blocks 仍接受(兼容)。
 func (s *Session) AppendTurn(t Turn) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -194,21 +257,28 @@ func (s *Session) AppendTurn(t Turn) error {
 		},
 		Error: t.Err,
 	}
-	for _, b := range t.Blocks {
-		kind := "text"
-		if b.Kind == llm.BlockThinking {
-			kind = "thinking"
+	for _, m := range t.Messages {
+		mj := msgJSON{Role: string(m.Role)}
+		for _, b := range m.Blocks {
+			mj.Blocks = append(mj.Blocks, toBlockJSON(b))
 		}
-		tj.Blocks = append(tj.Blocks, blockJSON{Kind: kind, Text: b.Text})
+		tj.Messages = append(tj.Messages, mj)
+	}
+	for _, b := range t.Blocks { // 兼容旧调用
+		tj.Blocks = append(tj.Blocks, toBlockJSON(b))
 	}
 
-	// 历史更新(供下轮上下文):用户消息 + 有内容的助手消息
-	s.History = append(s.History, llm.Message{
-		Role:   llm.RoleUser,
-		Blocks: []llm.Block{{Kind: llm.BlockText, Text: t.User}},
-	})
-	if len(t.Blocks) > 0 {
-		s.History = append(s.History, llm.Message{Role: llm.RoleAssistant, Blocks: t.Blocks})
+	// 历史更新(供下轮上下文)
+	if len(t.Messages) > 0 {
+		s.History = append(s.History, t.Messages...)
+	} else {
+		s.History = append(s.History, llm.Message{
+			Role:   llm.RoleUser,
+			Blocks: []llm.Block{{Kind: llm.BlockText, Text: t.User}},
+		})
+		if len(t.Blocks) > 0 {
+			s.History = append(s.History, llm.Message{Role: llm.RoleAssistant, Blocks: t.Blocks})
+		}
 	}
 
 	status := "ok"
@@ -335,6 +405,18 @@ func (s *Session) replay() bool {
 			if err := json.Unmarshal([]byte(line), &tj); err != nil {
 				return false
 			}
+			if len(tj.Messages) > 0 {
+				// 新格式:本轮全部消息交换照原序重建
+				for _, mj := range tj.Messages {
+					var blocks []llm.Block
+					for _, bj := range mj.Blocks {
+						blocks = append(blocks, fromBlockJSON(bj))
+					}
+					s.History = append(s.History, llm.Message{Role: llm.Role(mj.Role), Blocks: blocks})
+				}
+				continue
+			}
+			// 旧格式:user + assistant(blocks)
 			var blocks []llm.Block
 			for _, b := range tj.Blocks {
 				k := llm.BlockText

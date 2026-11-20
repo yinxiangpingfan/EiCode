@@ -1,17 +1,15 @@
-// Package tui 实现 EiCode 的聊天终端界面(go-tui / GSX)。
-// 布局与交互契约见本目录 SPEC.md。
+// Package tui renders the EiCode terminal client.
 package tui
 
 import (
 	"context"
 	"fmt"
-	"math"
 	"strings"
-	"sync"
 	"time"
 
 	tui "github.com/grindlemire/go-tui"
 
+	"eicode/internal/agent"
 	"eicode/internal/llm"
 	"eicode/internal/logx"
 	"eicode/internal/store"
@@ -19,392 +17,461 @@ import (
 
 //go:generate go run github.com/grindlemire/go-tui/cmd/tui generate ./...
 
-// msgView 一条消息的展示状态(State 元素,变更即触发重渲染)。
 type msgView struct {
 	Role      llm.Role
-	Text      string // 用户文本 / 助手正文(markdown)
-	Thinking  string // 思考内容
-	ThinkMS   int64  // 思考耗时(折叠行展示)
-	Collapsed bool   // 思考是否折叠
-	Err       string // 本轮错误摘要
-	Streaming bool   // 流式中
+	Text      string
+	Thinking  string
+	ThinkMS   int64
+	Collapsed bool
+	Err       string
+	Streaming bool
+	Tool      *toolView
 }
 
-// ChatApp 聊天界面根组件。
-type ChatApp struct {
-	app      *tui.App
-	provider llm.Provider
-	session  *store.Session
-	title    string
-
-	msgs      *tui.State[[]msgView]
-	status    *tui.State[string]
-	inputText *tui.State[string]
-	scrollY   *tui.State[int]
-	following *tui.State[bool]
-	feed      *tui.Ref
-	events    chan llm.Event
-
-	mu         sync.Mutex
-	streaming  bool
-	cancel     context.CancelFunc
-	curUser    string
-	thinkStart time.Time
-	totals     llm.Usage
+type composer struct {
+	*tui.TextArea
+	busy func() bool
 }
 
-// New 构造聊天界面;provider 与 session 由 cmd 层装配(架构铁律:TUI 不依赖具体适配器)。
-func New(provider llm.Provider, session *store.Session) *ChatApp {
-	return &ChatApp{
-		provider: provider,
-		session:  session,
-		title:    fmt.Sprintf("%s · %s · 会话 %s", provider.Name(), session.Model, session.ID[:min(6, len(session.ID))]),
-		msgs:     tui.NewState([]msgView{}),
-		status:   tui.NewState("就绪"),
-		inputText: tui.NewState(""),
-		scrollY:  tui.NewState(0),
-		following: tui.NewState(true),
-		feed:     tui.NewRef(),
-		events:   make(chan llm.Event, 64),
+// The real terminal cursor does not need the textarea's virtual blink timer.
+func (*composer) Watchers() []tui.Watcher { return nil }
+
+func (c *composer) Render(app *tui.App) *tui.Element {
+	el := c.TextArea.Render(app)
+	if c.busy() {
+		el.SetCursorSource(nil)
 	}
+	return el
 }
 
-// BindApp 捕获 app 引用(挂载时由框架调用)。
-func (c *ChatApp) BindApp(app *tui.App) { c.app = app }
+// ChatApp owns the view and consumes one agent event stream at a time.
+type ChatApp struct {
+	app     *tui.App
+	agent   *agent.Agent
+	session *store.Session
+	editor  *composer
+	status  *tui.State[string]
+	chat    transcript
+	pending map[string]int
 
-// LoadHistory 把恢复的会话历史渲染进聊天区(仅展示,不再请求)。
+	turn     <-chan agent.Event
+	cancel   context.CancelFunc
+	user     string
+	leading  strings.Builder
+	thinking time.Time
+	totals   llm.Usage
+}
+
+func New(a *agent.Agent, session *store.Session) *ChatApp {
+	c := &ChatApp{
+		agent: a, session: session, status: tui.NewState("就绪"),
+		chat: transcript{follow: true}, pending: make(map[string]int),
+	}
+	c.editor = &composer{
+		TextArea: tui.NewTextArea(
+			tui.WithTextAreaMaxHeight(8),
+			tui.WithTextAreaBorder(tui.BorderRounded),
+			tui.WithTextAreaFocusColor(tui.Cyan),
+			tui.WithTextAreaAutoFocus(true),
+			tui.WithTextAreaOnSubmit(c.handleSubmit),
+			tui.WithTextAreaElementOptions(tui.WithWidthPercent(100), tui.WithKey("composer")),
+		),
+		busy: func() bool { return c.turn != nil },
+	}
+	return c
+}
+
+func (c *ChatApp) BindApp(app *tui.App) {
+	c.app = app
+	c.status.BindApp(app)
+}
+
+type chatFrame struct {
+	*ChatApp
+	panel *tui.Element
+}
+
+func (c *ChatApp) Render(app *tui.App) *tui.Element {
+	panel := newChatPanel()
+	frame := (&chatFrame{ChatApp: c, panel: panel}).Render(app)
+	w, h := app.Size()
+	frame.Calculate(w, h)
+	viewport := panel.ContentRect()
+	c.chat.drawVisible(panel, viewport.Width, viewport.Height)
+	return frame
+}
+
+func (c *ChatApp) title() string {
+	return fmt.Sprintf("%s · %s · 会话 %s", c.session.Provider, c.session.Model, c.session.ID[:min(6, len(c.session.ID))])
+}
+
+// LoadHistory restores display entries without starting a model request.
 func (c *ChatApp) LoadHistory() {
-	var views []msgView
+	c.chat = transcript{follow: true}
+	pending := make(map[string]*toolView)
 	for _, m := range c.session.History {
-		v := msgView{Role: m.Role}
+		view := msgView{Role: m.Role}
+		appendText := func() {
+			if view.Text != "" || view.Thinking != "" {
+				view.Collapsed = view.Thinking != "" && view.Text != ""
+				c.chat.append(view)
+			}
+			view = msgView{Role: m.Role}
+		}
 		for _, b := range m.Blocks {
-			if b.Kind == llm.BlockThinking {
-				v.Thinking += b.Text
-			} else {
-				v.Text += b.Text
+			switch b.Kind {
+			case llm.BlockText:
+				view.Text += b.Text
+			case llm.BlockThinking:
+				view.Thinking += b.Text
+			case llm.BlockToolUse:
+				if u := b.ToolUse; u != nil {
+					appendText()
+					args := string(u.Input)
+					t := newToolView(u.Name, args, args)
+					pending[u.ID] = t
+					c.chat.append(msgView{Tool: t})
+				}
+			case llm.BlockToolResult:
+				if r := b.ToolResult; r != nil {
+					t := pending[r.ToolID]
+					if t == nil {
+						t = &toolView{Name: r.Name}
+						c.chat.append(msgView{Tool: t})
+					}
+					t.Result, t.Diff = r.Content, r.Diff
+					t.IsError, t.Done = r.IsError, true
+					delete(pending, r.ToolID)
+				}
 			}
 		}
-		// 恢复的历史:思考默认折叠
-		if v.Thinking != "" {
-			v.Collapsed = true
-			v.ThinkMS = 0
-		}
-		views = append(views, v)
+		appendText()
 	}
-	c.msgs.Set(views)
-	if len(views) > 0 {
-		c.status.Set(fmt.Sprintf("已恢复会话,共 %d 轮", len(views)/2))
+	for _, t := range pending {
+		t.Interrupted = true
+	}
+	if n := len(c.chat.entries); n > 0 {
+		c.status.Set(fmt.Sprintf("已恢复会话,共 %d 条", n))
 	}
 }
 
-// Watchers 事件 channel → 界面;消息变化 → 自动跟随底部。
-func (c *ChatApp) Watchers() []tui.Watcher {
-	return []tui.Watcher{
-		tui.Watch(c.events, c.onEvent),
-		tui.OnChange(c.msgs, func([]msgView) { c.autoScroll() }),
+func (c *ChatApp) redraw() {
+	if c.app != nil {
+		c.app.MarkDirty()
 	}
 }
 
-// KeyMap 全局键位。
 func (c *ChatApp) KeyMap() tui.KeyMap {
 	return tui.KeyMap{
-		tui.On(tui.KeyCtrlC, func(ke tui.KeyEvent) {
-			c.mu.Lock()
-			streaming := c.streaming
-			cancel := c.cancel
-			c.mu.Unlock()
-			if streaming && cancel != nil {
-				cancel()
-				c.status.Set("已中断")
+		tui.OnStop(tui.KeyCtrlC, func(ev tui.KeyEvent) {
+			if c.turn == nil {
+				ev.App().Stop()
 				return
 			}
-			ke.App().Stop()
+			c.finishStream()
+			c.status.Set("已中断(本轮不落盘)")
 		}),
-		tui.On(tui.KeyCtrlT, func(ke tui.KeyEvent) { c.toggleLastThinking() }),
+		tui.OnStop(tui.KeyPageUp, func(tui.KeyEvent) { c.scrollBy(-c.chat.page()) }),
+		tui.OnStop(tui.KeyPageDown, func(tui.KeyEvent) { c.scrollBy(c.chat.page()) }),
+		tui.OnStop(tui.KeyCtrlT, func(tui.KeyEvent) {
+			for i := len(c.chat.entries) - 1; i >= 0; i-- {
+				if c.chat.entries[i].Thinking != "" {
+					c.toggle(i, toggleThinking)
+					return
+				}
+			}
+		}),
 	}
 }
 
-// HandleMouse 滚轮滚动,并在触底时恢复自动跟随。
-func (c *ChatApp) HandleMouse(me tui.MouseEvent) bool {
-	switch me.Button {
+func (c *ChatApp) HandleMouse(ev tui.MouseEvent) bool {
+	if c.chat.panel == nil || !c.chat.panel.Rect().Contains(ev.X, ev.Y) {
+		return false
+	}
+	switch ev.Button {
 	case tui.MouseWheelUp:
 		c.scrollBy(-3)
 		return true
 	case tui.MouseWheelDown:
 		c.scrollBy(3)
 		return true
+	case tui.MouseLeft:
+		if ev.Action == tui.MousePress && c.chat.panel.ContentRect().Contains(ev.X, ev.Y) {
+			if i, action := c.chat.hit(ev.Y); action != noAction {
+				c.toggle(i, action)
+				return true
+			}
+		}
 	}
 	return false
 }
 
 func (c *ChatApp) scrollBy(delta int) {
-	el := c.feed.El()
-	if el == nil {
-		return
+	if c.chat.scrollBy(delta) {
+		c.redraw()
 	}
-	_, maxY := el.MaxScroll()
-	newY := c.scrollY.Get() + delta
-	if newY < 0 {
-		newY = 0
-	}
-	if newY > maxY {
-		newY = maxY
-	}
-	c.scrollY.Set(newY)
-	c.following.Set(newY >= maxY)
 }
 
-func (c *ChatApp) autoScroll() {
-	if !c.following.Get() {
-		return
+func (c *ChatApp) toggle(i int, action rowAction) {
+	v := &c.chat.entries[i]
+	expanded := false
+	switch action {
+	case toggleTool:
+		v.Tool.Expanded = !v.Tool.Expanded
+		expanded = v.Tool.Expanded
+	case toggleThinking:
+		v.Collapsed = !v.Collapsed
+		expanded = !v.Collapsed
 	}
-	c.scrollY.Set(math.MaxInt)
+	if expanded {
+		c.chat.reveal(i, action)
+	}
+	c.chat.tailEnd = 0
+	c.chat.invalidate(i)
+	c.redraw()
 }
 
-// mdWidth markdown 渲染宽度:终端宽 - 边距,窗口变化时自动重排。
-func (c *ChatApp) mdWidth() int {
-	if c.app == nil {
-		return 80
-	}
-	w, _ := c.app.Size()
-	if w < 24 {
-		w = 24
-	}
-	return w - 4
-}
-
-// handleSubmit 输入框提交入口(textarea onSubmit)。
 func (c *ChatApp) handleSubmit(text string) {
-	c.mu.Lock()
-	if c.streaming {
-		c.mu.Unlock()
-		c.status.Set("生成中,按 Ctrl+C 中断")
+	if c.turn != nil {
 		return
 	}
-	c.mu.Unlock()
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return
+	}
+	c.editor.Clear()
+	if strings.HasPrefix(trimmed, "/") {
+		c.command(trimmed)
+		return
+	}
 
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return
-	}
-	c.inputText.Set("")
-
-	if strings.HasPrefix(text, "/") {
-		c.command(text)
-		return
-	}
-	c.ask(text)
+	c.chat.follow = true
+	user := llm.Message{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: text}}}
+	c.chat.append(msgView{Role: llm.RoleUser, Text: text})
+	c.chat.append(msgView{Role: llm.RoleAssistant, Streaming: true})
+	c.status.Set("请求中…")
+	history := append(append([]llm.Message(nil), c.session.History...), user)
+	ctx, cancel := context.WithCancel(context.Background())
+	c.user, c.cancel = text, cancel
+	c.turn = c.agent.Run(ctx, history)
 }
 
 func (c *ChatApp) command(cmd string) {
-	switch {
-	case cmd == "/new":
+	switch cmd {
+	case "/new":
 		if err := c.session.NewFile(); err != nil {
 			logx.Dev().Info("新建会话失败", "err", err.Error())
 		}
-		c.msgs.Set(nil)
-		c.scrollY.Set(0)
+		c.chat = transcript{follow: true}
+		c.totals = llm.Usage{}
 		c.status.Set("已开启新会话")
-	case cmd == "/exit":
-		if c.app != nil {
-			c.app.Stop()
-		}
+	case "/exit":
+		c.app.Stop()
 	default:
 		c.status.Set(fmt.Sprintf("未知命令 %s(可用:/new /exit)", cmd))
 	}
 }
 
-// ask 发起一轮对话:追加展示视图,后台流式请求,事件经 c.events 汇入。
-func (c *ChatApp) ask(question string) {
-	views := append(c.msgs.Get(),
-		msgView{Role: llm.RoleUser, Text: question},
-		msgView{Role: llm.RoleAssistant, Streaming: true},
-	)
-	c.msgs.Set(views)
-	c.following.Set(true)
-	c.status.Set("请求中…")
-
-	history := make([]llm.Message, 0, len(c.session.History)+1)
-	history = append(history, c.session.History...)
-	history = append(history, llm.Message{
-		Role:   llm.RoleUser,
-		Blocks: []llm.Block{{Kind: llm.BlockText, Text: question}},
-	})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	c.mu.Lock()
-	c.streaming = true
-	c.cancel = cancel
-	c.curUser = question
-	c.thinkStart = time.Time{}
-	c.mu.Unlock()
-
-	go func() {
-		ch, err := c.provider.Stream(ctx, llm.Request{History: history})
-		if err != nil {
-			c.events <- llm.Event{Kind: llm.EventError, Err: err}
-			return
-		}
-		for ev := range ch {
-			c.events <- ev
-		}
-	}()
+func (c *ChatApp) reply() *msgView {
+	i := len(c.chat.entries) - 1
+	if i < 0 || !c.chat.entries[i].Streaming {
+		i = c.chat.append(msgView{Role: llm.RoleAssistant, Streaming: true})
+	}
+	c.chat.invalidate(i)
+	return &c.chat.entries[i]
 }
 
-// onEvent 归一化事件 → 界面状态与落盘。
-func (c *ChatApp) onEvent(ev llm.Event) {
-	switch ev.Kind {
-	case llm.EventThinkingDelta:
-		c.mu.Lock()
-		if c.thinkStart.IsZero() {
-			c.thinkStart = time.Now()
+func (c *ChatApp) sealReply() {
+	i := len(c.chat.entries) - 1
+	if i >= 0 && c.chat.entries[i].Streaming {
+		v := &c.chat.entries[i]
+		if v.Text == "" && v.Thinking == "" {
+			c.chat.removeLast()
+		} else {
+			v.Streaming = false
 		}
-		c.mu.Unlock()
-		c.updateLast(func(m *msgView) {
-			m.Thinking += ev.Text
-			m.Collapsed = false // 流式期间展开
-		})
-		c.status.Set("思考中…")
+	}
+	c.leading.Reset()
+	c.thinking = time.Time{}
+}
 
-	case llm.EventTextDelta:
-		c.updateLast(func(m *msgView) {
-			// 首个正文到达:折叠思考并定格耗时
-			if !m.Collapsed && m.Thinking != "" {
-				m.Collapsed = true
-				c.mu.Lock()
-				if !c.thinkStart.IsZero() {
-					m.ThinkMS = time.Since(c.thinkStart).Milliseconds()
-				}
-				c.mu.Unlock()
-			}
-			m.Text += ev.Text
-			m.Streaming = false
-		})
-		c.status.Set("回复中…(Ctrl+C 中断)")
-
-	case llm.EventDone:
-		c.mu.Lock()
-		c.streaming = false
+func (c *ChatApp) finishStream() {
+	c.turn = nil
+	if c.cancel != nil {
+		c.cancel()
 		c.cancel = nil
+	}
+	c.sealReply()
+	for id, i := range c.pending {
+		c.chat.entries[i].Tool.Interrupted = true
+		c.chat.invalidate(i)
+		delete(c.pending, id)
+	}
+	c.redraw()
+}
+
+func (c *ChatApp) onEvent(ev agent.Event) {
+	switch ev.Kind {
+	case agent.EventThinkingDelta:
+		if c.thinking.IsZero() {
+			c.thinking = time.Now()
+		}
+		c.reply().Thinking += ev.Text
+		c.status.Set("思考中…")
+	case agent.EventTextDelta:
+		c.appendReplyText(ev.Text)
+	case agent.EventToolStart:
+		c.sealReply()
+		c.pending[ev.ToolID] = c.chat.append(msgView{
+			Tool: newToolView(ev.ToolName, ev.ArgsSummary, ev.ToolArgs),
+		})
+		c.status.Set(fmt.Sprintf("执行 %s…", ev.ToolName))
+	case agent.EventToolEnd:
+		if i, ok := c.pending[ev.ToolID]; ok {
+			t := c.chat.entries[i].Tool
+			t.Result, t.Diff = ev.ToolOutput, ev.ToolDiff
+			t.Done, t.IsError, t.ElapsedMS = true, ev.IsError, ev.ElapsedMS
+			c.chat.invalidate(i)
+			delete(c.pending, ev.ToolID)
+		}
+		if len(c.pending) == 0 {
+			c.status.Set("请求中…")
+		}
+		c.redraw()
+	case agent.EventTurnDone:
+		c.finishStream()
+		c.saveTurn(ev, "")
 		c.totals.InputTokens += ev.Usage.InputTokens
 		c.totals.OutputTokens += ev.Usage.OutputTokens
 		c.totals.CachedTokens += ev.Usage.CachedTokens
-		user := c.curUser
-		c.mu.Unlock()
-
-		var blocks []llm.Block
-		if ev.Message != nil {
-			blocks = ev.Message.Blocks
-		}
-		c.finishTurn(user, blocks, ev.Usage, "")
-
-	case llm.EventError:
-		c.mu.Lock()
-		c.streaming = false
-		c.cancel = nil
-		user := c.curUser
-		c.mu.Unlock()
+		c.status.Set(fmt.Sprintf("就绪 · 累计 ↑%d ↓%d token · 上轮 %dms",
+			c.totals.InputTokens+c.totals.CachedTokens, c.totals.OutputTokens, ev.Usage.ElapsedMS))
+	case agent.EventError:
+		c.finishStream()
 		msg := "请求失败"
 		if ev.Err != nil {
 			msg = ev.Err.Error()
 		}
-		c.updateLast(func(m *msgView) {
-			m.Streaming = false
-			m.Err = msg
-			// 纯思考无正文:不折叠
-			if m.Text == "" && m.Thinking != "" {
-				m.Collapsed = false
-			}
-		})
-		c.finishTurn(user, nil, llm.Usage{}, msg)
-		c.status.Set("错误:" + truncateRunes(msg, 60))
+		c.chat.append(msgView{Role: llm.RoleAssistant, Err: msg})
+		if len(ev.Turn) > 0 {
+			c.saveTurn(ev, msg)
+		}
+		c.status.Set("错误: " + clipLine(msg, 60))
 	}
 }
 
-// finishTurn 收尾:更新视图完成态 + 会话落盘 + 状态栏。
-func (c *ChatApp) finishTurn(user string, blocks []llm.Block, usage llm.Usage, errMsg string) {
-	if len(blocks) > 0 {
-		c.updateLast(func(m *msgView) { m.Streaming = false })
-	}
-	err := c.session.AppendTurn(store.Turn{
-		TS:     time.Now(),
-		User:   user,
-		Blocks: blocks,
-		Usage:  usage,
-		Err:    errMsg,
-	})
-	if err != nil {
-		logx.Dev().Info("会话写入失败", "err", err.Error())
-	}
-	if errMsg == "" {
-		c.mu.Lock()
-		t := c.totals
-		c.mu.Unlock()
-		c.status.Set(fmt.Sprintf("就绪 · 累计 ↑%d ↓%d token · 上轮 %dms",
-			t.InputTokens+t.CachedTokens, t.OutputTokens, usage.ElapsedMS))
-	}
-}
-
-// updateLast 修改最后一条消息视图。
-func (c *ChatApp) updateLast(fn func(m *msgView)) {
-	views := c.msgs.Get()
-	if len(views) == 0 {
+func (c *ChatApp) appendReplyText(text string) {
+	i := len(c.chat.entries) - 1
+	started := i >= 0 && c.chat.entries[i].Streaming && c.chat.entries[i].Text != ""
+	if !started && strings.TrimSpace(text) == "" {
+		c.leading.WriteString(text)
 		return
 	}
-	fn(&views[len(views)-1])
-	c.msgs.Set(views)
+	m := c.reply()
+	if !started {
+		m.Text = c.leading.String()
+		c.leading.Reset()
+		if m.Thinking != "" {
+			m.ThinkMS = time.Since(c.thinking).Milliseconds()
+			if c.chat.follow && !m.Collapsed {
+				m.Collapsed = true
+				c.chat.tailEnd = 0
+			}
+		}
+	}
+	m.Text += text
+	c.status.Set("回复中…")
 }
 
-// toggleLastThinking Ctrl+T:展开/折叠最后一条助手消息的思考。
-func (c *ChatApp) toggleLastThinking() {
-	views := c.msgs.Get()
-	for i := len(views) - 1; i >= 0; i-- {
-		if views[i].Role == llm.RoleAssistant && views[i].Thinking != "" {
-			views[i].Collapsed = !views[i].Collapsed
-			if views[i].ThinkMS == 0 && !views[i].Collapsed {
-				views[i].ThinkMS = -1 // 未知耗时:展示为"思考"
+func (c *ChatApp) saveTurn(ev agent.Event, errMsg string) {
+	if err := c.session.AppendTurn(store.Turn{
+		TS: time.Now(), User: c.user, Messages: ev.Turn, Usage: ev.Usage, Err: errMsg,
+	}); err != nil {
+		logx.Dev().Info("会话写入失败", "err", err.Error())
+	}
+}
+
+func (c *ChatApp) Run() error {
+	app, err := newTerminalApp(tui.WithRootComponent(c), tui.WithMouse())
+	if err != nil {
+		return err
+	}
+	defer app.Close()
+	defer c.finishStream()
+	if err := app.Open(); err != nil {
+		return err
+	}
+
+	frames := time.NewTicker(time.Second / 60)
+	defer frames.Stop()
+	var typed, delta strings.Builder
+	var deltaKind agent.EventKind
+	var nextDeltaFrame time.Time
+	flushInput := func() {
+		if typed.Len() != 0 {
+			c.editor.InsertText(typed.String())
+			typed.Reset()
+		}
+	}
+	flushDelta := func() {
+		if delta.Len() != 0 {
+			c.onEvent(agent.Event{Kind: deltaKind, Text: delta.String()})
+			delta.Reset()
+			nextDeltaFrame = time.Now().Add(time.Second / 30)
+		}
+	}
+	for {
+		select {
+		case <-app.StopCh():
+			return nil
+		case ev := <-app.Events():
+			if key, ok := ev.(tui.KeyEvent); ok && c.editor.IsFocused() {
+				if r, insert := inputRune(key); insert {
+					if c.turn == nil {
+						typed.WriteRune(r)
+					}
+					continue
+				}
+				if c.turn != nil && (key.Key == tui.KeyBackspace || key.Key == tui.KeyDelete) {
+					continue
+				}
 			}
-			c.msgs.Set(views)
-			return
+			flushInput()
+			if mouse, ok := ev.(tui.MouseEvent); !ok || (mouse.Button != tui.MouseWheelUp && mouse.Button != tui.MouseWheelDown) {
+				flushDelta()
+			}
+			app.Dispatch(ev)
+		case ev, ok := <-c.turn:
+			if ok && (ev.Kind == agent.EventTextDelta || ev.Kind == agent.EventThinkingDelta) {
+				if ev.Kind != deltaKind {
+					flushDelta()
+					deltaKind = ev.Kind
+				}
+				delta.WriteString(ev.Text)
+				continue
+			}
+			flushDelta()
+			if !ok {
+				ev = agent.Event{Kind: agent.EventError, Err: fmt.Errorf("生成流意外中断")}
+			}
+			c.onEvent(ev)
+		case now := <-frames.C:
+			flushInput()
+			if !now.Before(nextDeltaFrame) {
+				flushDelta()
+			}
+			app.Render()
 		}
 	}
 }
 
-// toggleThinking 点击折叠行展开/收起指定消息。
-func (c *ChatApp) toggleThinking(i int) {
-	views := c.msgs.Get()
-	if i < 0 || i >= len(views) {
-		return
+func inputRune(key tui.KeyEvent) (rune, bool) {
+	if key.Key == tui.KeyRune && key.Mod&^tui.ModShift == 0 {
+		return key.Rune, true
 	}
-	if views[i].Thinking == "" {
-		return
+	if (key.Key == tui.KeyRune && key.Mod == tui.ModCtrl && key.Rune == 'j') ||
+		(key.Key == tui.KeyEnter && (key.Mod == tui.ModShift || key.Mod == tui.ModAlt)) {
+		return '\n', true
 	}
-	views[i].Collapsed = !views[i].Collapsed
-	c.msgs.Set(views)
-}
-
-// Run 启动应用(阻塞)。
-func (c *ChatApp) Run() error {
-	app, err := tui.NewApp(tui.WithRootComponent(c))
-	if err != nil {
-		return err
-	}
-	c.app = app
-	defer app.Close()
-	return app.Run()
-}
-
-func truncateRunes(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n]) + "…"
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
+	return 0, false
 }

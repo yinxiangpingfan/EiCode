@@ -1,6 +1,8 @@
 package store
 
 import (
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,5 +130,112 @@ func TestCorruptFallsBackToNew(t *testing.T) {
 	}
 	if s.ID == "abc" {
 		t.Fatalf("不应复用损坏会话 id")
+	}
+}
+
+// TestTurnMessagesRoundTrip 工具轮落盘与恢复:tool_use/tool_result/签名思考块往返。
+func TestTurnMessagesRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	rootOverride = dir
+	logx.Init(dir, "off")
+	defer func() { rootOverride = "" }()
+
+	s, err := Open("/proj/x", "anthropic", "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	const diff = "--- a.go\n+++ a.go\n@@ -1 +1 @@\n-before\n+after\n"
+	turn := []llm.Message{
+		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "读文件"}}},
+		{Role: llm.RoleAssistant, Blocks: []llm.Block{
+			{Kind: llm.BlockThinking, Text: "想", Signature: "sig-1"},
+			{Kind: llm.BlockToolUse, ToolUse: &llm.ToolUse{ID: "t1", Name: "read", Input: json.RawMessage(`{"path":"a.go"}`)}},
+			{Kind: llm.BlockToolUse, ToolUse: &llm.ToolUse{ID: "t2", Name: "edit", Input: json.RawMessage(`{"path":"a.go","old_text":"before","new_text":"after"}`)}},
+		}},
+		{Role: llm.RoleUser, Blocks: []llm.Block{
+			{Kind: llm.BlockToolResult, ToolResult: &llm.ToolResult{ToolID: "t1", Name: "read", Content: "内容", IsError: false}},
+			{Kind: llm.BlockToolResult, ToolResult: &llm.ToolResult{ToolID: "t2", Name: "edit", Content: "Replaced text", Diff: diff}},
+		}},
+		{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "完成"}}},
+	}
+	if err := s.AppendTurn(Turn{TS: time.Now(), User: "读文件", Messages: turn, Usage: llm.Usage{InputTokens: 3, OutputTokens: 4}}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	// 重新打开:历史应含全部 4 条消息,块字段完整
+	s2, err := Open("/proj/x", "anthropic", "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	if len(s2.History) != 4 {
+		t.Fatalf("历史应 4 条: %d", len(s2.History))
+	}
+	assistant := s2.History[1]
+	if assistant.Blocks[0].Kind != llm.BlockThinking || assistant.Blocks[0].Signature != "sig-1" {
+		t.Fatalf("思考块签名: %+v", assistant.Blocks[0])
+	}
+	tu := assistant.Blocks[1].ToolUse
+	if tu == nil || tu.ID != "t1" || tu.Name != "read" || string(tu.Input) != `{"path":"a.go"}` {
+		t.Fatalf("tool_use 往返: %+v", tu)
+	}
+	tr := s2.History[2].Blocks[0].ToolResult
+	if tr == nil || tr.ToolID != "t1" || tr.Content != "内容" || tr.IsError || tr.Diff != "" {
+		t.Fatalf("tool_result 往返: %+v", tr)
+	}
+	edit := s2.History[2].Blocks[1].ToolResult
+	if edit == nil || edit.ToolID != "t2" || edit.Content != "Replaced text" || edit.Diff != diff {
+		t.Fatalf("edit diff did not survive session reload: %+v", edit)
+	}
+	if s2.History[3].Text() != "完成" {
+		t.Fatalf("最终消息: %+v", s2.History[3])
+	}
+}
+
+// TestLegacyTurnCompat 旧格式 turn 行(无 messages)照常加载。
+func TestLegacyTurnCompat(t *testing.T) {
+	dir := t.TempDir()
+	rootOverride = dir
+	logx.Init(dir, "off")
+	defer func() { rootOverride = "" }()
+
+	// 手工构造一个旧格式会话文件
+	projDir := filepath.Join(dir, "projects", encodeCwd("/proj/legacy"))
+	os.MkdirAll(projDir, 0o755)
+	f, _ := os.Create(filepath.Join(projDir, "session-20250101-000000-abc123.jsonl"))
+	io.WriteString(f, `{"type":"meta","id":"abc123","started_at":"2025-01-01T00:00:00Z","cwd":"/proj/legacy","provider":"anthropic","model":"claude","version":"0.1.0"}`+"\n")
+	io.WriteString(f, `{"type":"turn","ts":"2025-01-01T00:00:01Z","user":"旧问题","blocks":[{"kind":"thinking","text":"旧思考"},{"kind":"text","text":"旧回答"}],"usage":{"input_tokens":1,"output_tokens":2,"cached_tokens":0,"elapsed_ms":10}}`+"\n")
+	f.Close()
+
+	s, err := Open("/proj/legacy", "anthropic", "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if len(s.History) != 2 {
+		t.Fatalf("旧格式应重建 2 条: %d", len(s.History))
+	}
+	if s.History[0].Role != llm.RoleUser || s.History[0].Text() != "旧问题" {
+		t.Fatalf("user: %+v", s.History[0])
+	}
+	if s.History[1].Blocks[0].Kind != llm.BlockThinking || s.History[1].Blocks[1].Text != "旧回答" {
+		t.Fatalf("assistant: %+v", s.History[1].Blocks)
+	}
+
+	// 新旧混写:旧会话继续追加新格式轮
+	if err := s.AppendTurn(Turn{TS: time.Now(), User: "新问题", Messages: []llm.Message{
+		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "新问题"}}},
+		{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "新回答"}}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s2, _ := Open("/proj/legacy", "anthropic", "claude")
+	defer s2.Close()
+	if len(s2.History) != 4 {
+		t.Fatalf("混写应 4 条: %d", len(s2.History))
 	}
 }

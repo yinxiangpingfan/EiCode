@@ -2,9 +2,13 @@
 // 契约与不变式的权威定义见本目录 SPEC.md。
 package llm
 
-import "context"
+import (
+	"context"
+	"encoding/json"
+)
 
-// Role 会话角色。
+// Role 会话角色。工具结果作为 user 角色消息回传(anthropic 语义;
+// openai 系适配器将其转成各家要求的消息形态)。
 type Role string
 
 const (
@@ -12,18 +16,42 @@ const (
 	RoleAssistant Role = "assistant"
 )
 
-// BlockKind 消息内容块种类:思考 | 正文。
+// BlockKind 消息内容块种类:思考 | 正文 | 工具调用 | 工具结果。
 type BlockKind int
 
 const (
 	BlockThinking BlockKind = iota
 	BlockText
+	BlockToolUse
+	BlockToolResult
 )
 
-// Block 顺序保留的内容块;思考块仅用于展示,不入历史。
+// ToolUse 一次工具调用(assistant 消息内);Input 为参数 JSON。
+type ToolUse struct {
+	ID    string
+	Name  string
+	Input json.RawMessage
+}
+
+// ToolResult 工具执行结果(user 消息内的块);Content 为回灌文本。
+type ToolResult struct {
+	ToolID  string
+	Name    string
+	Content string
+	IsError bool
+	Diff    string `json:"-"` // Local display data; provider payloads use Content.
+}
+
+// Block 顺序保留的内容块。
+// Signature 承载:anthropic thinking 签名 / responses encrypted reasoning item(JSON);
+// Redacted 表示 anthropic redacted_thinking(数据在 Signature)。
 type Block struct {
-	Kind BlockKind
-	Text string
+	Kind       BlockKind
+	Text       string
+	Signature  string
+	Redacted   bool
+	ToolUse    *ToolUse
+	ToolResult *ToolResult
 }
 
 // Message 一条消息:角色 + 有序内容块。
@@ -43,13 +71,15 @@ func (m Message) Text() string {
 	return s
 }
 
-// TextOnly 剔除思考块,用于下一轮请求的历史重建(架构决策)。
+// TextOnly 剔除思考块(正文与工具块保留),供 openai 系历史重建;
+// anthropic 全量保留(带签名思考块必须回传),见各适配器。
 func (m Message) TextOnly() Message {
 	out := Message{Role: m.Role}
 	for _, b := range m.Blocks {
-		if b.Kind == BlockText {
-			out.Blocks = append(out.Blocks, b)
+		if b.Kind == BlockThinking {
+			continue
 		}
+		out.Blocks = append(out.Blocks, b)
 	}
 	return out
 }
@@ -68,11 +98,19 @@ type ThinkingOpts struct {
 	BudgetTokens uint
 }
 
+// ToolDef 中性工具定义;适配器负责转成各家 wire 格式。
+type ToolDef struct {
+	Name        string
+	Description string
+	Schema      json.RawMessage // 参数 JSON Schema
+}
+
 // Request 一次流式请求。
 type Request struct {
 	Model    string    // 空则用 Provider 构造时的默认模型
 	History  []Message // 完整多轮历史,末条通常为本轮用户输入
 	Thinking *ThinkingOpts
+	Tools    []ToolDef // 空 = 不启用工具(纯对话)
 }
 
 // Usage 用量与耗时。
@@ -112,12 +150,13 @@ type Provider interface {
 
 // Aggregator 适配器共用:把 delta 流聚合成有序 Blocks 的助手消息。
 type Aggregator struct {
-	msg Message
+	msg       Message
+	toolIndex map[string]int
 }
 
 // NewAggregator 新建一个助手消息聚合器。
 func NewAggregator() *Aggregator {
-	return &Aggregator{Message{Role: RoleAssistant}}
+	return &Aggregator{msg: Message{Role: RoleAssistant}}
 }
 
 // Add 追加一个增量;思考与正文各自聚块,顺序保留。
@@ -138,6 +177,76 @@ func (a *Aggregator) AddThinking(s string) { a.Add(BlockThinking, s) }
 
 // AddText 追加正文增量。
 func (a *Aggregator) AddText(s string) { a.Add(BlockText, s) }
+
+// SignLastThinking 为最后一个思考块附加签名(anthropic signature_delta)。
+func (a *Aggregator) SignLastThinking(sig string) {
+	for i := len(a.msg.Blocks) - 1; i >= 0; i-- {
+		if a.msg.Blocks[i].Kind == BlockThinking {
+			a.msg.Blocks[i].Signature = sig
+			return
+		}
+	}
+}
+
+// AddRedactedThinking 记录一个 redacted_thinking 块(anthropic;不透明数据存 Signature)。
+func (a *Aggregator) AddRedactedThinking(data string) {
+	a.msg.Blocks = append(a.msg.Blocks, Block{
+		Kind: BlockThinking, Text: "[Reasoning redacted]", Signature: data, Redacted: true,
+	})
+}
+
+// EnsureThinkingSignature 为首个未签名思考块补签名;没有思考块则追加一个空文本思考块
+// (responses:reasoning item 在 completed 时整体到达,加密载荷存 Signature)。
+func (a *Aggregator) EnsureThinkingSignature(sig string) {
+	for i := range a.msg.Blocks {
+		b := &a.msg.Blocks[i]
+		if b.Kind == BlockThinking && !b.Redacted && b.Signature == "" {
+			b.Signature = sig
+			return
+		}
+	}
+	a.msg.Blocks = append(a.msg.Blocks, Block{Kind: BlockThinking, Signature: sig})
+}
+
+// ToolUseStart 记录一个工具调用开始(anthropic content_block_start /
+// openaichat 首个 tool_calls 片段 / responses function_call item)。
+func (a *Aggregator) ToolUseStart(id, name string) {
+	if a.toolIndex == nil {
+		a.toolIndex = map[string]int{}
+	}
+	if _, ok := a.toolIndex[id]; ok {
+		return
+	}
+	a.msg.Blocks = append(a.msg.Blocks, Block{
+		Kind: BlockToolUse,
+		ToolUse: &ToolUse{ID: id, Name: name, Input: json.RawMessage(nil)},
+	})
+	a.toolIndex[id] = len(a.msg.Blocks) - 1
+}
+
+// ToolUseInput 追加某工具调用的参数 JSON 片段(流式分片拼接)。
+func (a *Aggregator) ToolUseInput(id, fragment string) {
+	if a.toolIndex == nil {
+		return
+	}
+	i, ok := a.toolIndex[id]
+	if !ok {
+		return
+	}
+	tu := a.msg.Blocks[i].ToolUse
+	tu.Input = json.RawMessage(string(tu.Input) + fragment)
+}
+
+// ToolUses 返回聚合出的全部工具调用(按出现顺序)。
+func (a *Aggregator) ToolUses() []ToolUse {
+	var out []ToolUse
+	for _, b := range a.msg.Blocks {
+		if b.Kind == BlockToolUse && b.ToolUse != nil {
+			out = append(out, *b.ToolUse)
+		}
+	}
+	return out
+}
 
 // Message 返回聚合出的消息。
 func (a *Aggregator) Message() Message { return a.msg }

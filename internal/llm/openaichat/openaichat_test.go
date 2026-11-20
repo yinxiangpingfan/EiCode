@@ -126,3 +126,126 @@ func TestStreamMidStreamError(t *testing.T) {
 		t.Fatalf("应单个含 boom 的 Error: %+v", evs)
 	}
 }
+
+// TestToolRoundTrip delta.tool_calls 聚合 + 历史 tool_calls/role:tool 回传。
+func TestToolRoundTrip(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &gotBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, strings.Join([]string{
+			`data: {"choices":[{"delta":{"reasoning_content":"要搜内容"}}]}`,
+			``,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"grep","arguments":""}}]}}]}`,
+			``,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"pat"}}]}}]}`,
+			``,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"tern\":\"foo\"}"}}]}}]}`,
+			``,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":9,"completion_tokens":5}}`,
+			``,
+			`data: [DONE]`,
+			``,
+		}, "\n"))
+		w.(http.Flusher).Flush()
+	}))
+	defer srv.Close()
+
+	hist := []llm.Message{
+		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "搜 foo"}}},
+		{Role: llm.RoleAssistant, Blocks: []llm.Block{
+			{Kind: llm.BlockText, Text: "我来搜"},
+			{Kind: llm.BlockToolUse, ToolUse: &llm.ToolUse{ID: "call_0", Name: "grep", Input: json.RawMessage(`{"pattern":"foo"}`)}},
+		}},
+		{Role: llm.RoleUser, Blocks: []llm.Block{
+			{Kind: llm.BlockToolResult, ToolResult: &llm.ToolResult{ToolID: "call_0", Name: "grep", Content: "a.go:1:foo", Diff: "local-edit-diff-preview"}},
+		}},
+	}
+	p := New(&config.Config{BaseURL: srv.URL, APIKey: "sk-test", Model: "m"})
+	ch, err := p.Stream(context.Background(), llm.Request{
+		History: hist,
+		Tools:   []llm.ToolDef{{Name: "grep", Description: "search", Schema: json.RawMessage(`{"type":"object"}`)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := collect(ch)
+	var done llm.Event
+	for _, e := range evs {
+		if e.Kind == llm.EventDone {
+			done = e
+		}
+	}
+	if done.Message == nil {
+		t.Fatalf("缺 Done: %+v", evs)
+	}
+	var use *llm.ToolUse
+	for _, b := range done.Message.Blocks {
+		if b.Kind == llm.BlockToolUse {
+			use = b.ToolUse
+		}
+	}
+	if use == nil || use.ID != "call_1" || use.Name != "grep" || string(use.Input) != `{"pattern":"foo"}` {
+		t.Fatalf("tool_calls 聚合: %+v", done.Message.Blocks)
+	}
+
+	// wire:tools 格式;assistant 带 tool_calls(文本与工具同存);tool 结果为 role:"tool"
+	tools := gotBody["tools"].([]any)
+	t0 := tools[0].(map[string]any)
+	if t0["type"] != "function" {
+		t.Fatalf("tools wire: %+v", t0)
+	}
+	fn := t0["function"].(map[string]any)
+	if fn["name"] != "grep" || fn["parameters"] == nil {
+		t.Fatalf("function def: %+v", fn)
+	}
+	msgs := gotBody["messages"].([]any)
+	if len(msgs) != 3 {
+		t.Fatalf("messages: %d %v", len(msgs), msgs)
+	}
+	b1, _ := json.Marshal(msgs[1])
+	if !strings.Contains(string(b1), `"tool_calls"`) || !strings.Contains(string(b1), `"call_0"`) ||
+		!strings.Contains(string(b1), `"arguments":"{\"pattern\":\"foo\"}"`) {
+		t.Fatalf("assistant tool_calls 回传: %s", b1)
+	}
+	b2 := msgs[2].(map[string]any)
+	if b2["role"] != "tool" || b2["tool_call_id"] != "call_0" || b2["content"] != "a.go:1:foo" {
+		t.Fatalf("role:tool 消息: %+v", b2)
+	}
+	encoded, _ := json.Marshal(b2)
+	if strings.Contains(string(encoded), "local-edit-diff-preview") {
+		t.Fatalf("local diff was serialized to the model: %s", encoded)
+	}
+}
+
+// TestDeepSeekToolPatch DeepSeek 端点:工具轮 assistant 消息补 reasoning_content 空字段。
+func TestDeepSeekToolPatch(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &gotBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: [DONE]\n\n")
+		w.(http.Flusher).Flush()
+	}))
+	defer srv.Close()
+
+	hist := []llm.Message{
+		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "问"}}},
+		{Role: llm.RoleAssistant, Blocks: []llm.Block{
+			{Kind: llm.BlockToolUse, ToolUse: &llm.ToolUse{ID: "c1", Name: "read", Input: json.RawMessage(`{}`)}},
+		}},
+		{Role: llm.RoleUser, Blocks: []llm.Block{
+			{Kind: llm.BlockToolResult, ToolResult: &llm.ToolResult{ToolID: "c1", Name: "read", Content: "ok"}},
+		}},
+	}
+	p := New(&config.Config{BaseURL: srv.URL, APIKey: "k", Model: "deepseek-chat"})
+	p.deepseek = true // 测试服务器 URL 不含 deepseek,直接置位(URL 识别逻辑由 New 负责)
+	ch, _ := p.Stream(context.Background(), llm.Request{History: hist})
+	collect(ch)
+	b1, _ := json.Marshal(gotBody["messages"].([]any)[1])
+	if !strings.Contains(string(b1), `"reasoning_content":""`) {
+		t.Fatalf("DeepSeek 工具轮 assistant 应带空 reasoning_content: %s", b1)
+	}
+}
