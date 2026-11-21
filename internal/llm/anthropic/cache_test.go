@@ -57,7 +57,7 @@ func TestRequestShapeStable(t *testing.T) {
 
 	ch, err := New(cfg(srv.URL)).Stream(context.Background(), llm.Request{
 		History: history(), System: "# Identity\n\nstable",
-		Tools:   []llm.ToolDef{{Name: "read", Description: "d", Schema: json.RawMessage(`{"type":"object"}`)}},
+		Tools: []llm.ToolDef{{Name: "read", Description: "d", Schema: json.RawMessage(`{"type":"object"}`)}},
 	})
 	if err != nil {
 		t.Fatal(err)

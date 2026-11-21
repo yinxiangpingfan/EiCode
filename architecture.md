@@ -29,10 +29,11 @@ type Provider interface {
     Name() string
     Stream(ctx context.Context, req Request) (<-chan Event, error)
 }
-// Request{ Model; History []Message; Thinking *ThinkingOpts; Tools []ToolDef }
-// Message{ Role; Blocks []Block };Block = Thinking{Text,Signature,Redacted} | Text{Text}
+// Request{ Model; History []Message; Thinking *ThinkingOpts; Tools []ToolDef; System string; CacheKey string }
+// Message{ Role; Origin; Blocks []Block };Block = Thinking{Text,Signature,Redacted} | Text{Text}
 //          | ToolUse{ID,Name,Input} | ToolResult{ToolID,Name,Content,IsError}
 // ToolResult 以 user 消息块表示(anthropic 语义原生;openai 系适配器转 role:"tool"/function_call_output)
+// Origin(env/reminder)标记系统注入消息,仅持久化与展示用,不参与协议编码
 // Event{ Kind: ThinkingDelta|TextDelta|Done|Error; Text; Usage; Err }
 // Usage{ InputTokens, OutputTokens, CachedTokens uint64; ElapsedMS int64 } —— 附在 Done 上
 ```
@@ -95,6 +96,16 @@ GSX 描述全屏布局，go-tui 主线程处理键鼠、Agent 增量及视口渲
 - `internal/tool` 统一 Tool 接口与注册层:Registry.Execute 三步链(参数 JSON 对象 → Validate 无副作用预检 → Execute),错误文案即工具结果回灌;edit 唯一匹配语义;结果 50KB 截断;详见其 SPEC。
 - `internal/agent` ReAct 循环:流式 → 归一化结束信号判定 → 见 ToolUse 分批执行(连续 CanParallel 并发、不可并行独占,结果按原 tool_use 顺序回灌)→ 回灌再请求,直到无工具调用/触顶/取消/截止/请求或协议错误;对 TUI 只暴露事件 channel。每次用户请求有模型调用上限(默认 100,`max_model_calls` 可调),触顶最后一轮无工具文字收尾;Plan 模式由执行入口强制工具权限。审批与子 agent 委派为后续日程。
 - 工具命名对齐 Claude Code(read/write/edit/glob/grep/bash)。内置系统指令、工具说明与回灌文案由 `eicode-prompts` 统一维护；指令选择、工具权限和执行留在各自的模块。
+
+## 提示词分层与缓存拓扑
+
+请求前缀按「越稳定越靠前」分两个通道:
+
+- **可缓存通道**(内容恒定):稳定系统提示词(六模块按优先级拼接,与模式无关)+ 工具表(六工具声明不随模式裁剪、描述字节级一致)。切协议/换会话才变。
+- **对话通道**(追加式增长):环境快照消息(会话首条,`internal/envsnap` 采集,`<env>` 块;会话内不变)→ 对话历史 → 运行时补充消息(agent 注入的 `<system-reminder>`,user 角色持久入历史:Plan 节奏提醒、git 变更补发、触顶收尾)。
+- **缓存落地**:anthropic 请求顶层 `cache_control`(自动模式);openai 两协议附 `prompt_cache_key`=会话 id;DeepSeek 端点另按 `prompt_cache_hit_tokens` 读缓存命中。模式切换不重建缓存;外部工具上线等未来通知复用补充消息通道。
+
+评估手段:usage 缓存字段(输入总量已含命中,另列缓存读/写)+ `docs/prompt-eval-scenarios.md` 人工场景手册。
 
 ## 决策记录
 

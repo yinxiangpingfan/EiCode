@@ -87,7 +87,9 @@ func TestReminderWrapper(t *testing.T) {
 
 // Plan 注入节奏:第 1 轮完整,2-5 精简,第 6/11 轮重复完整。
 func TestPlanReminderCadence(t *testing.T) {
-	full := func(s string) bool { return strings.Contains(s, "Plan mode is active") && strings.Contains(s, "Read-only exploration") }
+	full := func(s string) bool {
+		return strings.Contains(s, "Plan mode is active") && strings.Contains(s, "Read-only exploration")
+	}
 	minimal := func(s string) bool { return strings.Contains(s, "Plan mode is still active") }
 	cases := []struct {
 		turn int

@@ -44,8 +44,8 @@ func TestPlanCadenceInjection(t *testing.T) {
 	cwd := t.TempDir()
 	tools, _ := tool.Builtin(cwd)
 	for _, tc := range []struct {
-		turn  int
-		full  bool
+		turn int
+		full bool
 	}{
 		{2, false}, {6, true},
 	} {

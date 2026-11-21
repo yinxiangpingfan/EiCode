@@ -9,12 +9,12 @@ import (
 
 // 模块优先级:间隔 100,便于后续新模块按优先级插位;拼接顺序恒定(保前缀缓存)。
 const (
-	PriorityIdentity   = 100 // 身份
-	PriorityBehavior   = 200 // 行为
-	PriorityToolUse    = 300 // 工具使用
-	PriorityCodeStyle  = 400 // 代码规范
-	PrioritySafety     = 500 // 安全边界
-	PriorityOutput     = 600 // 输出风格
+	PriorityIdentity  = 100 // 身份
+	PriorityBehavior  = 200 // 行为
+	PriorityToolUse   = 300 // 工具使用
+	PriorityCodeStyle = 400 // 代码规范
+	PrioritySafety    = 500 // 安全边界
+	PriorityOutput    = 600 // 输出风格
 )
 
 // SystemModule 系统提示词的一个稳定模块。

@@ -119,7 +119,7 @@ func (a *Agent) SetGitBaseline(g envsnap.GitState) { a.git.setBaseline(g) }
 // 已完成与可确认的结果照常回灌并落盘。
 func (a *Agent) Run(ctx context.Context, history []llm.Message, opts RunOpts) <-chan Event {
 	if opts.MaxModelCalls <= 0 {
-	opts.MaxModelCalls = DefaultMaxModelCalls
+		opts.MaxModelCalls = DefaultMaxModelCalls
 	}
 	if opts.PlanTurns <= 0 {
 		opts.PlanTurns = 1

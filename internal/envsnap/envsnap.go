@@ -17,10 +17,10 @@ import (
 
 // Snapshot 一次环境采集的完整结果。
 type Snapshot struct {
-	Cwd       string
-	OS        string // runtime.GOOS/GOARCH
-	Date      string // 采集时刻,2006-01-02 15:04
-	Git       GitState
+	Cwd  string
+	OS   string // runtime.GOOS/GOARCH
+	Date string // 采集时刻,2006-01-02 15:04
+	Git  GitState
 }
 
 // GitState git 仓库的可比较状态摘要;非 git 目录 Repo=false。

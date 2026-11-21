@@ -65,12 +65,12 @@ type streamOpts struct {
 	IncludeUsage bool `json:"include_usage"`
 }
 type request struct {
-	Model         string      `json:"model"`
-	Messages      []wireMsg   `json:"messages"`
-	Stream        bool        `json:"stream"`
-	StreamOptions *streamOpts `json:"stream_options,omitempty"`
-	Tools         []wireTool  `json:"tools,omitempty"`
-	PromptCacheKey string     `json:"prompt_cache_key,omitempty"` // 会话 id,提高自动前缀缓存的命中路由
+	Model          string      `json:"model"`
+	Messages       []wireMsg   `json:"messages"`
+	Stream         bool        `json:"stream"`
+	StreamOptions  *streamOpts `json:"stream_options,omitempty"`
+	Tools          []wireTool  `json:"tools,omitempty"`
+	PromptCacheKey string      `json:"prompt_cache_key,omitempty"` // 会话 id,提高自动前缀缓存的命中路由
 }
 
 // toWire 内部消息 → wire 消息(一条内部消息可能展开为多条)。
@@ -148,6 +148,8 @@ type chunk struct {
 		PromptTokensDetail *struct {
 			CachedTokens uint64 `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
+		// DeepSeek 官方端点字段(自动上下文缓存);无 prompt_tokens_details 时作为缓存读命中来源
+		PromptCacheHitTokens uint64 `json:"prompt_cache_hit_tokens"`
 	} `json:"usage"`
 	Err *struct {
 		Message string `json:"message"`
@@ -185,11 +187,11 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 	}
 
 	body := request{
-		Model:         model,
-		Messages:      msgs,
-		Stream:        true,
-		StreamOptions: &streamOpts{IncludeUsage: true},
-		Tools:         tools,
+		Model:          model,
+		Messages:       msgs,
+		Stream:         true,
+		StreamOptions:  &streamOpts{IncludeUsage: true},
+		Tools:          tools,
 		PromptCacheKey: req.CacheKey,
 	}
 
@@ -260,6 +262,9 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 				usage.OutputTokens = c.Usage.CompletionTokens
 				if c.Usage.PromptTokensDetail != nil {
 					usage.CachedTokens = c.Usage.PromptTokensDetail.CachedTokens
+				}
+				if usage.CachedTokens == 0 {
+					usage.CachedTokens = c.Usage.PromptCacheHitTokens // DeepSeek 方言
 				}
 			}
 		})
