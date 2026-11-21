@@ -68,6 +68,22 @@ type blockJSON struct {
 	Diff    string `json:"diff,omitempty"`
 }
 
+func toMsgJSON(m llm.Message) msgJSON {
+	mj := msgJSON{Role: string(m.Role), Origin: m.Origin}
+	for _, b := range m.Blocks {
+		mj.Blocks = append(mj.Blocks, toBlockJSON(b))
+	}
+	return mj
+}
+
+func fromMsgJSON(mj msgJSON) llm.Message {
+	var blocks []llm.Block
+	for _, bj := range mj.Blocks {
+		blocks = append(blocks, fromBlockJSON(bj))
+	}
+	return llm.Message{Role: llm.Role(mj.Role), Origin: mj.Origin, Blocks: blocks}
+}
+
 func toBlockJSON(b llm.Block) blockJSON {
 	j := blockJSON{Kind: "text", Text: b.Text, Signature: b.Signature, Redacted: b.Redacted}
 	switch b.Kind {
@@ -114,13 +130,15 @@ func fromBlockJSON(j blockJSON) llm.Block {
 
 type msgJSON struct {
 	Role   string      `json:"role"`
+	Origin string      `json:"origin,omitempty"` // "" = 真实用户输入;env=环境快照;reminder=运行时补充
 	Blocks []blockJSON `json:"blocks"`
 }
 type usageJSON struct {
-	InputTokens  uint64 `json:"input_tokens"`
-	OutputTokens uint64 `json:"output_tokens"`
-	CachedTokens uint64 `json:"cached_tokens"`
-	ElapsedMS    int64  `json:"elapsed_ms"`
+	InputTokens      uint64 `json:"input_tokens"`
+	OutputTokens     uint64 `json:"output_tokens"`
+	CachedTokens     uint64 `json:"cached_tokens"`
+	CacheWriteTokens uint64 `json:"cache_write_tokens"`
+	ElapsedMS        int64  `json:"elapsed_ms"`
 }
 type metaJSON struct {
 	Type      string `json:"type"`
@@ -140,6 +158,12 @@ type turnJSON struct {
 	Usage    usageJSON   `json:"usage"`
 	Error    string      `json:"error,omitempty"`
 	End      string      `json:"end,omitempty"` // 终止原因(旧记录为空)
+}
+
+// envJSON 环境快照记录:会话首条系统级补充消息(独立于 turn,不计数轮次)。
+type envJSON struct {
+	Type    string  `json:"type"` // "env"
+	Message msgJSON `json:"message"`
 }
 
 // Root 返回 EiCode 数据根目录 ~/.eicode。
@@ -252,19 +276,17 @@ func (s *Session) AppendTurn(t Turn) error {
 		TS:   t.TS.Format(time.RFC3339),
 		User: t.User,
 		Usage: usageJSON{
-			InputTokens:  t.Usage.InputTokens,
-			OutputTokens: t.Usage.OutputTokens,
-			CachedTokens: t.Usage.CachedTokens,
-			ElapsedMS:    t.Usage.ElapsedMS,
+			InputTokens:      t.Usage.InputTokens,
+			OutputTokens:     t.Usage.OutputTokens,
+			CachedTokens:     t.Usage.CachedTokens,
+			CacheWriteTokens: t.Usage.CacheWriteTokens,
+			ElapsedMS:        t.Usage.ElapsedMS,
 		},
 		Error: t.Err,
 		End:   t.End,
 	}
 	for _, m := range t.Messages {
-		mj := msgJSON{Role: string(m.Role)}
-		for _, b := range m.Blocks {
-			mj.Blocks = append(mj.Blocks, toBlockJSON(b))
-		}
+		mj := toMsgJSON(m)
 		tj.Messages = append(tj.Messages, mj)
 	}
 	for _, b := range t.Blocks { // 兼容旧调用
@@ -296,6 +318,7 @@ func (s *Session) AppendTurn(t Turn) error {
 		"in", t.Usage.InputTokens,
 		"out", t.Usage.OutputTokens,
 		"cached", t.Usage.CachedTokens,
+		"cache_write", t.Usage.CacheWriteTokens,
 		"ms", t.Usage.ElapsedMS,
 		"status", status,
 	)
@@ -306,6 +329,25 @@ func (s *Session) AppendTurn(t Turn) error {
 	line, err := json.Marshal(tj)
 	if err != nil {
 		return fmt.Errorf("序列化 turn 失败: %w", err)
+	}
+	if _, err := s.file.Write(append(line, '\n')); err != nil {
+		return fmt.Errorf("写入会话文件失败: %w", err)
+	}
+	return nil
+}
+
+// AppendEnv 追加环境快照记录并置入历史(应在任何 turn 之前调用;会话首条)。
+// 文件层失败时仍更新内存历史,错误仅作提示(与 AppendTurn 同风格)。
+func (s *Session) AppendEnv(msg llm.Message) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.History = append(s.History, msg)
+	if s.file == nil {
+		return nil // 内存降级:只更新历史
+	}
+	line, err := json.Marshal(envJSON{Type: "env", Message: toMsgJSON(msg)})
+	if err != nil {
+		return fmt.Errorf("序列化 env 失败: %w", err)
 	}
 	if _, err := s.file.Write(append(line, '\n')); err != nil {
 		return fmt.Errorf("写入会话文件失败: %w", err)
@@ -405,6 +447,12 @@ func (s *Session) replay() bool {
 			s.Cwd = m.Cwd
 			s.Provider = m.Provider
 			s.Model = m.Model
+		case "env":
+			var ej envJSON
+			if err := json.Unmarshal([]byte(line), &ej); err != nil {
+				return false
+			}
+			s.History = append(s.History, fromMsgJSON(ej.Message))
 		case "turn":
 			var tj turnJSON
 			if err := json.Unmarshal([]byte(line), &tj); err != nil {
@@ -413,11 +461,7 @@ func (s *Session) replay() bool {
 			if len(tj.Messages) > 0 {
 				// 新格式:本轮全部消息交换照原序重建
 				for _, mj := range tj.Messages {
-					var blocks []llm.Block
-					for _, bj := range mj.Blocks {
-						blocks = append(blocks, fromBlockJSON(bj))
-					}
-					s.History = append(s.History, llm.Message{Role: llm.Role(mj.Role), Blocks: blocks})
+					s.History = append(s.History, fromMsgJSON(mj))
 				}
 				continue
 			}

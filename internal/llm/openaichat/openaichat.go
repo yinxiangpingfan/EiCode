@@ -70,6 +70,7 @@ type request struct {
 	Stream        bool        `json:"stream"`
 	StreamOptions *streamOpts `json:"stream_options,omitempty"`
 	Tools         []wireTool  `json:"tools,omitempty"`
+	PromptCacheKey string     `json:"prompt_cache_key,omitempty"` // 会话 id,提高自动前缀缓存的命中路由
 }
 
 // toWire 内部消息 → wire 消息(一条内部消息可能展开为多条)。
@@ -189,6 +190,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		Stream:        true,
 		StreamOptions: &streamOpts{IncludeUsage: true},
 		Tools:         tools,
+		PromptCacheKey: req.CacheKey,
 	}
 
 	ch := make(chan llm.Event, 16)

@@ -1,0 +1,89 @@
+// notice.go 运行时补充消息注入:agent 拥有注入时机(模式节奏、git 变更、预算收尾),
+// 统一生成 <system-reminder> 包裹的 user 消息,持久入历史(见 agent SPEC)。
+package agent
+
+import (
+	"sync"
+
+	"eicode/internal/envsnap"
+	"eicode/internal/llm"
+	"eicode/internal/prompts"
+	"eicode/internal/tool"
+)
+
+// gitWatcher 跨轮跟踪已告知模型的 git 状态;首次探测只建立基线不补发。
+// Agent 单实例顺序复用(TUI 同一时间只有一轮),锁仅作防御。
+type gitWatcher struct {
+	mu      sync.Mutex
+	last    *envsnap.GitState
+	enabled bool
+}
+
+func newGitWatcher(enabled bool) *gitWatcher { return &gitWatcher{enabled: enabled} }
+
+// notice 探测当前 git 状态;相对上次已知状态发生变化时返回补发文本,否则空串。
+func (w *gitWatcher) notice(cwd string) string {
+	if !w.isEnabled() {
+		return ""
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	cur := envsnap.ProbeGit(cwd)
+	if w.last != nil && !cur.Same(*w.last) {
+		w.last = &cur
+		return prompts.NoticeGitChanged(cur.Branch, cur.Head, cur.Dirty)
+	}
+	w.last = &cur
+	return ""
+}
+
+func (w *gitWatcher) isEnabled() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.enabled
+}
+
+func (w *gitWatcher) setEnabled(v bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.enabled = v
+}
+
+func (w *gitWatcher) setBaseline(g envsnap.GitState) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.last = &g
+}
+
+// reminderMessage 构造一条持久化的补充消息。
+func reminderMessage(text string) llm.Message {
+	return llm.Message{
+		Role:   llm.RoleUser,
+		Origin: llm.OriginReminder,
+		Blocks: []llm.Block{{Kind: llm.BlockText, Text: text}},
+	}
+}
+
+// planReminderText 按 Plan 模式内用户轮次选择完整/精简提醒文本。
+func planReminderText(turn int) string {
+	if turn <= 1 || (turn-1)%5 == 0 {
+		return prompts.Reminder(prompts.NoticePlanFull)
+	}
+	return prompts.Reminder(prompts.NoticePlanMinimal)
+}
+
+// injectTurnNotices 轮首注入:在末条用户输入后追加本轮的补充消息
+// (Plan 节奏提醒、git 变更补发)。追加式增长,不破坏前缀缓存。
+func (r *runner) injectTurnNotices(hist []llm.Message) []llm.Message {
+	var texts []string
+	if r.mode == tool.ModePlan {
+		texts = append(texts, planReminderText(r.planTurns))
+	}
+	if n := r.a.git.notice(r.a.tools.Cwd()); n != "" {
+		texts = append(texts, prompts.Reminder(n))
+	}
+	for _, t := range texts {
+		hist = append(hist, reminderMessage(t))
+	}
+	return hist
+}

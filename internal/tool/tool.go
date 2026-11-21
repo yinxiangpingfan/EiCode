@@ -36,11 +36,9 @@ type Tool struct {
 	ReadOnly    bool            // 不改变任何状态
 	Destructive bool            // 破坏性(覆盖写/执行任意命令)
 
-	// Plan 模式(只读探索)支持:Plan=false 的工具不进 Plan 工具列表,
-	// 执行入口也拒绝;bash 另走受限命令校验与受控执行。
+	// Plan 模式(只读探索)支持:Plan=false 的工具在 Plan 模式下被执行入口拒绝;
+	// 工具声明本身不随模式裁剪(保前缀缓存),模式信号走运行时补充消息。
 	Plan bool
-	// PlanDescription Plan 模式下的工具描述覆盖(空则沿用 Description)。
-	PlanDescription string
 
 	Validate func(args json.RawMessage) error
 	Execute  func(ctx context.Context, args json.RawMessage) (Output, error)
@@ -118,20 +116,14 @@ func (r *Registry) Specs() []llm.ToolDef {
 	return r.SpecsFor(ModeBuild)
 }
 
-// SpecsFor 返回该模式下提供给模型的工具列表:
-// Plan 过滤掉 Plan=false 的工具,并用 PlanDescription 覆盖描述。
+// SpecsFor 返回提供给模型的工具声明。
+// 声明不随模式裁剪、描述字节级一致——模式差异由执行层强制、
+// 由运行时补充消息告知;这样工具表在前缀缓存中恒定。
 func (r *Registry) SpecsFor(mode Mode) []llm.ToolDef {
 	ts := r.Tools()
 	out := make([]llm.ToolDef, 0, len(ts))
 	for _, t := range ts {
-		if mode == ModePlan && !t.Plan {
-			continue
-		}
-		desc := t.Description
-		if mode == ModePlan && t.PlanDescription != "" {
-			desc = t.PlanDescription
-		}
-		out = append(out, llm.ToolDef{Name: t.Name, Description: desc, Schema: t.Schema})
+		out = append(out, llm.ToolDef{Name: t.Name, Description: t.Description, Schema: t.Schema})
 	}
 	return out
 }

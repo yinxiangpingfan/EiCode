@@ -108,8 +108,8 @@ func TestStreamThinkingAndText(t *testing.T) {
 	if d.Kind != llm.EventDone {
 		t.Fatalf("事件2 应为 Done: %+v", d)
 	}
-	if d.Usage.InputTokens != 10 || d.Usage.OutputTokens != 42 || d.Usage.CachedTokens != 5 {
-		t.Errorf("usage 不符: %+v", d.Usage)
+	if d.Usage.InputTokens != 15 || d.Usage.OutputTokens != 42 || d.Usage.CachedTokens != 5 || d.Usage.CacheWriteTokens != 0 {
+		t.Errorf("usage 不符(输入总量=未缓存+缓存读): %+v", d.Usage)
 	}
 	if d.Message == nil || len(d.Message.Blocks) != 2 ||
 		d.Message.Blocks[0].Kind != llm.BlockThinking || d.Message.Blocks[0].Text != "让我想想" ||

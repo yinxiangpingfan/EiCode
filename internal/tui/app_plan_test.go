@@ -10,6 +10,7 @@ import (
 
 	"eicode/internal/agent"
 	"eicode/internal/llm"
+	"eicode/internal/prompts"
 	"eicode/internal/store"
 	"eicode/internal/tool"
 )
@@ -72,11 +73,19 @@ func TestSubmitUsesPlanModeTools(t *testing.T) {
 
 	select {
 	case req := <-p.requests:
-		if len(req.Tools) != 4 {
-			t.Fatalf("Plan 提交应只带 4 个工具: %d", len(req.Tools))
+		if len(req.Tools) != 6 {
+			t.Fatalf("工具声明应全量(与模式无关): %d", len(req.Tools))
 		}
-		if !strings.Contains(req.System, "plan mode") {
-			t.Fatalf("Plan 系统指令: %q", req.System)
+		if req.System != prompts.System() {
+			t.Fatal("系统指令应等于稳定系统提示词(与模式无关)")
+		}
+		// 首个用户轮后紧跟完整 Plan 提醒(持久化补充消息)
+		if len(req.History) < 2 {
+			t.Fatalf("历史应合用户+提醒: %d", len(req.History))
+		}
+		rem := req.History[len(req.History)-1]
+		if rem.Origin != llm.OriginReminder || !strings.Contains(rem.Text(), "Plan mode is active") {
+			t.Fatalf("应注入 Plan 提醒: %+v", rem)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("未发起请求")

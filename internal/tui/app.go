@@ -10,6 +10,7 @@ import (
 	tui "github.com/grindlemire/go-tui"
 
 	"eicode/internal/agent"
+	"eicode/internal/envsnap"
 	"eicode/internal/llm"
 	"eicode/internal/logx"
 	"eicode/internal/store"
@@ -63,6 +64,7 @@ type ChatApp struct {
 	thinking  time.Time
 	totals    llm.Usage
 	plan      bool // Plan 模式:只读探索;不持久化,重启后从普通模式开始
+	planTurns int  // 进入 Plan 后的用户轮计数(注入节奏:1/5/精简)
 	maxCalls  int  // 每次用户请求的模型调用上限
 }
 
@@ -118,6 +120,9 @@ func (c *ChatApp) LoadHistory() {
 	c.chat = transcript{follow: true}
 	pending := make(map[string]*toolView)
 	for _, m := range c.session.History {
+		if m.Origin != "" {
+			continue // 环境快照与运行时补充消息:不渲染为对话气泡
+		}
 		view := msgView{Role: m.Role}
 		appendText := func() {
 			if view.Text != "" || view.Thinking != "" {
@@ -272,8 +277,12 @@ func (c *ChatApp) handleSubmit(text string) {
 	mode := tool.ModeBuild
 	if c.plan {
 		mode = tool.ModePlan
+		c.planTurns++
 	}
-	c.turn = c.agent.Run(ctx, history, agent.RunOpts{Mode: mode, MaxModelCalls: c.maxCalls})
+	c.turn = c.agent.Run(ctx, history, agent.RunOpts{
+		Mode: mode, MaxModelCalls: c.maxCalls,
+		PlanTurns: c.planTurns, CacheKey: c.session.ID, GitWatch: true,
+	})
 }
 
 func (c *ChatApp) command(cmd string) {
@@ -282,16 +291,23 @@ func (c *ChatApp) command(cmd string) {
 		if err := c.session.NewFile(); err != nil {
 			logx.Dev().Info("新建会话失败", "err", err.Error())
 		}
+		// 新会话重建环境快照(首条消息,缓存前缀随之重建)
+		if err := c.session.AppendEnv(envsnap.Gather(c.session.Cwd).Message()); err != nil {
+			logx.Dev().Info("环境快照写入失败", "err", err.Error())
+		}
 		c.chat = transcript{follow: true}
 		c.totals = llm.Usage{}
 		c.plan = false
+		c.planTurns = 0
 		c.setStatus("已开启新会话")
 	case "/plan":
 		c.plan = true
+		c.planTurns = 0
 		c.setStatus("已进入 Plan(只读探索;/build 退出)")
 	case "/build":
 		was := c.plan
 		c.plan = false
+		c.planTurns = 0
 		if was {
 			c.setStatus("已退出 Plan;实施需另行发送指令")
 		} else {
@@ -386,8 +402,10 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 		c.totals.InputTokens += ev.Usage.InputTokens
 		c.totals.OutputTokens += ev.Usage.OutputTokens
 		c.totals.CachedTokens += ev.Usage.CachedTokens
-		base := fmt.Sprintf("就绪 · 累计 ↑%d ↓%d token · 上轮 %dms",
-			c.totals.InputTokens+c.totals.CachedTokens, c.totals.OutputTokens, ev.Usage.ElapsedMS)
+		c.totals.CacheWriteTokens += ev.Usage.CacheWriteTokens
+		// 口径:InputTokens 已含缓存命中与写入;缓存数不再叠加,单独展示
+		base := fmt.Sprintf("就绪 · 累计 ↑%d(缓存读 %d/写 %d) ↓%d token · 上轮 %dms",
+			c.totals.InputTokens, c.totals.CachedTokens, c.totals.CacheWriteTokens, c.totals.OutputTokens, ev.Usage.ElapsedMS)
 		switch ev.End {
 		case agent.EndCapped:
 			c.setStatus("已触顶收尾 · " + base)

@@ -66,14 +66,18 @@ type thinkingCfg struct {
 	Type         string `json:"type"`
 	BudgetTokens uint   `json:"budget_tokens"`
 }
+type cacheControlCfg struct {
+	Type string `json:"type"` // "ephemeral":顶层自动缓存,断点由服务端管理
+}
 type request struct {
-	Model     string       `json:"model"`
-	MaxTokens uint         `json:"max_tokens"`
-	Stream    bool         `json:"stream"`
-	System    string       `json:"system,omitempty"`
-	Messages  []wireMsg    `json:"messages"`
-	Thinking  *thinkingCfg `json:"thinking,omitempty"`
-	Tools     []toolDef    `json:"tools,omitempty"`
+	Model        string           `json:"model"`
+	MaxTokens    uint             `json:"max_tokens"`
+	Stream       bool             `json:"stream"`
+	System       string           `json:"system,omitempty"`
+	Messages     []wireMsg        `json:"messages"`
+	Thinking     *thinkingCfg     `json:"thinking,omitempty"`
+	Tools        []toolDef        `json:"tools,omitempty"`
+	CacheControl *cacheControlCfg `json:"cache_control,omitempty"` // 顶层自动缓存标记
 }
 
 // toWire 内部消息 → anthropic wire。三段式思考块政策(权威见 SPEC):
@@ -113,8 +117,9 @@ type sseEvent struct {
 	// message_start
 	Message struct {
 		Usage struct {
-			InputTokens          uint64 `json:"input_tokens"`
-			CacheReadInputTokens uint64 `json:"cache_read_input_tokens"`
+			InputTokens              uint64 `json:"input_tokens"`
+			CacheReadInputTokens     uint64 `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens uint64 `json:"cache_creation_input_tokens"`
 		} `json:"usage"`
 	} `json:"message"`
 	// content_block_start
@@ -183,13 +188,14 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 	}
 
 	body := request{
-		Model:     model,
-		MaxTokens: maxTokens,
-		Stream:    true,
-		System:    req.System,
-		Messages:  msgs,
-		Thinking:  tc,
-		Tools:     tools,
+		Model:        model,
+		MaxTokens:    maxTokens,
+		Stream:       true,
+		System:       req.System,
+		Messages:     msgs,
+		Thinking:     tc,
+		Tools:        tools,
+		CacheControl: &cacheControlCfg{Type: "ephemeral"}, // 前缀缓存:顶层自动模式
 	}
 
 	ch := make(chan llm.Event, 16)
@@ -197,7 +203,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		defer close(ch)
 		start := time.Now()
 
-		var inTok, outTok, cachedTok uint64
+		var inTok, outTok, cachedTok, cacheWriteTok uint64
 		agg := llm.NewAggregator()
 		var mu sync.Mutex           // onEvent 串行,仅防御性使用
 		idxTool := map[int]string{} // content_block index → tool_use id
@@ -223,6 +229,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 			case "message_start":
 				inTok = ev.Message.Usage.InputTokens
 				cachedTok = ev.Message.Usage.CacheReadInputTokens
+				cacheWriteTok = ev.Message.Usage.CacheCreationInputTokens
 			case "content_block_start":
 				if cb := ev.ContentBlock; cb != nil {
 					switch cb.Type {
@@ -272,7 +279,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 			if err != nil {
 				if ctx.Err() != nil {
 					// 取消:尽力交付已聚合的部分消息(无结束信号),供上层落盘
-					deliverPartial(ch, agg, inTok, outTok, cachedTok, start)
+					deliverPartial(ch, agg, inTok, outTok, cachedTok, cacheWriteTok, start)
 					return
 				}
 				send(ch, llm.Event{Kind: llm.EventError, Err: err})
@@ -286,10 +293,12 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		send(ch, llm.Event{
 			Kind: llm.EventDone,
 			Usage: llm.Usage{
-				InputTokens:  inTok,
-				OutputTokens: outTok,
-				CachedTokens: cachedTok,
-				ElapsedMS:    time.Since(start).Milliseconds(),
+				// 口径统一:input 总量 = 未缓存 + 缓存读 + 缓存写(见 llm.Usage 注释)
+				InputTokens:      inTok + cachedTok + cacheWriteTok,
+				OutputTokens:     outTok,
+				CachedTokens:     cachedTok,
+				CacheWriteTokens: cacheWriteTok,
+				ElapsedMS:        time.Since(start).Milliseconds(),
 			},
 			Message: &msg,
 			Stop:    stop,
@@ -314,7 +323,7 @@ func mapStopReason(s string) llm.StopKind {
 }
 
 // deliverPartial 取消时尽力交付已聚合的部分消息(仅在有内容时)。
-func deliverPartial(ch chan<- llm.Event, agg *llm.Aggregator, inTok, outTok, cachedTok uint64, start time.Time) {
+func deliverPartial(ch chan<- llm.Event, agg *llm.Aggregator, inTok, outTok, cachedTok, cacheWriteTok uint64, start time.Time) {
 	msg := agg.Message()
 	if len(msg.Blocks) == 0 {
 		return
@@ -322,8 +331,11 @@ func deliverPartial(ch chan<- llm.Event, agg *llm.Aggregator, inTok, outTok, cac
 	ch <- llm.Event{
 		Kind: llm.EventDone,
 		Usage: llm.Usage{
-			InputTokens: inTok, OutputTokens: outTok, CachedTokens: cachedTok,
-			ElapsedMS: time.Since(start).Milliseconds(),
+			InputTokens:      inTok + cachedTok + cacheWriteTok,
+			OutputTokens:     outTok,
+			CachedTokens:     cachedTok,
+			CacheWriteTokens: cacheWriteTok,
+			ElapsedMS:        time.Since(start).Milliseconds(),
 		},
 		Message: &msg,
 		Partial: true,

@@ -171,7 +171,7 @@ func TestBuildModeBashUnchanged(t *testing.T) {
 	}
 }
 
-func TestSpecsForPlanFiltersTools(t *testing.T) {
+func TestSpecsForModeIndependent(t *testing.T) {
 	r, err := Builtin(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -181,24 +181,22 @@ func TestSpecsForPlanFiltersTools(t *testing.T) {
 		t.Fatalf("普通模式应 6 个工具: %d", len(build))
 	}
 	plan := r.SpecsFor(ModePlan)
-	if len(plan) != 4 {
-		t.Fatalf("Plan 应 4 个工具: %d", len(plan))
+	if len(plan) != len(build) {
+		t.Fatalf("Plan 声明应全量(不随模式裁剪): %d", len(plan))
 	}
-	seen := map[string]string{}
-	for _, td := range plan {
-		seen[td.Name] = td.Description
-	}
-	for _, name := range []string{"read", "glob", "grep", "bash"} {
-		if _, ok := seen[name]; !ok {
-			t.Fatalf("Plan 缺 %s: %v", name, seen)
+	for i := range build {
+		if plan[i].Name != build[i].Name || plan[i].Description != build[i].Description ||
+			string(plan[i].Schema) != string(build[i].Schema) {
+			t.Fatalf("声明应字节级一致(保缓存): %s", plan[i].Name)
 		}
 	}
-	if !strings.Contains(seen["bash"], "whitelisted") {
-		t.Fatalf("Plan bash 描述应受限: %s", seen["bash"])
+	// bash 描述静态说明 Plan 白名单(与 Build 同文)
+	for _, td := range plan {
+		if td.Name == "bash" && !strings.Contains(td.Description, "whitelisted read-only") {
+			t.Fatalf("bash 描述应含 Plan 说明: %s", td.Description)
+		}
 	}
-	if _, ok := seen["write"]; ok {
-		t.Fatal("Plan 不应提供 write")
-	}
+	// Plan 仍提供 write 声明,但执行层拒绝(见 TestPlanModeRejectsUnavailableTool)
 }
 
 func TestPlanModeRejectsUnavailableTool(t *testing.T) {

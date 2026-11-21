@@ -55,10 +55,19 @@ type Block struct {
 }
 
 // Message 一条消息:角色 + 有序内容块。
+// Origin 标记系统注入类消息("" = 真实用户输入;env=环境快照;reminder=运行时补充),
+// 不参与协议编码,仅用于持久化与展示区分。
 type Message struct {
 	Role   Role
+	Origin string
 	Blocks []Block
 }
+
+// 消息来源标记(Origin)。
+const (
+	OriginEnv      = "env"      // 会话首条环境快照
+	OriginReminder = "reminder" // system-reminder 运行时补充
+)
 
 // Text 块文本拼接(展示用)。
 func (m Message) Text() string {
@@ -112,14 +121,18 @@ type Request struct {
 	Thinking *ThinkingOpts
 	Tools    []ToolDef // 空 = 不启用工具(纯对话)
 	System   string    // 系统指令,经各家原生接口传递;不进持久化历史
+	CacheKey string    // 会话 id:anthropic 顶层 cache_control 自动缓存;OpenAI 系 prompt_cache_key,提高缓存路由命中
 }
 
-// Usage 用量与耗时。
+// Usage 用量与耗时。口径统一:InputTokens = 计费输入总量——
+// anthropic 为 input+cache_read+cache_creation,OpenAI 系为 prompt_tokens(已含缓存命中);
+// CachedTokens = 缓存读命中的部分;CacheWriteTokens = anthropic 缓存写入(OpenAI 系为 0)。
 type Usage struct {
-	InputTokens  uint64
-	OutputTokens uint64
-	CachedTokens uint64
-	ElapsedMS    int64
+	InputTokens      uint64
+	OutputTokens     uint64
+	CachedTokens     uint64
+	CacheWriteTokens uint64
+	ElapsedMS        int64
 }
 
 // EventKind 归一化事件种类。

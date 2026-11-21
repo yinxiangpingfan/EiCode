@@ -27,10 +27,9 @@ type bashArgs struct {
 
 func newBashTool(r *Registry) Tool {
 	return Tool{
-		Name:            "bash",
-		Description:     prompts.BashDescription,
-		Plan:            true,
-		PlanDescription: prompts.BashPlanDescription,
+		Name:        "bash",
+		Description: prompts.BashDescription,
+		Plan:        true,
 		Schema: objectSchema(map[string]parameterSpec{
 			"command":    {Type: "string", Description: prompts.BashCommand},
 			"timeout_ms": {Type: "integer", Description: prompts.BashTimeout},

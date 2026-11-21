@@ -67,14 +67,15 @@ type reasoningCfg struct {
 	Summary string `json:"summary"`
 }
 type request struct {
-	Model        string            `json:"model"`
-	Instructions string            `json:"instructions,omitempty"`
-	Input        []json.RawMessage `json:"input"`
-	Stream       bool              `json:"stream"`
-	Store        bool              `json:"store"`
-	Reasoning    *reasoningCfg     `json:"reasoning,omitempty"`
-	Include      []string          `json:"include,omitempty"`
-	Tools        []wireTool        `json:"tools,omitempty"`
+	Model          string            `json:"model"`
+	Instructions   string            `json:"instructions,omitempty"`
+	Input          []json.RawMessage `json:"input"`
+	Stream         bool              `json:"stream"`
+	Store          bool              `json:"store"`
+	Reasoning      *reasoningCfg     `json:"reasoning,omitempty"`
+	Include        []string          `json:"include,omitempty"`
+	Tools          []wireTool        `json:"tools,omitempty"`
+	PromptCacheKey string            `json:"prompt_cache_key,omitempty"` // 会话 id,提高自动前缀缓存的命中路由
 }
 
 // effort 折算:budget<4096→low、<16384→medium、其余 high(见 SPEC)。
@@ -242,11 +243,12 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 	}
 
 	body := request{
-		Model:        model,
-		Instructions: req.System,
-		Input:        items,
-		Stream:       true,
-		Store:        false,
+		Model:          model,
+		Instructions:   req.System,
+		Input:          items,
+		Stream:         true,
+		Store:          false,
+		PromptCacheKey: req.CacheKey,
 	}
 	var tools []wireTool
 	for _, td := range req.Tools {

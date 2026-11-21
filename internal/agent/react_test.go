@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"eicode/internal/llm"
+	"eicode/internal/prompts"
 	"eicode/internal/tool"
 )
 
@@ -130,11 +131,17 @@ func TestCapWrapUp(t *testing.T) {
 	if len(systems) != 2 {
 		t.Fatalf("系统指令: %d", len(systems))
 	}
-	if strings.Contains(systems[0], "model call limit") {
-		t.Fatal("首次请求不应带触顶指令")
+	if systems[0] != systems[1] {
+		t.Fatal("系统指令应字节级一致(保缓存),收尾指令不得拼入 System")
 	}
-	if !strings.Contains(systems[1], "model call limit") {
-		t.Fatal("收尾请求应带触顶指令")
+	if strings.Contains(systems[0], "model call limit") {
+		t.Fatal("稳定系统提示词不应包含触顶指令")
+	}
+	// 收尾指令改走补充消息:末次请求历史末尾是持久化的 system-reminder
+	last := fp.lastReq.History[len(fp.lastReq.History)-1]
+	if last.Origin != llm.OriginReminder || !strings.Contains(last.Text(), "model call limit") ||
+		!strings.Contains(last.Text(), "<system-reminder>") {
+		t.Fatalf("收尾补充消息不符: %+v", last)
 	}
 	if lastReqTools(fp.lastReq) != 0 {
 		t.Fatal("收尾请求不应提供工具")
@@ -311,7 +318,8 @@ func (p *partialProvider) Stream(ctx context.Context, req llm.Request) (<-chan l
 	return ch, nil
 }
 
-// TestPlanModeGating Plan:工具列表只剩 4 个,write 被执行入口拒绝并回灌错误。
+// TestPlanModeGating Plan:工具声明不随模式裁剪(字节级一致),write 被执行入口拒绝并回灌错误;
+// 模式信号经轮首注入的 system-reminder 传递。
 func TestPlanModeGating(t *testing.T) {
 	cwd := t.TempDir()
 	tools, _ := tool.Builtin(cwd)
@@ -328,21 +336,30 @@ func TestPlanModeGating(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cwd, "p.txt")); err == nil {
 		t.Fatal("Plan 下 write 不应执行")
 	}
-	tr := done.History[2].Blocks[0].ToolResult
+	// [user, planReminder, assistant(tool_use), results] → 结果在下标 3
+	tr := done.History[3].Blocks[0].ToolResult
 	if tr == nil || !tr.IsError || !strings.Contains(tr.Content, "not available in plan mode") {
 		t.Fatalf("Plan 拒绝应回灌: %+v", tr)
 	}
-	names := toolNames(fp.lastReq.Tools)
-	if len(names) != 4 || names["bash"] != "bash" || names["read"] != "read" || names["glob"] != "glob" || names["grep"] != "grep" {
-		t.Fatalf("Plan 工具列表: %v", names)
+	// 首个用户轮注入完整模式指令(持久化、非用户输入)
+	rem := done.History[1]
+	if rem.Origin != llm.OriginReminder || !strings.Contains(rem.Text(), "<system-reminder>") ||
+		!strings.Contains(rem.Text(), "Plan mode is active") {
+		t.Fatalf("Plan 首轮应注入完整提醒: %+v", rem)
 	}
-	for _, td := range fp.lastReq.Tools {
-		if td.Name == "bash" && !strings.Contains(td.Description, "whitelisted read-only") {
-			t.Fatalf("Plan bash 描述应受限: %s", td.Description)
+	// 工具声明与 Build 模式字节级一致(不裁剪、不覆盖描述)
+	buildDefs := tools.SpecsFor(tool.ModeBuild)
+	if len(fp.lastReq.Tools) != len(buildDefs) {
+		t.Fatalf("Plan 工具声明应全量: %d", len(fp.lastReq.Tools))
+	}
+	for i := range buildDefs {
+		if fp.lastReq.Tools[i].Name != buildDefs[i].Name || fp.lastReq.Tools[i].Description != buildDefs[i].Description {
+			t.Fatalf("工具声明应与 Build 字节级一致: %s", fp.lastReq.Tools[i].Name)
 		}
 	}
-	if !strings.Contains(fp.lastReq.System, "plan mode") {
-		t.Fatalf("Plan 系统指令: %q", fp.lastReq.System)
+	// 系统提示词与模式无关,稳定不变
+	if fp.lastReq.System != prompts.System() {
+		t.Fatal("Plan 系统指令应等于稳定系统提示词")
 	}
 }
 
@@ -377,11 +394,11 @@ func TestPlanModeBashRules(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cwd, "a.txt")); err != nil {
 		t.Fatal("非法命令不得删除文件")
 	}
-	bad := done.History[2].Blocks[0].ToolResult
+	bad := done.History[3].Blocks[0].ToolResult
 	if bad == nil || !bad.IsError || !strings.Contains(bad.Content, "plan mode") {
 		t.Fatalf("rm 应被拒绝: %+v", bad)
 	}
-	ok := done.History[4].Blocks[0].ToolResult
+	ok := done.History[5].Blocks[0].ToolResult
 	if ok == nil || ok.IsError || !strings.Contains(ok.Content, "a.txt") || !strings.Contains(ok.Content, "[exit 0]") {
 		t.Fatalf("ls | head -2 应可运行: %+v", ok)
 	}

@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"eicode/internal/envsnap"
 	"eicode/internal/llm"
 	"eicode/internal/logx"
 	"eicode/internal/prompts"
@@ -89,28 +90,44 @@ type Event struct {
 type RunOpts struct {
 	Mode          tool.Mode // 默认 ModeBuild
 	MaxModelCalls int       // <=0 用 DefaultMaxModelCalls
+	PlanTurns     int       // Plan 模式内(含本轮)的第几个用户轮,1 起;<=0 按 1 处理
+	CacheKey      string    // 会话 id:anthropic 顶层 cache_control 自动缓存;OpenAI 系 prompt_cache_key
+	GitWatch      bool      // 开启 git 变更探测与补发
 }
 
 // Agent ReAct 循环执行器。
 type Agent struct {
 	provider llm.Provider
 	tools    *tool.Registry
+	git      *gitWatcher
 }
 
 // New 构造 agent;provider 与 tools 由 cmd 层装配。
 func New(provider llm.Provider, tools *tool.Registry) *Agent {
-	return &Agent{provider: provider, tools: tools}
+	return &Agent{provider: provider, tools: tools, git: newGitWatcher(false)}
 }
+
+// EnableGitWatch 开启 git 变更探测(首次探测只建立基线)。
+func (a *Agent) EnableGitWatch() { a.git.setEnabled(true) }
+
+// SetGitBaseline 以给定状态初始化 git 基线(新会话用环境快照时的状态;
+// 缺省时首次探测建立基线,不补发)。
+func (a *Agent) SetGitBaseline(g envsnap.GitState) { a.git.setBaseline(g) }
 
 // Run 跑完整一轮:history 末条应为用户输入。
 // 事件流以携带终止原因的 TurnDone 结束并关闭;ctx 取消 = 停止派发后续工作,
 // 已完成与可确认的结果照常回灌并落盘。
 func (a *Agent) Run(ctx context.Context, history []llm.Message, opts RunOpts) <-chan Event {
 	if opts.MaxModelCalls <= 0 {
-		opts.MaxModelCalls = DefaultMaxModelCalls
+	opts.MaxModelCalls = DefaultMaxModelCalls
 	}
+	if opts.PlanTurns <= 0 {
+		opts.PlanTurns = 1
+	}
+	a.git.setEnabled(opts.GitWatch)
 	ch := make(chan Event, 64)
-	r := &runner{a: a, ch: ch, mode: opts.Mode, budget: opts.MaxModelCalls, sys: systemPrompt(opts.Mode)}
+	r := &runner{a: a, ch: ch, mode: opts.Mode, budget: opts.MaxModelCalls,
+		planTurns: opts.PlanTurns, cacheKey: opts.CacheKey, sys: prompts.System()}
 	go func() {
 		defer close(ch)
 		r.loop(ctx, append([]llm.Message(nil), history...))
@@ -120,11 +137,13 @@ func (a *Agent) Run(ctx context.Context, history []llm.Message, opts RunOpts) <-
 
 // runner 一轮循环的状态。
 type runner struct {
-	a      *Agent
-	ch     chan Event
-	mode   tool.Mode
-	budget int
-	sys    string
+	a         *Agent
+	ch        chan Event
+	mode      tool.Mode
+	budget    int
+	planTurns int    // Plan 模式内用户轮次(1 起)
+	cacheKey  string // 会话 id,随每个请求发送
+	sys       string // 稳定系统提示词(与模式无关)
 
 	total llm.Usage
 
@@ -149,6 +168,8 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 	if base >= 0 {
 		r.send(Event{Kind: EventUser, Message: &hist[base], Text: hist[base].Text()})
 	}
+	// 轮首注入:补充消息(Plan 节奏/git 变更)紧随用户输入,持久入历史。
+	hist = r.injectTurnNotices(hist)
 
 	sawTools := false
 	for calls := 0; calls < r.budget; calls++ {
@@ -157,12 +178,11 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 			return
 		}
 		final := calls == r.budget-1
-		req := llm.Request{History: hist, System: r.sys}
-		switch {
-		case final && sawTools: // 触顶收尾:临时指令 + 不提供工具
-			req.System = r.sys + prompts.SystemWrapUp
-		case final: // 预算 1 或从未用到工具:该次也仅能产生文字
-		default:
+		if final && sawTools { // 触顶收尾:补充消息注入收尾指令 + 不提供工具
+			hist = append(hist, reminderMessage(prompts.Reminder(prompts.NoticeWrapUp)))
+		}
+		req := llm.Request{History: hist, System: r.sys, CacheKey: r.cacheKey}
+		if !final {
 			req.Tools = r.a.tools.SpecsFor(r.mode)
 		}
 
@@ -191,6 +211,7 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 		r.total.InputTokens += done.Usage.InputTokens
 		r.total.OutputTokens += done.Usage.OutputTokens
 		r.total.CachedTokens += done.Usage.CachedTokens
+		r.total.CacheWriteTokens += done.Usage.CacheWriteTokens
 		r.total.ElapsedMS += done.Usage.ElapsedMS
 
 		if done.Partial || (done.Stop == llm.StopTruncated && ctx.Err() != nil) {
@@ -401,13 +422,6 @@ func appendAssistantText(hist []llm.Message, m *llm.Message) []llm.Message {
 		hist = append(hist, llm.Message{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText, Text: text}}})
 	}
 	return hist
-}
-
-func systemPrompt(mode tool.Mode) string {
-	if mode == tool.ModePlan {
-		return prompts.SystemPlan
-	}
-	return prompts.SystemBuild
 }
 
 // summarizeArgs 参数摘要(压缩空白,截断)。

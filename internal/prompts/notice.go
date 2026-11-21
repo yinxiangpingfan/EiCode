@@ -1,0 +1,56 @@
+// notice.go 运行时补充消息文案:以 <system-reminder> 标签注入对话,
+// 持久入历史(追加式,不破坏缓存前缀),声明非用户输入。
+// 会话级差异(Plan 模式、git 变更、预算收尾)全部走这里,不进稳定系统提示词。
+package prompts
+
+import (
+	"fmt"
+	"strings"
+)
+
+// reminderHeader 每条补充消息的固定抬头:告诉模型这是什么、不要当作用户输入。
+// (对齐 Claude Code / opencode 的 system-reminder 语义。)
+const reminderHeader = "This is a system reminder from EiCode. It is NOT input from the user. Follow it as an instruction; do not reply to it directly."
+
+// Reminder 包裹一条补充指令。
+func Reminder(text string) string {
+	return "<system-reminder>\n" + reminderHeader + "\n\n" + strings.TrimSpace(text) + "\n</system-reminder>"
+}
+
+// NoticePlanFull Plan 模式完整指令(进入后第 1 个用户轮与每第 5 轮重复注入)。
+const NoticePlanFull = `Plan mode is active. The user wants a plan, not execution — you MUST NOT make any edits, create or write files, run any state-changing command, or make any commits. Read-only exploration only:
+
+- Explore the codebase thoroughly with read, glob, grep, and whitelisted read-only bash queries (pwd, ls, head, tail, wc, git log; plain pipes allowed).
+- write/edit and non-whitelisted bash commands are rejected at execution time in this mode; treat a rejection as mode feedback and stay read-only.
+- Investigate existing patterns and similar features before proposing changes; weigh approaches and their trade-offs.
+- When exploration is sufficient, deliver the implementation plan as your final Markdown answer (steps, files to touch, risks) for the user to review. Do not implement it; the user will switch back to build mode to execute.`
+
+// NoticePlanMinimal Plan 模式精简提醒(其余轮次)。
+const NoticePlanMinimal = `Plan mode is still active: read-only exploration only, deliver a plan as your final Markdown answer, do not implement or modify anything.`
+
+// NoticeGitChanged git 状态变更补发(env 快照之后的变化)。
+func NoticeGitChanged(branch, head string, dirty int) string {
+	dirtyInfo := fmt.Sprintf("%d file(s) changed", dirty)
+	if dirty == 0 {
+		dirtyInfo = "clean"
+	}
+	headInfo := head
+	if headInfo == "" {
+		headInfo = "no commits yet"
+	}
+	return "The git state of the working directory has changed since the environment snapshot: " +
+		"now branch " + branch + " @ " + headInfo + ", " + dirtyInfo + ". " +
+		"Re-check files with read/glob/grep before relying on remembered contents."
+}
+
+// NoticeWrapUp 预算收尾指令(触顶前最后一次请求,替代拼入 System 的旧做法)。
+const NoticeWrapUp = `The per-request model call limit has been reached. Do not call any more tools. Summarize now in plain text: what has been completed, what remains unfinished, and what you would do next.`
+
+// PlanReminder 按 Plan 模式内的用户轮次选择完整/精简提醒。
+// turn 从 1 起:第 1 轮完整,此后每第 5 轮(6、11…)重复完整,其余精简。
+func PlanReminder(turn int) string {
+	if turn <= 1 || (turn-1)%5 == 0 {
+		return Reminder(NoticePlanFull)
+	}
+	return Reminder(NoticePlanMinimal)
+}
