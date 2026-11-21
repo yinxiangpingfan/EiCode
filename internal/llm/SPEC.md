@@ -18,8 +18,10 @@ status: draft
 
 ## 契约与不变式
 
-- 事件序列保证:`(ThinkingDelta|TextDelta)* → Done(附 Usage 与聚合的助手 Message)`,或任意时刻一个 `Error` 后 channel 关闭;channel 必关。
-- `Stream` 返回的 error 仅指请求未能建立(网络/构造失败);流中错误走 Error 事件。
+- 事件序列保证:`(ThinkingDelta|TextDelta)* → Done(附 Usage 与聚合的助手 Message)`,或任意时刻一个 `Error` 后 channel 关闭;channel 必关。ctx 取消时不发 Error,改为尽力交付已聚合的部分消息:`Done{Partial:true}`(无结束信号,工具参数可能不完整),供上层落盘。
+- `Stream` 返回的 error 仅指请求未能建立(网络/构造失败);流中错误走 Error 事件。事件发送不随 ctx 丢弃(上层必消费到关闭,终止前的部分消息与错误必须送达)。
+- **响应完整性与结束信号**：Anthropic 以 `message_stop` 确认完成，Chat Completions 接受 `[DONE]` 或非空 `finish_reason`，Responses 以 `response.completed` 确认完成。EOF 缺少对应信号时标为 `Truncated`，不把已聚合的参数当作可执行调用。完成标记不等于显式结束；显式信号取 Anthropic `message_delta.delta.stop_reason` 或 Chat Completions `finish_reason`，模型报告截断（如 `max_tokens`、`length`、`response.incomplete`）也为 `Truncated`。执行和历史保留的判定归 `eicode-agent`。
+- **System 指令**:`Request.System` 经各家原生接口传递——anthropic 顶层 `system` 字段、chat 首条 `role:"system"` 消息、responses 顶层 `instructions`;不进持久化历史。
 - **工具调用在适配器内聚合**:参数 JSON 碎片(input_json_delta / delta.tool_calls / function_call_arguments.delta)按 id/index 拼接,拼完随 Done 的 Message 以 ToolUse 块交付;不新增事件种类。
 - **上下文重建按思考块三段式政策**(架构决策,源码级对齐 pi):anthropic 带签名 thinking 全量回传、无签名降级文本块、redacted_thinking 原样(Signature 载 data);openaichat 剔除思考文本,DeepSeek 端点(base_url 含 deepseek)工具轮 assistant 消息补 `reasoning_content:""`;openairesponses 剔除明文思考,thinking 块 Signature 存 encrypted reasoning item JSON,回传剥 `rs_` id、无 encrypted_content 且 summary 无文本的跳过。
 - ToolResult 以 user 消息块表示;openaichat 转为 role:"tool" 消息(紧跟 assistant tool_calls),openairesponses 转 function_call_output item。

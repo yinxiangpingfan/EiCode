@@ -113,3 +113,26 @@ func contains(s, sub string) bool {
 		return false
 	})())
 }
+
+func TestMaxModelCalls(t *testing.T) {
+	base := `
+provider: anthropic
+model: m
+base_url: https://api.anthropic.com
+api_key: sk-test
+`
+	cfg, err := Load(writeCfg(t, base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MaxModelCalls != DefaultMaxModelCalls {
+		t.Fatalf("缺省应为 %d: %d", DefaultMaxModelCalls, cfg.MaxModelCalls)
+	}
+	cfg, err = Load(writeCfg(t, base+"max_model_calls: 7\n"))
+	if err != nil || cfg.MaxModelCalls != 7 {
+		t.Fatalf("显式配置: %+v err=%v", cfg, err)
+	}
+	if _, err = Load(writeCfg(t, base+"max_model_calls: -1\n")); err == nil {
+		t.Fatal("负数应报错")
+	}
+}

@@ -12,10 +12,19 @@ import (
 	"sync"
 
 	"eicode/internal/llm"
+	"eicode/internal/prompts"
 )
 
 // MaxResultBytes 工具结果回灌上限(超出截断,头尾保留)。
 const MaxResultBytes = 50 << 10
+
+// Mode 工具执行模式:决定提供给模型的工具列表与执行入口校验。
+type Mode int
+
+const (
+	ModeBuild Mode = iota // 普通:全部工具
+	ModePlan              // Plan:只读探索;禁写入,仅白名单只读 Bash
+)
 
 // Tool 统一工具接口。每个工具声明元数据与两个函数:
 // Validate 无副作用预检(可读文件,不可写),Execute 真正执行。
@@ -27,14 +36,21 @@ type Tool struct {
 	ReadOnly    bool            // 不改变任何状态
 	Destructive bool            // 破坏性(覆盖写/执行任意命令)
 
+	// Plan 模式(只读探索)支持:Plan=false 的工具不进 Plan 工具列表,
+	// 执行入口也拒绝;bash 另走受限命令校验与受控执行。
+	Plan bool
+	// PlanDescription Plan 模式下的工具描述覆盖(空则沿用 Description)。
+	PlanDescription string
+
 	Validate func(args json.RawMessage) error
 	Execute  func(ctx context.Context, args json.RawMessage) (Output, error)
 }
 
-// Output separates model-facing text from local display data.
+// Output carries the tool text, optional local diff and execution state.
 type Output struct {
-	Content string
-	Diff    string
+	Content     string
+	Diff        string
+	Interrupted bool // The parent request interrupted this operation.
 }
 
 // Result 一次工具执行的结局。
@@ -99,23 +115,58 @@ func (r *Registry) Tools() []Tool {
 
 // Specs 转成 API 认得的中性工具列表(适配器再转各家 wire 格式)。
 func (r *Registry) Specs() []llm.ToolDef {
+	return r.SpecsFor(ModeBuild)
+}
+
+// SpecsFor 返回该模式下提供给模型的工具列表:
+// Plan 过滤掉 Plan=false 的工具,并用 PlanDescription 覆盖描述。
+func (r *Registry) SpecsFor(mode Mode) []llm.ToolDef {
 	ts := r.Tools()
 	out := make([]llm.ToolDef, 0, len(ts))
 	for _, t := range ts {
-		out = append(out, llm.ToolDef{Name: t.Name, Description: t.Description, Schema: t.Schema})
+		if mode == ModePlan && !t.Plan {
+			continue
+		}
+		desc := t.Description
+		if mode == ModePlan && t.PlanDescription != "" {
+			desc = t.PlanDescription
+		}
+		out = append(out, llm.ToolDef{Name: t.Name, Description: desc, Schema: t.Schema})
 	}
 	return out
 }
 
+type parameterSpec struct {
+	Type        string `json:"type"`
+	Description string `json:"description"`
+}
+
+func objectSchema(properties map[string]parameterSpec, required ...string) json.RawMessage {
+	schema, _ := json.Marshal(struct {
+		Type                 string                   `json:"type"`
+		Properties           map[string]parameterSpec `json:"properties"`
+		Required             []string                 `json:"required"`
+		AdditionalProperties bool                     `json:"additionalProperties"`
+	}{Type: "object", Properties: properties, Required: required})
+	return schema
+}
+
 // Execute 三步执行链:参数必须是 JSON 对象 → Validate → Execute。
 // 任何一步失败都作为 Result{IsError: true} 回灌,不返回 error。
-func (r *Registry) Execute(ctx context.Context, name string, args json.RawMessage) Result {
+// mode 在入口处强制权限:Plan 拒绝不可用工具,bash 只跑白名单只读命令。
+func (r *Registry) Execute(ctx context.Context, mode Mode, name string, args json.RawMessage) Result {
 	t, ok := r.Get(name)
 	if !ok {
-		return errorResult(fmt.Sprintf("Unknown tool %q. Available tools: %s.", name, strings.Join(r.order, ", ")))
+		return errorResult(fmt.Sprintf(prompts.ToolUnknown, name, strings.Join(r.order, ", ")))
+	}
+	if mode == ModePlan && !t.Plan {
+		return errorResult(fmt.Sprintf(prompts.ToolUnavailablePlan, name))
+	}
+	if mode == ModePlan && name == "bash" {
+		return r.execPlanBash(ctx, args)
 	}
 	if !isJSONObject(args) {
-		return errorResult(fmt.Sprintf("Tool %q arguments must be a JSON object, got: %s", name, truncateTail(string(args), 200)))
+		return errorResult(fmt.Sprintf(prompts.ToolRequireObject, name, truncateTail(string(args), 200)))
 	}
 	if err := t.Validate(args); err != nil {
 		return errorResult(err.Error())
@@ -125,7 +176,7 @@ func (r *Registry) Execute(ctx context.Context, name string, args json.RawMessag
 		return errorResult(err.Error())
 	}
 	out.Content = truncateResult(out.Content)
-	return Result{Output: out}
+	return Result{Output: out, IsError: out.Interrupted}
 }
 
 func errorResult(message string) Result {
@@ -157,7 +208,7 @@ func truncateResult(s string) string {
 		return s
 	}
 	return s[:head] +
-		fmt.Sprintf("\n…[truncated %d bytes; head and tail kept, %d bytes total]…\n",
+		fmt.Sprintf(prompts.ToolResultTruncated,
 			len(s)-head-tail, len(s)) +
 		s[len(s)-tail:]
 }
@@ -167,5 +218,5 @@ func truncateTail(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	return s[:n] + prompts.ExcerptEllipsis
 }

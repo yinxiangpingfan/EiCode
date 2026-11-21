@@ -15,8 +15,8 @@ status: draft
 ```
 cmd/eicode ──> internal/config, internal/logx, internal/llm/<adapters>, internal/tool, internal/agent, internal/store, internal/tui
 internal/tui ──> internal/agent(仅事件契约)、internal/store、internal/llm(仅类型)
-internal/agent ──> internal/llm、internal/tool、internal/logx
-internal/tool ──> internal/llm(仅 ToolDef 类型)
+internal/agent ──> internal/llm、internal/tool、internal/logx、internal/prompts
+internal/tool ──> internal/llm(仅 ToolDef 类型)、internal/prompts
 internal/llm/<adapters> ──> internal/llm(接口与 SSE 解析)、internal/config(类型)、internal/logx
 ```
 
@@ -66,10 +66,11 @@ thinking:
   budget_tokens: 4096
 log:
   dev: info              # off | info | debug
+max_model_calls: 100    # 每次用户请求的模型调用上限(正整数)
 ```
 
 - 位置 `~/.eicode/config.yaml`,`--config` 可覆盖;`EICODE_API_KEY` 环境变量覆盖 api_key。
-- 校验:provider 枚举合法、model/base_url/api_key 非空,否则带清晰报错退出。
+- 校验:provider 枚举合法、model/base_url/api_key 非空、max_model_calls 为正整数,否则带清晰报错退出。
 
 ## 存储(internal/store)
 
@@ -92,8 +93,8 @@ GSX 描述全屏布局，go-tui 主线程处理键鼠、Agent 增量及视口渲
 ## 工具与循环拓扑
 
 - `internal/tool` 统一 Tool 接口与注册层:Registry.Execute 三步链(参数 JSON 对象 → Validate 无副作用预检 → Execute),错误文案即工具结果回灌;edit 唯一匹配语义;结果 50KB 截断;详见其 SPEC。
-- `internal/agent` 朴素循环(无护栏):流式 → Done 见 ToolUse → 执行(全部 CanParallel 才并发,结果按原 tool_use 顺序回灌)→ 回灌再请求,直到无工具调用;对 TUI 只暴露事件 channel。ReAct 护栏(上限/优雅收尾)与审批、system prompt 为后续日程。
-- 工具命名对齐 Claude Code(read/write/edit/glob/grep/bash),LLM 熟悉度高;description 文案取 pi 与 opencode 长处。
+- `internal/agent` ReAct 循环:流式 → 归一化结束信号判定 → 见 ToolUse 分批执行(连续 CanParallel 并发、不可并行独占,结果按原 tool_use 顺序回灌)→ 回灌再请求,直到无工具调用/触顶/取消/截止/请求或协议错误;对 TUI 只暴露事件 channel。每次用户请求有模型调用上限(默认 100,`max_model_calls` 可调),触顶最后一轮无工具文字收尾;Plan 模式由执行入口强制工具权限。审批与子 agent 委派为后续日程。
+- 工具命名对齐 Claude Code(read/write/edit/glob/grep/bash)。内置系统指令、工具说明与回灌文案由 `eicode-prompts` 统一维护；指令选择、工具权限和执行留在各自的模块。
 
 ## 决策记录
 
@@ -102,4 +103,7 @@ GSX 描述全屏布局，go-tui 主线程处理键鼠、Agent 增量及视口渲
 - **工具调用拼完随 Done 交付,不新增流式事件**:工具参数量小,聚合延迟无感;事件契约保持四种。
 - **会话 JSONL 兼作使用记录**:对齐 Claude Code/Codex 先例,避免第三套记账。
 - **TUI 隔离于协议与 Provider**:TUI 只消费 agent 事件,事件流模型是唯一契约。
+- **先确认响应完整，再派发工具**：`eicode-llm` 负责识别协议完成标记和结束信号；`eicode-agent` 只调度完整且可接受的工具调用。网络 EOF 本身不是完成信号，不能触发执行。
+- **取消保存而非丢弃**(推翻早期「中断不落盘」):取消后停止派发新工作,但已完成工具结果、已接收正文与终止原因照常落盘;未启动/无确定结果的调用不记为成功,调用与结果始终配对。依据:半段计划与已完成写入对用户有真实价值。
+- **Plan 受限 Bash 是命令白名单,不是沙箱**:校验整条命令(词法切分+逐段白名单)后才直接 exec 可信可执行文件,不再过 `bash -c`;拒绝重定向/替换/展开/脚本/测试。越权拒绝按原调用 ID 回灌错误,不终止循环、不弹审批。
 - go-tui 选型:声明式 GSX、响应式 State、channel Watcher 与 SSE 事件流天然契合。

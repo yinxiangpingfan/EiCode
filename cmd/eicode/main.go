@@ -63,7 +63,7 @@ func main() {
 	}
 	defer session.Close()
 
-	app := tui.New(ag, session)
+	app := tui.New(ag, session, cfg.MaxModelCalls)
 	app.LoadHistory()
 	if err := app.Run(); err != nil {
 		die(err)

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,14 +76,14 @@ func TestLoopSingleToolThenFinal(t *testing.T) {
 	a := New(fp, tools)
 
 	history := []llm.Message{{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "读文件"}}}}
-	evs := collectEvents(t, a.Run(context.Background(), history))
+	evs := collectEvents(t, a.Run(context.Background(), history, RunOpts{}))
 
 	var kinds []EventKind
 	for _, e := range evs {
 		kinds = append(kinds, e.Kind)
 	}
-	// 期望:思考delta、ToolStart、ToolEnd、文本delta、TurnDone
-	want := []EventKind{EventThinkingDelta, EventToolStart, EventToolEnd, EventTextDelta, EventTurnDone}
+	// 期望:User、思考delta、ToolStart、ToolEnd、文本delta、TurnDone
+	want := []EventKind{EventUser, EventThinkingDelta, EventToolStart, EventToolEnd, EventTextDelta, EventTurnDone}
 	if len(kinds) != len(want) {
 		t.Fatalf("事件序列: %v", kinds)
 	}
@@ -92,8 +93,8 @@ func TestLoopSingleToolThenFinal(t *testing.T) {
 		}
 	}
 	// 工具结果摘要可见
-	if !strings.Contains(evs[2].ResultSummary, "hi there") {
-		t.Fatalf("结果摘要: %s", evs[2].ResultSummary)
+	if !strings.Contains(evs[3].ResultSummary, "hi there") {
+		t.Fatalf("结果摘要: %s", evs[3].ResultSummary)
 	}
 	// TurnDone:历史含 5 条(user、assistant(tool_use)、user(tool_result)、assistant(final)…4 条)
 	done := evs[len(evs)-1]
@@ -144,16 +145,16 @@ func TestEditDiffIsSeparateFromToolOutput(t *testing.T) {
 	}}
 	events := collectEvents(t, New(provider, tools).Run(context.Background(), []llm.Message{
 		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "replace old with new"}}},
-	}))
-	if len(events) != 3 || events[1].Kind != EventToolEnd || events[2].Kind != EventTurnDone {
+	}, RunOpts{}))
+	if len(events) != 4 || events[2].Kind != EventToolEnd || events[3].Kind != EventTurnDone {
 		t.Fatalf("unexpected events: %+v", events)
 	}
-	end := events[1]
+	end := events[2]
 	const summary = "Replaced 1 occurrence in note.txt at line 1 (3 -> 3 bytes)."
 	if end.IsError || end.ToolID != "edit-1" || end.ToolOutput != summary || !strings.Contains(end.ToolDiff, "\n-old\n+new\n") {
 		t.Fatalf("unexpected edit event: %+v", end)
 	}
-	result := events[2].Turn[2].Blocks[0].ToolResult
+	result := events[3].Turn[2].Blocks[0].ToolResult
 	if result == nil || result.ToolID != end.ToolID || result.Content != summary || result.Diff != end.ToolDiff {
 		t.Fatalf("diff was not retained on the tool result: %+v", result)
 	}
@@ -176,7 +177,7 @@ func TestParallelExecutionAndOrder(t *testing.T) {
 	a := New(fp, tools)
 	evs := collectEvents(t, a.Run(context.Background(), []llm.Message{
 		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "并行读"}}},
-	}))
+	}, RunOpts{}))
 
 	var starts, ends int
 	for _, e := range evs {
@@ -232,7 +233,7 @@ func TestParallelActuallyConcurrent(t *testing.T) {
 	start := time.Now()
 	evs := collectEvents(t, a.Run(context.Background(), []llm.Message{
 		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "并行"}}},
-	}))
+	}, RunOpts{}))
 	_ = evs
 	if time.Since(start) > 500*time.Millisecond {
 		t.Fatal("两个可并行工具应并发执行")
@@ -255,7 +256,7 @@ func TestSerialWhenNotAllParallel(t *testing.T) {
 	a := New(fp, tools)
 	evs := collectEvents(t, a.Run(context.Background(), []llm.Message{
 		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "混合"}}},
-	}))
+	}, RunOpts{}))
 	done := evs[len(evs)-1]
 	if done.Kind != EventTurnDone {
 		t.Fatalf("应完成: %+v", done)
@@ -278,7 +279,7 @@ func TestUnknownToolFeedsBack(t *testing.T) {
 	a := New(fp, tools)
 	evs := collectEvents(t, a.Run(context.Background(), []llm.Message{
 		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "x"}}},
-	}))
+	}, RunOpts{}))
 	var endEvent Event
 	for _, e := range evs {
 		if e.Kind == EventToolEnd {
@@ -310,7 +311,7 @@ func TestValidationErrorFeedsBack(t *testing.T) {
 	a := New(fp, tools)
 	evs := collectEvents(t, a.Run(context.Background(), []llm.Message{
 		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "编辑"}}},
-	}))
+	}, RunOpts{}))
 	done := evs[len(evs)-1]
 	tr := done.History[2].Blocks[0].ToolResult
 	if !tr.IsError || !strings.Contains(tr.Content, "2 occurrences") {
@@ -327,13 +328,16 @@ func TestStreamErrorStops(t *testing.T) {
 	cwd := t.TempDir()
 	tools, _ := tool.Builtin(cwd)
 	fp := &fakeProvider{rounds: [][]llm.Event{
-		{llm.Event{Kind: llm.EventError, Err: context.DeadlineExceeded}},
+		{llm.Event{Kind: llm.EventError, Err: fmt.Errorf("连接失败")}},
 	}}
 	a := New(fp, tools)
 	evs := collectEvents(t, a.Run(context.Background(), []llm.Message{
 		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "x"}}},
-	}))
-	if len(evs) != 1 || evs[0].Kind != EventError {
-		t.Fatalf("应单个 Error: %+v", evs)
+	}, RunOpts{}))
+	if len(evs) != 2 || evs[0].Kind != EventUser || evs[1].Kind != EventTurnDone || evs[1].End != EndRequestError {
+		t.Fatalf("应 User + 请求错误终止: %+v", evs)
+	}
+	if evs[1].Err == nil || !strings.Contains(evs[1].Err.Error(), "连接失败") {
+		t.Fatalf("请求错误详情: %v", evs[1].Err)
 	}
 }

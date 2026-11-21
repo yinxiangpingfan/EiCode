@@ -13,8 +13,8 @@ import (
 	"testing"
 
 	"eicode/internal/config"
-	"eicode/internal/llm/anthropic"
 	"eicode/internal/llm"
+	"eicode/internal/llm/anthropic"
 	"eicode/internal/tool"
 )
 
@@ -82,7 +82,7 @@ func TestE2EAnthropicToolLoop(t *testing.T) {
 
 	evs := collectEvents(t, a.Run(context.Background(), []llm.Message{
 		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "读 note.txt 告诉我内容"}}},
-	}))
+	}, RunOpts{}))
 	_ = evs
 
 	mu.Lock()
@@ -106,7 +106,7 @@ func TestE2EAnthropicToolLoop(t *testing.T) {
 	}
 	// TurnDone 到达且最终文本正确
 	last := evs[len(evs)-1]
-	if last.Kind != EventTurnDone || last.Message.Text() != "文件内容是 hello eicode" {
+	if last.Kind != EventTurnDone || last.End != EndDone || last.Message.Text() != "文件内容是 hello eicode" {
 		t.Fatalf("最终事件: %+v", last)
 	}
 	if last.Usage.InputTokens != 30 { // 5+25 累计

@@ -10,6 +10,8 @@ import (
 	"os"
 	"strings"
 	"unicode/utf8"
+
+	"eicode/internal/prompts"
 )
 
 const (
@@ -25,20 +27,15 @@ type readArgs struct {
 }
 
 func newReadTool(r *Registry) Tool {
-	const schema = `{
-	"type": "object",
-	"properties": {
-		"path":   {"type": "string", "description": "File path, relative to the working directory or absolute"},
-		"offset": {"type": "integer", "description": "1-based line number to start reading from"},
-		"limit":  {"type": "integer", "description": "Maximum number of lines to return (default 2000, max 5000)"}
-	},
-	"required": ["path"],
-	"additionalProperties": false
-}`
 	return Tool{
 		Name:        "read",
-		Description: "Read a text file with 1-based line numbers. Each page is at most 50 KiB and defaults to 2000 lines. Continue with the offset printed at the end. If the first line alone exceeds the byte budget, it is shown as a marked preview. Returns an error for missing or binary files.",
-		Schema:      json.RawMessage(schema),
+		Plan:        true,
+		Description: prompts.ReadDescription,
+		Schema: objectSchema(map[string]parameterSpec{
+			"path":   {Type: "string", Description: prompts.FilePath},
+			"offset": {Type: "integer", Description: prompts.ReadOffset},
+			"limit":  {Type: "integer", Description: prompts.ReadLimit},
+		}, "path"),
 		CanParallel: true,
 		ReadOnly:    true,
 		Validate: func(args json.RawMessage) error {
@@ -47,17 +44,17 @@ func newReadTool(r *Registry) Tool {
 				return err
 			}
 			if strings.TrimSpace(a.Path) == "" {
-				return fmt.Errorf("read: path must not be empty")
+				return fmt.Errorf(prompts.ReadEmptyPath)
 			}
 			if a.Offset != nil && *a.Offset < 1 {
-				return fmt.Errorf("read: offset must be >= 1 (1-based line numbers)")
+				return fmt.Errorf(prompts.ReadInvalidOffset)
 			}
 			if a.Limit != nil {
 				if *a.Limit < 1 {
-					return fmt.Errorf("read: limit must be >= 1")
+					return fmt.Errorf(prompts.ReadInvalidLimit)
 				}
 				if *a.Limit > readMaxLimit {
-					return fmt.Errorf("read: limit must be <= %d", readMaxLimit)
+					return fmt.Errorf(prompts.ReadLimitExceeded, readMaxLimit)
 				}
 			}
 			return nil
@@ -67,10 +64,10 @@ func newReadTool(r *Registry) Tool {
 			_ = json.Unmarshal(args, &a) // Validate 已保证
 			data, err := os.ReadFile(r.resolvePath(a.Path))
 			if err != nil {
-				return Output{}, fmt.Errorf("read %s failed: %v (check the path with glob first)", a.Path, err)
+				return Output{}, fmt.Errorf(prompts.ReadFailed, a.Path, err)
 			}
 			if isBinary(data) {
-				return Output{}, fmt.Errorf("read %s failed: binary file (contains NUL bytes)", a.Path)
+				return Output{}, fmt.Errorf(prompts.ReadBinary, a.Path)
 			}
 			lines := strings.Split(strings.TrimSuffix(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n"), "\n")
 			if len(lines) == 1 && lines[0] == "" {
@@ -95,15 +92,15 @@ func readPage(path string, lines []string, offset, limit int) string {
 	}
 	total := len(lines)
 	if offset > total {
-		return fmt.Sprintf("[%s: empty output; file has %d line(s), offset %d is past the end]", path, total, offset)
+		return fmt.Sprintf(prompts.ReadPastEnd, path, total, offset)
 	}
 	end := offset - 1 + min(limit, total-offset+1)
 	footer := func(last int) string {
-		label := fmt.Sprintf("[%s: lines %d-%d of %d", path, offset, last, total)
+		label := fmt.Sprintf(prompts.ReadPageRange, path, offset, last, total)
 		if last == total {
 			return label + "]"
 		}
-		return label + fmt.Sprintf("; use offset=%d to continue]", last+1)
+		return label + fmt.Sprintf(prompts.ReadContinue, last+1)
 	}
 
 	// Reserve the longest possible footer so the registry never cuts the page.
@@ -119,7 +116,7 @@ func readPage(path string, lines []string, offset, limit int) string {
 		room := bodyLimit - body.Len() - len(prefix) - 1
 		if len(lines[i]) > room {
 			if last < offset {
-				const marker = " ... [line truncated]"
+				const marker = prompts.ReadLineTruncated
 				return prefix + utf8Prefix(lines[i], room-len(marker)) + marker + "\n" + footer(i+1)
 			}
 			break
@@ -149,19 +146,13 @@ type writeArgs struct {
 }
 
 func newWriteTool(r *Registry) Tool {
-	const schema = `{
-	"type": "object",
-	"properties": {
-		"path":    {"type": "string", "description": "File path, relative to the working directory or absolute; parent directories are created automatically"},
-		"content": {"type": "string", "description": "Full new content of the file (overwrites existing content)"}
-	},
-	"required": ["path", "content"],
-	"additionalProperties": false
-}`
 	return Tool{
 		Name:        "write",
-		Description: "Write a file, replacing its entire content (parent directories are created automatically). Use for new files or full rewrites; for small targeted changes to an existing file prefer edit.",
-		Schema:      json.RawMessage(schema),
+		Description: prompts.WriteDescription,
+		Schema: objectSchema(map[string]parameterSpec{
+			"path":    {Type: "string", Description: prompts.WritePath},
+			"content": {Type: "string", Description: prompts.WriteContent},
+		}, "path", "content"),
 		Destructive: true,
 		Validate: func(args json.RawMessage) error {
 			var a writeArgs
@@ -169,7 +160,7 @@ func newWriteTool(r *Registry) Tool {
 				return err
 			}
 			if strings.TrimSpace(a.Path) == "" {
-				return fmt.Errorf("write: path must not be empty")
+				return fmt.Errorf(prompts.WriteEmptyPath)
 			}
 			return nil
 		},
@@ -178,15 +169,15 @@ func newWriteTool(r *Registry) Tool {
 			_ = json.Unmarshal(args, &a)
 			p := r.resolvePath(a.Path)
 			if info, err := os.Stat(p); err == nil && info.IsDir() {
-				return Output{}, fmt.Errorf("write %s failed: path is a directory", a.Path)
+				return Output{}, fmt.Errorf(prompts.WriteDirectory, a.Path)
 			}
 			if err := os.MkdirAll(dirOf(p), 0o755); err != nil {
-				return Output{}, fmt.Errorf("write %s failed: %v", a.Path, err)
+				return Output{}, fmt.Errorf(prompts.WriteFailed, a.Path, err)
 			}
 			if err := os.WriteFile(p, []byte(a.Content), 0o644); err != nil {
-				return Output{}, fmt.Errorf("write %s failed: %v", a.Path, err)
+				return Output{}, fmt.Errorf(prompts.WriteFailed, a.Path, err)
 			}
-			return Output{Content: fmt.Sprintf("Wrote %s (%d bytes, %d line(s)).", a.Path, len(a.Content), strings.Count(a.Content, "\n")+1)}, nil
+			return Output{Content: fmt.Sprintf(prompts.WriteSuccess, a.Path, len(a.Content), strings.Count(a.Content, "\n")+1)}, nil
 		},
 	}
 }
@@ -212,7 +203,7 @@ func applyEdit(data []byte, oldText, newText, path string) (editChange, error) {
 	var lineNos []int
 	count := strings.Count(norm, oldN)
 	if count == 0 {
-		return editChange{}, fmt.Errorf("edit %s failed: old_text not found. It must match the file exactly, including whitespace and indentation. Read the file first and copy the exact text (a common cause is outdated content after another edit).", path)
+		return editChange{}, fmt.Errorf(prompts.EditNotFound, path)
 	}
 	if count > 1 {
 		pos := 0
@@ -225,14 +216,14 @@ func applyEdit(data []byte, oldText, newText, path string) (editChange, error) {
 			lineNos = append(lineNos, 1+strings.Count(norm[:at], "\n"))
 			pos = at + len(oldN)
 		}
-		return editChange{}, fmt.Errorf("edit %s failed: old_text is not unique — found %d occurrences (starting at line(s) %s). Include more surrounding context lines in old_text so that it matches exactly once.", path, count, joinInts(lineNos, ", "))
+		return editChange{}, fmt.Errorf(prompts.EditNotUnique, path, count, joinInts(lineNos, ", "))
 	}
 	at := strings.Index(norm, oldN)
 	lineNo := 1 + strings.Count(norm[:at], "\n")
 	end := at + len(oldN)
 	diff, err := replacementDiff(path, norm, at, end, newN)
 	if err != nil {
-		return editChange{}, fmt.Errorf("edit %s failed to generate diff: %w", path, err)
+		return editChange{}, fmt.Errorf(prompts.EditDiffFailed, path, err)
 	}
 	out := norm[:at] + newN + norm[end:]
 	if crlf {
@@ -242,20 +233,14 @@ func applyEdit(data []byte, oldText, newText, path string) (editChange, error) {
 }
 
 func newEditTool(r *Registry) Tool {
-	const schema = `{
-	"type": "object",
-	"properties": {
-		"path":     {"type": "string", "description": "File path, relative to the working directory or absolute"},
-		"old_text": {"type": "string", "description": "Exact text to replace; must occur exactly once in the file (include surrounding lines if needed to make it unique)"},
-		"new_text": {"type": "string", "description": "Replacement text"}
-	},
-	"required": ["path", "old_text", "new_text"],
-	"additionalProperties": false
-}`
 	return Tool{
 		Name:        "edit",
-		Description: "Edit a file by replacing one exact text match. old_text must match the file content exactly (whitespace included) and occur exactly once: zero matches or multiple matches return an error listing the match count and line numbers — extend old_text with surrounding context to make it unique. Prefer edit over write for targeted changes.",
-		Schema:      json.RawMessage(schema),
+		Description: prompts.EditDescription,
+		Schema: objectSchema(map[string]parameterSpec{
+			"path":     {Type: "string", Description: prompts.FilePath},
+			"old_text": {Type: "string", Description: prompts.EditOldText},
+			"new_text": {Type: "string", Description: prompts.EditNewText},
+		}, "path", "old_text", "new_text"),
 		Destructive: true,
 		Validate: func(args json.RawMessage) error {
 			var a editArgs
@@ -263,13 +248,13 @@ func newEditTool(r *Registry) Tool {
 				return err
 			}
 			if strings.TrimSpace(a.Path) == "" {
-				return fmt.Errorf("edit: path must not be empty")
+				return fmt.Errorf(prompts.EditEmptyPath)
 			}
 			if a.OldText == "" {
-				return fmt.Errorf("edit: old_text must not be empty (to create a file use write)")
+				return fmt.Errorf(prompts.EditEmptyOldText)
 			}
 			if a.OldText == a.NewText {
-				return fmt.Errorf("edit: old_text and new_text are identical, nothing to apply")
+				return fmt.Errorf(prompts.EditIdentical)
 			}
 			return nil
 		},
@@ -279,17 +264,17 @@ func newEditTool(r *Registry) Tool {
 			p := r.resolvePath(a.Path)
 			data, err := os.ReadFile(p)
 			if err != nil {
-				return Output{}, fmt.Errorf("edit %s failed: %v (read the file first to confirm its content)", a.Path, err)
+				return Output{}, fmt.Errorf(prompts.EditReadFailed, a.Path, err)
 			}
 			change, err := applyEdit(data, a.OldText, a.NewText, a.Path)
 			if err != nil {
 				return Output{}, err
 			}
 			if err := os.WriteFile(p, []byte(change.text), 0o644); err != nil {
-				return Output{}, fmt.Errorf("edit %s failed: %v", a.Path, err)
+				return Output{}, fmt.Errorf(prompts.EditWriteFailed, a.Path, err)
 			}
 			return Output{
-				Content: fmt.Sprintf("Replaced 1 occurrence in %s at line %d (%d -> %d bytes).", a.Path, change.line, len(a.OldText), len(a.NewText)),
+				Content: fmt.Sprintf(prompts.EditSuccess, a.Path, change.line, len(a.OldText), len(a.NewText)),
 				Diff:    change.diff,
 			}, nil
 		},
@@ -325,7 +310,7 @@ func joinInts(ns []int, sep string) string {
 // decode 参数解码统一报错。
 func decode(name string, args json.RawMessage, v any) error {
 	if err := json.Unmarshal(args, v); err != nil {
-		return fmt.Errorf("%s: invalid arguments (%v) — check the parameter types against the tool schema", name, err)
+		return fmt.Errorf(prompts.ToolInvalidArgs, name, err)
 	}
 	return nil
 }

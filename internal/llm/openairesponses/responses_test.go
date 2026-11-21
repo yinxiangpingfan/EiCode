@@ -141,7 +141,10 @@ func TestStreamFailed(t *testing.T) {
 }
 
 func TestEffortMapping(t *testing.T) {
-	cases := []struct{ budget uint; want string }{
+	cases := []struct {
+		budget uint
+		want   string
+	}{
 		{2048, "low"}, {4095, "low"}, {4096, "medium"}, {16383, "medium"}, {16384, "high"}, {32768, "high"},
 	}
 	for _, c := range cases {

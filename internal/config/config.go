@@ -40,13 +40,19 @@ type Log struct {
 }
 
 type Config struct {
-	Provider string  `yaml:"provider"`
-	Model    string  `yaml:"model"`
-	BaseURL  string  `yaml:"base_url"`
-	APIKey   string  `yaml:"api_key"`
+	Provider string   `yaml:"provider"`
+	Model    string   `yaml:"model"`
+	BaseURL  string   `yaml:"base_url"`
+	APIKey   string   `yaml:"api_key"`
 	Thinking Thinking `yaml:"thinking"`
 	Log      Log      `yaml:"log"`
+
+	// MaxModelCalls 每次用户请求的模型调用上限(正整数;缺省 100)。
+	MaxModelCalls int `yaml:"max_model_calls"`
 }
+
+// DefaultMaxModelCalls max_model_calls 缺省值。
+const DefaultMaxModelCalls = 100
 
 // DefaultPath 返回默认配置路径 ~/.eicode/config.yaml。
 func DefaultPath() (string, error) {
@@ -73,6 +79,9 @@ func Load(path string) (*Config, error) {
 	if cfg.Log.Dev == "" {
 		cfg.Log.Dev = DevInfo
 	}
+	if cfg.MaxModelCalls == 0 {
+		cfg.MaxModelCalls = DefaultMaxModelCalls
+	}
 	cfg.BaseURL = normalizeBaseURL(cfg.BaseURL)
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -98,6 +107,9 @@ func (c *Config) validate() error {
 	case DevOff, DevInfo, DevDebug:
 	default:
 		return fmt.Errorf("log.dev 必须是 off|info|debug,当前为 %q", c.Log.Dev)
+	}
+	if c.MaxModelCalls < 0 {
+		return fmt.Errorf("max_model_calls 必须是正整数,当前为 %d", c.MaxModelCalls)
 	}
 	return nil
 }

@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"eicode/internal/prompts"
 )
 
 const (
@@ -24,18 +26,13 @@ type globArgs struct {
 }
 
 func newGlobTool(r *Registry) Tool {
-	const schema = `{
-	"type": "object",
-	"properties": {
-		"pattern": {"type": "string", "description": "Glob pattern relative to the working directory, e.g. \"*.go\" (top level), \"**/*.go\" (recursive), \"internal/*/SPEC.md\""}
-	},
-	"required": ["pattern"],
-	"additionalProperties": false
-}`
 	return Tool{
 		Name:        "glob",
-		Description: "Find files by glob pattern, respecting .gitignore (use ** for recursive matching, e.g. \"**/*.go\"). Returns matching paths relative to the working directory, capped at 200 results. Use grep to search file contents.",
-		Schema:      json.RawMessage(schema),
+		Plan:        true,
+		Description: prompts.GlobDescription,
+		Schema: objectSchema(map[string]parameterSpec{
+			"pattern": {Type: "string", Description: prompts.GlobPattern},
+		}, "pattern"),
 		CanParallel: true,
 		ReadOnly:    true,
 		Validate: func(args json.RawMessage) error {
@@ -44,7 +41,7 @@ func newGlobTool(r *Registry) Tool {
 				return err
 			}
 			if strings.TrimSpace(a.Pattern) == "" {
-				return fmt.Errorf("glob: pattern must not be empty")
+				return fmt.Errorf(prompts.GlobEmptyPattern)
 			}
 			return nil
 		},
@@ -53,7 +50,7 @@ func newGlobTool(r *Registry) Tool {
 			_ = json.Unmarshal(args, &a)
 			re, err := compileGlob(a.Pattern)
 			if err != nil {
-				return Output{}, fmt.Errorf("glob: invalid pattern %q: %v", a.Pattern, err)
+				return Output{}, fmt.Errorf(prompts.GlobInvalidPattern, a.Pattern, err)
 			}
 			var matches []string
 			total := 0
@@ -64,17 +61,17 @@ func newGlobTool(r *Registry) Tool {
 				}
 			})
 			if werr != nil {
-				return Output{}, fmt.Errorf("glob: walk failed: %v", werr)
+				return Output{}, fmt.Errorf(prompts.GlobWalkFailed, werr)
 			}
 			sort.Strings(matches)
 			if len(matches) == 0 {
-				return Output{Content: "No files matched."}, nil
+				return Output{Content: prompts.GlobNoMatches}, nil
 			}
 			shown := matches
 			footer := ""
 			if len(shown) > searchMaxResults {
 				shown = shown[:searchMaxResults]
-				footer = fmt.Sprintf("\n[showing %d of %d matches]", searchMaxResults, len(matches))
+				footer = fmt.Sprintf(prompts.GlobResultLimit, searchMaxResults, len(matches))
 			}
 			return Output{Content: strings.Join(shown, "\n") + footer}, nil
 		},
@@ -87,19 +84,14 @@ type grepArgs struct {
 }
 
 func newGrepTool(r *Registry) Tool {
-	const schema = `{
-	"type": "object",
-	"properties": {
-		"pattern": {"type": "string", "description": "Go regular expression (RE2 syntax) to search for"},
-		"path":    {"type": "string", "description": "File or directory to search (default: the working directory)"}
-	},
-	"required": ["pattern"],
-	"additionalProperties": false
-}`
 	return Tool{
 		Name:        "grep",
-		Description: "Search file contents with a regular expression (RE2). Output lines are formatted file:line:text; binary files and paths ignored by .gitignore are skipped. Results are capped at 200 matches. Use glob to find files by name.",
-		Schema:      json.RawMessage(schema),
+		Plan:        true,
+		Description: prompts.GrepDescription,
+		Schema: objectSchema(map[string]parameterSpec{
+			"pattern": {Type: "string", Description: prompts.GrepPattern},
+			"path":    {Type: "string", Description: prompts.GrepPath},
+		}, "pattern"),
 		CanParallel: true,
 		ReadOnly:    true,
 		Validate: func(args json.RawMessage) error {
@@ -108,13 +100,13 @@ func newGrepTool(r *Registry) Tool {
 				return err
 			}
 			if strings.TrimSpace(a.Pattern) == "" {
-				return fmt.Errorf("grep: pattern must not be empty")
+				return fmt.Errorf(prompts.GrepEmptyPattern)
 			}
 			if _, err := regexp.Compile(a.Pattern); err != nil {
-				return fmt.Errorf("grep: invalid regular expression %q: %v", a.Pattern, err)
+				return fmt.Errorf(prompts.GrepInvalidPattern, a.Pattern, err)
 			}
 			if a.Path != nil && strings.TrimSpace(*a.Path) == "" {
-				return fmt.Errorf("grep: path, when given, must not be empty")
+				return fmt.Errorf(prompts.GrepEmptyPath)
 			}
 			return nil
 		},
@@ -123,7 +115,7 @@ func newGrepTool(r *Registry) Tool {
 			_ = json.Unmarshal(args, &a)
 			re, err := regexp.Compile(a.Pattern)
 			if err != nil {
-				return Output{}, fmt.Errorf("grep: %v", err)
+				return Output{}, fmt.Errorf(prompts.GrepFailed, err)
 			}
 			var results []string
 
@@ -133,7 +125,7 @@ func newGrepTool(r *Registry) Tool {
 				}
 				t := strings.TrimRight(text, "\r")
 				if len(t) > 500 {
-					t = t[:500] + "…"
+					t = t[:500] + prompts.ExcerptEllipsis
 				}
 				results = append(results, fmt.Sprintf("%s:%d:%s", rel, line, t))
 				return true
@@ -145,7 +137,7 @@ func newGrepTool(r *Registry) Tool {
 			}
 			info, err := os.Stat(root)
 			if err != nil {
-				return Output{}, fmt.Errorf("grep: %v", err)
+				return Output{}, fmt.Errorf(prompts.GrepFailed, err)
 			}
 			capped := false
 			if !info.IsDir() {
@@ -157,15 +149,15 @@ func newGrepTool(r *Registry) Tool {
 					}
 				})
 				if werr != nil {
-					return Output{}, fmt.Errorf("grep: walk failed: %v", werr)
+					return Output{}, fmt.Errorf(prompts.GrepWalkFailed, werr)
 				}
 			}
 			if len(results) == 0 {
-				return Output{Content: "No matches."}, nil
+				return Output{Content: prompts.GrepNoMatches}, nil
 			}
 			out := strings.Join(results, "\n")
 			if capped {
-				out += fmt.Sprintf("\n[stopped after %d matches]", searchMaxResults)
+				out += fmt.Sprintf(prompts.GrepResultLimit, searchMaxResults)
 			}
 			return Output{Content: out}, nil
 		},

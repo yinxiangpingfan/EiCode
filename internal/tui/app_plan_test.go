@@ -1,0 +1,113 @@
+// app_plan_test.go Plan/build 命令、状态行前缀与终止原因落盘测试。
+package tui
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	tui "github.com/grindlemire/go-tui"
+
+	"eicode/internal/agent"
+	"eicode/internal/llm"
+	"eicode/internal/store"
+	"eicode/internal/tool"
+)
+
+func TestPlanBuildCommandsToggleStatusPrefix(t *testing.T) {
+	c := New(nil, &store.Session{}, 0)
+	c.command("/plan")
+	if !c.plan {
+		t.Fatal("/plan 应进入 Plan")
+	}
+	if !strings.Contains(c.status.Get(), "Plan · ") {
+		t.Fatalf("状态行应带 Plan 前缀: %q", c.status.Get())
+	}
+	c.setStatus("就绪")
+	if !strings.HasPrefix(c.status.Get(), "Plan · 就绪") {
+		t.Fatalf("状态行前缀: %q", c.status.Get())
+	}
+	c.command("/build")
+	if c.plan {
+		t.Fatal("/build 应退出 Plan")
+	}
+	c.setStatus("就绪")
+	if strings.Contains(c.status.Get(), "Plan") {
+		t.Fatalf("退出后不应再有前缀: %q", c.status.Get())
+	}
+	c.command("/nope")
+	if !strings.Contains(c.status.Get(), "/plan") || !strings.Contains(c.status.Get(), "/build") {
+		t.Fatalf("未知命令应列出可用命令: %q", c.status.Get())
+	}
+}
+
+func TestNewSessionStartsInBuildMode(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	session, err := store.Open(t.TempDir(), "fixture", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	previousID := session.ID
+	c := New(nil, session, 0)
+	c.handleSubmit("/plan")
+	c.handleSubmit("/new")
+	if session.ID == previousID || c.turn != nil || c.plan || strings.HasPrefix(c.status.Get(), "Plan · ") {
+		t.Fatalf("expected a new idle session in Build mode; session=%s, status=%q", session.ID, c.status.Get())
+	}
+}
+
+func TestSubmitUsesPlanModeTools(t *testing.T) {
+	p := &captureProvider{requests: make(chan llm.Request, 1), events: make(chan llm.Event, 1)}
+	p.events <- llm.Event{Kind: llm.EventDone, Message: &llm.Message{Role: llm.RoleAssistant,
+		Blocks: []llm.Block{{Kind: llm.BlockText, Text: "计划"}}}}
+	r, err := tool.Builtin(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := New(agent.New(p, r), &store.Session{}, 0)
+	c.command("/plan")
+	c.editor.InsertText("做个计划")
+	c.editor.HandleEvent(tui.KeyEvent{Key: tui.KeyEnter})
+
+	select {
+	case req := <-p.requests:
+		if len(req.Tools) != 4 {
+			t.Fatalf("Plan 提交应只带 4 个工具: %d", len(req.Tools))
+		}
+		if !strings.Contains(req.System, "plan mode") {
+			t.Fatalf("Plan 系统指令: %q", req.System)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("未发起请求")
+	}
+	close(p.events)
+}
+
+func TestTurnDoneCanceledSavesTurn(t *testing.T) {
+	session := &store.Session{}
+	c := New(nil, session, 0)
+	c.user = "取消我"
+	c.chat.append(msgView{Role: llm.RoleAssistant, Streaming: true})
+	c.onEvent(agent.Event{Kind: agent.EventTextDelta, Text: "半段"})
+	c.onEvent(agent.Event{Kind: agent.EventTurnDone, End: agent.EndCanceled, Turn: []llm.Message{
+		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "取消我"}}},
+		{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "半段"}}},
+	}})
+	if len(session.History) != 2 {
+		t.Fatalf("取消轮应落盘: %+v", session.History)
+	}
+	if !strings.Contains(c.status.Get(), "已取消") {
+		t.Fatalf("状态行应提示取消: %q", c.status.Get())
+	}
+}
+
+func TestEventUserIsNotRenderedTwice(t *testing.T) {
+	c := New(nil, &store.Session{}, 0)
+	c.chat.append(msgView{Role: llm.RoleUser, Text: "问题"})
+	n := len(c.chat.entries)
+	c.onEvent(agent.Event{Kind: agent.EventUser, Text: "问题"})
+	if len(c.chat.entries) != n {
+		t.Fatal("EventUser 不应重复渲染")
+	}
+}

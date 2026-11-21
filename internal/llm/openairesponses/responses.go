@@ -67,13 +67,14 @@ type reasoningCfg struct {
 	Summary string `json:"summary"`
 }
 type request struct {
-	Model     string            `json:"model"`
-	Input     []json.RawMessage `json:"input"`
-	Stream    bool              `json:"stream"`
-	Store     bool              `json:"store"`
-	Reasoning *reasoningCfg     `json:"reasoning,omitempty"`
-	Include   []string          `json:"include,omitempty"`
-	Tools     []wireTool        `json:"tools,omitempty"`
+	Model        string            `json:"model"`
+	Instructions string            `json:"instructions,omitempty"`
+	Input        []json.RawMessage `json:"input"`
+	Stream       bool              `json:"stream"`
+	Store        bool              `json:"store"`
+	Reasoning    *reasoningCfg     `json:"reasoning,omitempty"`
+	Include      []string          `json:"include,omitempty"`
+	Tools        []wireTool        `json:"tools,omitempty"`
 }
 
 // effort 折算:budget<4096→low、<16384→medium、其余 high(见 SPEC)。
@@ -204,9 +205,9 @@ type sseEvent struct {
 	// response.completed / response.failed / response.incomplete
 	Response struct {
 		Usage *struct {
-			InputTokens        uint64 `json:"input_tokens"`
-			OutputTokens       uint64 `json:"output_tokens"`
-			InputTokensDetail  *struct {
+			InputTokens       uint64 `json:"input_tokens"`
+			OutputTokens      uint64 `json:"output_tokens"`
+			InputTokensDetail *struct {
 				CachedTokens uint64 `json:"cached_tokens"`
 			} `json:"input_tokens_details"`
 		} `json:"usage"`
@@ -241,10 +242,11 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 	}
 
 	body := request{
-		Model:  model,
-		Input:  items,
-		Stream: true,
-		Store:  false,
+		Model:        model,
+		Instructions: req.System,
+		Input:        items,
+		Stream:       true,
+		Store:        false,
 	}
 	var tools []wireTool
 	for _, td := range req.Tools {
@@ -269,8 +271,9 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 
 		var usage llm.Usage
 		agg := llm.NewAggregator()
-		streamErr := false // 流内错误后不再发 Done(契约:Error 后仅关 channel)
+		streamErr := false                // 流内错误后不再发 Done(契约:Error 后仅关 channel)
 		itemToCall := map[string]string{} // item_id → call_id
+		var completed, truncated bool
 
 		err := llm.HTTP{
 			URL:     p.baseURL + "/v1/responses",
@@ -284,10 +287,10 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 			switch ev.Type {
 			case "response.output_text.delta":
 				agg.AddText(ev.Delta)
-				send(ctx, ch, llm.Event{Kind: llm.EventTextDelta, Text: ev.Delta})
+				send(ch, llm.Event{Kind: llm.EventTextDelta, Text: ev.Delta})
 			case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 				agg.AddThinking(ev.Delta)
-				send(ctx, ch, llm.Event{Kind: llm.EventThinkingDelta, Text: ev.Delta})
+				send(ch, llm.Event{Kind: llm.EventThinkingDelta, Text: ev.Delta})
 			case "response.output_item.added":
 				if it := ev.Item; it != nil && it.Type == "function_call" {
 					callID := it.CallID
@@ -315,6 +318,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 					agg.ToolUseInput(callID, ev.Delta)
 				}
 			case "response.completed":
+				completed = true
 				if u := ev.Response.Usage; u != nil {
 					usage.InputTokens = u.InputTokens
 					usage.OutputTokens = u.OutputTokens
@@ -334,17 +338,21 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 						agg.EnsureThinkingSignature(string(stripped))
 					}
 				}
+			case "response.incomplete":
+				// response.completed 不是显式结束(可携带工具调用);
+				// incomplete 才是服务商报告的截断,以 StopTruncated 归一化。
+				truncated = true
 			case "response.failed":
 				streamErr = true
 				e := ev.Response.Error
 				if e == nil {
 					e = &respError{Code: "failed", Message: "未知错误"}
 				}
-				send(ctx, ch, llm.Event{Kind: llm.EventError, Err: fmt.Errorf("responses: %s: %s", e.Code, e.Message)})
+				send(ch, llm.Event{Kind: llm.EventError, Err: fmt.Errorf("responses: %s: %s", e.Code, e.Message)})
 			case "error":
 				if ev.Err != nil {
 					streamErr = true
-					send(ctx, ch, llm.Event{Kind: llm.EventError, Err: fmt.Errorf("responses: %s: %s", ev.Err.Code, ev.Err.Message)})
+					send(ch, llm.Event{Kind: llm.EventError, Err: fmt.Errorf("responses: %s: %s", ev.Err.Code, ev.Err.Message)})
 				}
 			default:
 				// 其余事件忽略(已由 scanSSE 记入开发日志)
@@ -352,13 +360,25 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		})
 		if err != nil || streamErr {
 			if err != nil {
-				send(ctx, ch, llm.Event{Kind: llm.EventError, Err: err})
+				if ctx.Err() != nil {
+					// 取消:尽力交付已聚合的部分消息(无结束信号),供上层落盘
+					if m := agg.Message(); len(m.Blocks) > 0 {
+						usage.ElapsedMS = time.Since(start).Milliseconds()
+						send(ch, llm.Event{Kind: llm.EventDone, Usage: usage, Message: &m, Partial: true})
+					}
+					return
+				}
+				send(ch, llm.Event{Kind: llm.EventError, Err: err})
 			}
 			return
 		}
+		stop := llm.StopUnspecified
+		if truncated || !completed {
+			stop = llm.StopTruncated
+		}
 		msg := agg.Message()
 		usage.ElapsedMS = time.Since(start).Milliseconds()
-		send(ctx, ch, llm.Event{Kind: llm.EventDone, Usage: usage, Message: &msg})
+		send(ch, llm.Event{Kind: llm.EventDone, Usage: usage, Message: &msg, Stop: stop})
 	}()
 	return ch, nil
 }
@@ -371,9 +391,8 @@ func mustJSON(v any) json.RawMessage {
 	return b
 }
 
-func send(ctx context.Context, ch chan<- llm.Event, ev llm.Event) {
-	select {
-	case ch <- ev:
-	case <-ctx.Done():
-	}
+// send 发送事件;channel 有界且上层必消费到关闭,取消后也不再丢弃
+// (终止前的部分消息与错误必须送达)。
+func send(ch chan<- llm.Event, ev llm.Event) {
+	ch <- ev
 }

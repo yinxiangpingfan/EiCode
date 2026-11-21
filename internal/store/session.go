@@ -35,6 +35,7 @@ type Turn struct {
 	Messages []llm.Message
 	Usage    llm.Usage
 	Err      string // 本轮失败时的错误摘要
+	End      string // 终止原因:done|capped|canceled|deadline|request_error|protocol_error;空 = 旧记录
 }
 
 // Session 一个会话:文件句柄 + 已恢复的历史。
@@ -138,6 +139,7 @@ type turnJSON struct {
 	Blocks   []blockJSON `json:"blocks,omitempty"`   // 旧格式字段(仅读兼容)
 	Usage    usageJSON   `json:"usage"`
 	Error    string      `json:"error,omitempty"`
+	End      string      `json:"end,omitempty"` // 终止原因(旧记录为空)
 }
 
 // Root 返回 EiCode 数据根目录 ~/.eicode。
@@ -256,6 +258,7 @@ func (s *Session) AppendTurn(t Turn) error {
 			ElapsedMS:    t.Usage.ElapsedMS,
 		},
 		Error: t.Err,
+		End:   t.End,
 	}
 	for _, m := range t.Messages {
 		mj := msgJSON{Role: string(m.Role)}
@@ -284,6 +287,8 @@ func (s *Session) AppendTurn(t Turn) error {
 	status := "ok"
 	if t.Err != "" {
 		status = "error"
+	} else if t.End != "" && t.End != "done" {
+		status = t.End
 	}
 	logx.Usage().Info("turn",
 		"session", s.ID,

@@ -13,6 +13,7 @@ import (
 	"eicode/internal/llm"
 	"eicode/internal/logx"
 	"eicode/internal/store"
+	"eicode/internal/tool"
 )
 
 //go:generate go run github.com/grindlemire/go-tui/cmd/tui generate ./...
@@ -54,18 +55,25 @@ type ChatApp struct {
 	chat    transcript
 	pending map[string]int
 
-	turn     <-chan agent.Event
-	cancel   context.CancelFunc
-	user     string
-	leading  strings.Builder
-	thinking time.Time
-	totals   llm.Usage
+	turn      <-chan agent.Event
+	cancel    context.CancelFunc
+	canceling bool // 已请求取消,等待终止事件
+	user      string
+	leading   strings.Builder
+	thinking  time.Time
+	totals    llm.Usage
+	plan      bool // Plan 模式:只读探索;不持久化,重启后从普通模式开始
+	maxCalls  int  // 每次用户请求的模型调用上限
 }
 
-func New(a *agent.Agent, session *store.Session) *ChatApp {
+func New(a *agent.Agent, session *store.Session, maxModelCalls int) *ChatApp {
+	if maxModelCalls <= 0 {
+		maxModelCalls = agent.DefaultMaxModelCalls
+	}
 	c := &ChatApp{
 		agent: a, session: session, status: tui.NewState("就绪"),
 		chat: transcript{follow: true}, pending: make(map[string]int),
+		maxCalls: maxModelCalls,
 	}
 	c.editor = &composer{
 		TextArea: tui.NewTextArea(
@@ -151,7 +159,7 @@ func (c *ChatApp) LoadHistory() {
 		t.Interrupted = true
 	}
 	if n := len(c.chat.entries); n > 0 {
-		c.status.Set(fmt.Sprintf("已恢复会话,共 %d 条", n))
+		c.setStatus(fmt.Sprintf("已恢复会话,共 %d 条", n))
 	}
 }
 
@@ -168,8 +176,16 @@ func (c *ChatApp) KeyMap() tui.KeyMap {
 				ev.App().Stop()
 				return
 			}
+			if !c.canceling && c.cancel != nil {
+				// 请求取消:继续消费本轮直到终止事件(结果与正文仍会落盘)
+				c.canceling = true
+				c.cancel()
+				c.setStatus("取消中…")
+				return
+			}
+			// 再按一次 Ctrl+C:强制脱离(兑底,不等待收尾)
 			c.finishStream()
-			c.status.Set("已中断(本轮不落盘)")
+			c.setStatus("已强制中断")
 		}),
 		tui.OnStop(tui.KeyPageUp, func(tui.KeyEvent) { c.scrollBy(-c.chat.page()) }),
 		tui.OnStop(tui.KeyPageDown, func(tui.KeyEvent) { c.scrollBy(c.chat.page()) }),
@@ -249,11 +265,15 @@ func (c *ChatApp) handleSubmit(text string) {
 	user := llm.Message{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: text}}}
 	c.chat.append(msgView{Role: llm.RoleUser, Text: text})
 	c.chat.append(msgView{Role: llm.RoleAssistant, Streaming: true})
-	c.status.Set("请求中…")
+	c.setStatus("请求中…")
 	history := append(append([]llm.Message(nil), c.session.History...), user)
 	ctx, cancel := context.WithCancel(context.Background())
-	c.user, c.cancel = text, cancel
-	c.turn = c.agent.Run(ctx, history)
+	c.user, c.cancel, c.canceling = text, cancel, false
+	mode := tool.ModeBuild
+	if c.plan {
+		mode = tool.ModePlan
+	}
+	c.turn = c.agent.Run(ctx, history, agent.RunOpts{Mode: mode, MaxModelCalls: c.maxCalls})
 }
 
 func (c *ChatApp) command(cmd string) {
@@ -264,12 +284,32 @@ func (c *ChatApp) command(cmd string) {
 		}
 		c.chat = transcript{follow: true}
 		c.totals = llm.Usage{}
-		c.status.Set("已开启新会话")
+		c.plan = false
+		c.setStatus("已开启新会话")
+	case "/plan":
+		c.plan = true
+		c.setStatus("已进入 Plan(只读探索;/build 退出)")
+	case "/build":
+		was := c.plan
+		c.plan = false
+		if was {
+			c.setStatus("已退出 Plan;实施需另行发送指令")
+		} else {
+			c.setStatus("已在普通模式")
+		}
 	case "/exit":
 		c.app.Stop()
 	default:
-		c.status.Set(fmt.Sprintf("未知命令 %s(可用:/new /exit)", cmd))
+		c.setStatus(fmt.Sprintf("未知命令 %s(可用:/new /plan /build /exit)", cmd))
 	}
+}
+
+// setStatus 统一带 Plan 前缀的状态行更新。
+func (c *ChatApp) setStatus(s string) {
+	if c.plan {
+		s = "Plan · " + s
+	}
+	c.status.Set(s)
 }
 
 func (c *ChatApp) reply() *msgView {
@@ -297,6 +337,7 @@ func (c *ChatApp) sealReply() {
 
 func (c *ChatApp) finishStream() {
 	c.turn = nil
+	c.canceling = false
 	if c.cancel != nil {
 		c.cancel()
 		c.cancel = nil
@@ -312,12 +353,13 @@ func (c *ChatApp) finishStream() {
 
 func (c *ChatApp) onEvent(ev agent.Event) {
 	switch ev.Kind {
+	case agent.EventUser: // 用户消息已在提交时渲染,不重复
 	case agent.EventThinkingDelta:
 		if c.thinking.IsZero() {
 			c.thinking = time.Now()
 		}
 		c.reply().Thinking += ev.Text
-		c.status.Set("思考中…")
+		c.setStatus("思考中…")
 	case agent.EventTextDelta:
 		c.appendReplyText(ev.Text)
 	case agent.EventToolStart:
@@ -325,7 +367,7 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 		c.pending[ev.ToolID] = c.chat.append(msgView{
 			Tool: newToolView(ev.ToolName, ev.ArgsSummary, ev.ToolArgs),
 		})
-		c.status.Set(fmt.Sprintf("执行 %s…", ev.ToolName))
+		c.setStatus(fmt.Sprintf("执行 %s…", ev.ToolName))
 	case agent.EventToolEnd:
 		if i, ok := c.pending[ev.ToolID]; ok {
 			t := c.chat.entries[i].Tool
@@ -335,28 +377,34 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 			delete(c.pending, ev.ToolID)
 		}
 		if len(c.pending) == 0 {
-			c.status.Set("请求中…")
+			c.setStatus("请求中…")
 		}
 		c.redraw()
 	case agent.EventTurnDone:
 		c.finishStream()
-		c.saveTurn(ev, "")
+		c.saveTurn(ev)
 		c.totals.InputTokens += ev.Usage.InputTokens
 		c.totals.OutputTokens += ev.Usage.OutputTokens
 		c.totals.CachedTokens += ev.Usage.CachedTokens
-		c.status.Set(fmt.Sprintf("就绪 · 累计 ↑%d ↓%d token · 上轮 %dms",
-			c.totals.InputTokens+c.totals.CachedTokens, c.totals.OutputTokens, ev.Usage.ElapsedMS))
-	case agent.EventError:
-		c.finishStream()
-		msg := "请求失败"
-		if ev.Err != nil {
-			msg = ev.Err.Error()
+		base := fmt.Sprintf("就绪 · 累计 ↑%d ↓%d token · 上轮 %dms",
+			c.totals.InputTokens+c.totals.CachedTokens, c.totals.OutputTokens, ev.Usage.ElapsedMS)
+		switch ev.End {
+		case agent.EndCapped:
+			c.setStatus("已触顶收尾 · " + base)
+		case agent.EndCanceled:
+			c.setStatus("已取消 · " + base)
+		case agent.EndDeadline:
+			c.setStatus("已到截止时间 · " + base)
+		case agent.EndRequestError, agent.EndProtocolError:
+			msg := "请求失败"
+			if ev.Err != nil {
+				msg = ev.Err.Error()
+			}
+			c.chat.append(msgView{Role: llm.RoleAssistant, Err: msg})
+			c.setStatus("错误: " + clipLine(msg, 60))
+		default:
+			c.setStatus(base)
 		}
-		c.chat.append(msgView{Role: llm.RoleAssistant, Err: msg})
-		if len(ev.Turn) > 0 {
-			c.saveTurn(ev, msg)
-		}
-		c.status.Set("错误: " + clipLine(msg, 60))
 	}
 }
 
@@ -380,12 +428,16 @@ func (c *ChatApp) appendReplyText(text string) {
 		}
 	}
 	m.Text += text
-	c.status.Set("回复中…")
+	c.setStatus("回复中…")
 }
 
-func (c *ChatApp) saveTurn(ev agent.Event, errMsg string) {
+func (c *ChatApp) saveTurn(ev agent.Event) {
+	errMsg := ""
+	if ev.Err != nil {
+		errMsg = ev.Err.Error()
+	}
 	if err := c.session.AppendTurn(store.Turn{
-		TS: time.Now(), User: c.user, Messages: ev.Turn, Usage: ev.Usage, Err: errMsg,
+		TS: time.Now(), User: c.user, Messages: ev.Turn, Usage: ev.Usage, Err: errMsg, End: ev.End.String(),
 	}); err != nil {
 		logx.Dev().Info("会话写入失败", "err", err.Error())
 	}
@@ -452,7 +504,7 @@ func (c *ChatApp) Run() error {
 			}
 			flushDelta()
 			if !ok {
-				ev = agent.Event{Kind: agent.EventError, Err: fmt.Errorf("生成流意外中断")}
+				ev = agent.Event{Kind: agent.EventTurnDone, End: agent.EndRequestError, Err: fmt.Errorf("生成流意外中断")}
 			}
 			c.onEvent(ev)
 		case now := <-frames.C:

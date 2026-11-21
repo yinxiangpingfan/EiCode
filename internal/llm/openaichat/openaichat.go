@@ -34,8 +34,8 @@ func (p *Provider) Name() string { return "openai" }
 
 // wire 类型
 type wireTool struct {
-	Type     string          `json:"type"` // "function"
-	Function wireToolFn      `json:"function"`
+	Type     string     `json:"type"` // "function"
+	Function wireToolFn `json:"function"`
 }
 type wireToolFn struct {
 	Name        string          `json:"name"`
@@ -52,10 +52,10 @@ type wireToolCall struct {
 }
 
 type wireMsg struct {
-	Role    string         `json:"role"`
-	Content any            `json:"content"` // string;assistant 纯工具调用时为 ""
-	ToolCalls []wireToolCall `json:"tool_calls,omitempty"`   // assistant
-	ToolCallID string       `json:"tool_call_id,omitempty"` // role=tool
+	Role       string         `json:"role"`
+	Content    any            `json:"content"`                // string;assistant 纯工具调用时为 ""
+	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`   // assistant
+	ToolCallID string         `json:"tool_call_id,omitempty"` // role=tool
 	// DeepSeek 兼容:思考开启时工具轮 assistant 消息必须带 reasoning_content(空串即可);
 	// 用指针保证空串也会出现在 wire 上。
 	ReasoningContent *string `json:"reasoning_content,omitempty"`
@@ -142,9 +142,9 @@ type chunk struct {
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
 	Usage *struct {
-		PromptTokens        uint64 `json:"prompt_tokens"`
-		CompletionTokens    uint64 `json:"completion_tokens"`
-		PromptTokensDetail  *struct {
+		PromptTokens       uint64 `json:"prompt_tokens"`
+		CompletionTokens   uint64 `json:"completion_tokens"`
+		PromptTokensDetail *struct {
 			CachedTokens uint64 `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
@@ -159,7 +159,10 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 	if model == "" {
 		model = p.model
 	}
-	msgs := make([]wireMsg, 0, len(req.History))
+	msgs := make([]wireMsg, 0, len(req.History)+1)
+	if req.System != "" {
+		msgs = append(msgs, wireMsg{Role: "system", Content: req.System})
+	}
 	for _, m := range req.History {
 		msgs = append(msgs, toWire(m, p.deepseek)...)
 	}
@@ -196,6 +199,8 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		var usage llm.Usage
 		agg := llm.NewAggregator()
 		streamErr := false // 流内错误后不再发 Done(契约:Error 后仅关 channel)
+		finish := ""
+		sawDone := false
 		// delta.tool_calls 按 index 聚合:首个片段带 id/name,后续拼 arguments
 		tcSeen := map[int]string{} // index → 工具调用 id
 
@@ -205,6 +210,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 			Body:    body,
 		}.DoSSE(ctx, func(_, data string) {
 			if data == "[DONE]" {
+				sawDone = true
 				return
 			}
 			var c chunk
@@ -213,17 +219,20 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 			}
 			if c.Err != nil {
 				streamErr = true
-				send(ctx, ch, llm.Event{Kind: llm.EventError, Err: fmt.Errorf("openai: %s: %s", c.Err.Type, c.Err.Message)})
+				send(ch, llm.Event{Kind: llm.EventError, Err: fmt.Errorf("openai: %s: %s", c.Err.Type, c.Err.Message)})
 				return
 			}
 			for _, choice := range c.Choices {
+				if choice.FinishReason != nil && *choice.FinishReason != "" {
+					finish = *choice.FinishReason
+				}
 				if d := choice.Delta.ReasoningContent; d != "" {
 					agg.AddThinking(d)
-					send(ctx, ch, llm.Event{Kind: llm.EventThinkingDelta, Text: d})
+					send(ch, llm.Event{Kind: llm.EventThinkingDelta, Text: d})
 				}
 				if d := choice.Delta.Content; d != "" {
 					agg.AddText(d)
-					send(ctx, ch, llm.Event{Kind: llm.EventTextDelta, Text: d})
+					send(ch, llm.Event{Kind: llm.EventTextDelta, Text: d})
 				}
 				for _, tc := range choice.Delta.ToolCalls {
 					idx := 0
@@ -254,20 +263,46 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		})
 		if err != nil || streamErr {
 			if err != nil {
-				send(ctx, ch, llm.Event{Kind: llm.EventError, Err: err})
+				if ctx.Err() != nil {
+					// 取消:尽力交付已聚合的部分消息(无结束信号),供上层落盘
+					if m := agg.Message(); len(m.Blocks) > 0 {
+						usage.ElapsedMS = time.Since(start).Milliseconds()
+						send(ch, llm.Event{Kind: llm.EventDone, Usage: usage, Message: &m, Partial: true})
+					}
+					return
+				}
+				send(ch, llm.Event{Kind: llm.EventError, Err: err})
 			}
 			return
 		}
+		stop := mapFinishReason(finish)
+		if finish == "" && !sawDone {
+			stop = llm.StopTruncated
+		}
 		msg := agg.Message()
 		usage.ElapsedMS = time.Since(start).Milliseconds()
-		send(ctx, ch, llm.Event{Kind: llm.EventDone, Usage: usage, Message: &msg})
+		send(ch, llm.Event{Kind: llm.EventDone, Usage: usage, Message: &msg, Stop: stop})
 	}()
 	return ch, nil
 }
 
-func send(ctx context.Context, ch chan<- llm.Event, ev llm.Event) {
-	select {
-	case ch <- ev:
-	case <-ctx.Done():
+// mapFinishReason chat finish_reason → 归一化结束信号。
+// stop = 明确结束;tool_calls/function_call = 因工具而停;
+// length/content_filter = 服务商截断。
+func mapFinishReason(s string) llm.StopKind {
+	switch s {
+	case "stop":
+		return llm.StopEndTurn
+	case "tool_calls", "function_call":
+		return llm.StopToolUse
+	case "length", "content_filter":
+		return llm.StopTruncated
 	}
+	return llm.StopUnspecified
+}
+
+// send 发送事件;channel 有界且上层必消费到关闭,取消后也不再丢弃
+// (终止前的部分消息与错误必须送达)。
+func send(ch chan<- llm.Event, ev llm.Event) {
+	ch <- ev
 }

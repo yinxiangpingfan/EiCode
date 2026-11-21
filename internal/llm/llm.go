@@ -111,6 +111,7 @@ type Request struct {
 	History  []Message // 完整多轮历史,末条通常为本轮用户输入
 	Thinking *ThinkingOpts
 	Tools    []ToolDef // 空 = 不启用工具(纯对话)
+	System   string    // 系统指令,经各家原生接口传递;不进持久化历史
 }
 
 // Usage 用量与耗时。
@@ -131,12 +132,25 @@ const (
 	EventError                          // 流中错误
 )
 
+// StopKind 归一化响应结束状态(仅 EventDone 携带)。
+// 正常的流完成标记不等于显式结束本轮。
+type StopKind int
+
+const (
+	StopUnspecified StopKind = iota // 无显式信号
+	StopEndTurn                     // 模型明确结束本回合
+	StopToolUse                     // 因工具调用而停
+	StopTruncated                   // 服务商报告截断，或无完成标记即断流
+)
+
 // Event 归一化事件:适配器把各家 SSE 映射到这四种。
 type Event struct {
 	Kind    EventKind
 	Text    string   // delta 文本
 	Usage   Usage    // Done
 	Message *Message // Done:聚合出的本轮助手消息(含思考块,供存储展示)
+	Stop    StopKind // Done:结束信号
+	Partial bool     // Done:取消时尽力交付的部分消息(工具参数可能不完整)
 	Err     error    // Error
 }
 
@@ -218,7 +232,7 @@ func (a *Aggregator) ToolUseStart(id, name string) {
 		return
 	}
 	a.msg.Blocks = append(a.msg.Blocks, Block{
-		Kind: BlockToolUse,
+		Kind:    BlockToolUse,
 		ToolUse: &ToolUse{ID: id, Name: name, Input: json.RawMessage(nil)},
 	})
 	a.toolIndex[id] = len(a.msg.Blocks) - 1

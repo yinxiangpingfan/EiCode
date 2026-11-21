@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"eicode/internal/prompts"
 )
 
 const (
@@ -24,19 +26,15 @@ type bashArgs struct {
 }
 
 func newBashTool(r *Registry) Tool {
-	const schema = `{
-	"type": "object",
-	"properties": {
-		"command":    {"type": "string", "description": "Shell command to run with bash -c; pipes, redirection and globs work"},
-		"timeout_ms": {"type": "integer", "description": "Timeout in milliseconds (default 120000, max 600000)"}
-	},
-	"required": ["command"],
-	"additionalProperties": false
-}`
 	return Tool{
-		Name:        "bash",
-		Description: "Run a shell command with bash -c in the working directory (environment inherited, stdout and stderr merged, exit code appended). Long-running commands are killed at the timeout. Non-zero exit codes are reported in the output so you can inspect build/test errors.",
-		Schema:      json.RawMessage(schema),
+		Name:            "bash",
+		Description:     prompts.BashDescription,
+		Plan:            true,
+		PlanDescription: prompts.BashPlanDescription,
+		Schema: objectSchema(map[string]parameterSpec{
+			"command":    {Type: "string", Description: prompts.BashCommand},
+			"timeout_ms": {Type: "integer", Description: prompts.BashTimeout},
+		}, "command"),
 		Destructive: true,
 		Validate: func(args json.RawMessage) error {
 			var a bashArgs
@@ -44,11 +42,11 @@ func newBashTool(r *Registry) Tool {
 				return err
 			}
 			if strings.TrimSpace(a.Command) == "" {
-				return fmt.Errorf("bash: command must not be empty")
+				return fmt.Errorf(prompts.BashEmptyCommand)
 			}
 			if a.TimeoutMS != nil {
 				if *a.TimeoutMS < bashMinTimeoutMS || *a.TimeoutMS > bashMaxTimeoutMS {
-					return fmt.Errorf("bash: timeout_ms must be between %d and %d", bashMinTimeoutMS, bashMaxTimeoutMS)
+					return fmt.Errorf(prompts.BashInvalidTimeout, bashMinTimeoutMS, bashMaxTimeoutMS)
 				}
 			}
 			return nil
@@ -81,19 +79,19 @@ func newBashTool(r *Registry) Tool {
 			}
 			switch {
 			case runErr == nil:
-				sb.WriteString("[exit 0]")
+				sb.WriteString(fmt.Sprintf(prompts.BashExit, 0))
 			case cctx.Err() == context.DeadlineExceeded:
-				sb.WriteString(fmt.Sprintf("[timeout: killed after %dms]", elapsed))
+				sb.WriteString(fmt.Sprintf(prompts.BashTimedOut, elapsed))
 			case cctx.Err() == context.Canceled:
-				sb.WriteString(fmt.Sprintf("[canceled after %dms]", elapsed))
+				sb.WriteString(fmt.Sprintf(prompts.BashCanceled, elapsed))
 			default:
 				if exitErr, ok := runErr.(*exec.ExitError); ok {
-					sb.WriteString(fmt.Sprintf("[exit %d]", exitErr.ExitCode()))
+					sb.WriteString(fmt.Sprintf(prompts.BashExit, exitErr.ExitCode()))
 				} else {
-					sb.WriteString(fmt.Sprintf("[error: %v]", runErr))
+					sb.WriteString(fmt.Sprintf(prompts.BashFailed, runErr))
 				}
 			}
-			return Output{Content: sb.String()}, nil
+			return Output{Content: sb.String(), Interrupted: runErr != nil && ctx.Err() != nil}, nil
 		},
 	}
 }

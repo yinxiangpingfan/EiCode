@@ -47,15 +47,15 @@ type contentBlock struct {
 	Type string `json:"type"` // text | thinking | redacted_thinking | tool_use | tool_result
 	Text string `json:"text,omitempty"`
 	// thinking
-	Thinking   string `json:"thinking,omitempty"`
-	Signature  string `json:"signature,omitempty"`
-	Data       string `json:"data,omitempty"` // redacted_thinking 不透明载荷
-	ID         string `json:"id,omitempty"`   // tool_use
-	Name       string `json:"name,omitempty"` // tool_use
-	Input      json.RawMessage `json:"input,omitempty"`
-	ToolUseID  string `json:"tool_use_id,omitempty"` // tool_result
-	Content    string `json:"content,omitempty"`     // tool_result 文本
-	IsError    bool   `json:"is_error,omitempty"`
+	Thinking  string          `json:"thinking,omitempty"`
+	Signature string          `json:"signature,omitempty"`
+	Data      string          `json:"data,omitempty"` // redacted_thinking 不透明载荷
+	ID        string          `json:"id,omitempty"`   // tool_use
+	Name      string          `json:"name,omitempty"` // tool_use
+	Input     json.RawMessage `json:"input,omitempty"`
+	ToolUseID string          `json:"tool_use_id,omitempty"` // tool_result
+	Content   string          `json:"content,omitempty"`     // tool_result 文本
+	IsError   bool            `json:"is_error,omitempty"`
 }
 
 type wireMsg struct {
@@ -70,6 +70,7 @@ type request struct {
 	Model     string       `json:"model"`
 	MaxTokens uint         `json:"max_tokens"`
 	Stream    bool         `json:"stream"`
+	System    string       `json:"system,omitempty"`
 	Messages  []wireMsg    `json:"messages"`
 	Thinking  *thinkingCfg `json:"thinking,omitempty"`
 	Tools     []toolDef    `json:"tools,omitempty"`
@@ -130,6 +131,7 @@ type sseEvent struct {
 		TextDelta     string `json:"text"`
 		PartialJSON   string `json:"partial_json"`
 		Signature     string `json:"signature"`
+		StopReason    string `json:"stop_reason"` // message_delta.delta
 	} `json:"delta"`
 	// message_delta
 	Usage struct {
@@ -184,6 +186,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		Model:     model,
 		MaxTokens: maxTokens,
 		Stream:    true,
+		System:    req.System,
 		Messages:  msgs,
 		Thinking:  tc,
 		Tools:     tools,
@@ -196,9 +199,11 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 
 		var inTok, outTok, cachedTok uint64
 		agg := llm.NewAggregator()
-		var mu sync.Mutex     // onEvent 串行,仅防御性使用
+		var mu sync.Mutex           // onEvent 串行,仅防御性使用
 		idxTool := map[int]string{} // content_block index → tool_use id
-		streamErr := false    // 流内错误后不再发 Done(契约:Error 后仅关 channel)
+		streamErr := false          // 流内错误后不再发 Done(契约:Error 后仅关 channel)
+		stop := llm.StopUnspecified
+		completed := false
 
 		err := llm.HTTP{
 			URL: p.baseURL + "/v1/messages",
@@ -236,10 +241,10 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 				switch ev.Delta.Type {
 				case "thinking_delta":
 					agg.AddThinking(ev.Delta.ThinkingDelta)
-					send(ctx, ch, llm.Event{Kind: llm.EventThinkingDelta, Text: ev.Delta.ThinkingDelta})
+					send(ch, llm.Event{Kind: llm.EventThinkingDelta, Text: ev.Delta.ThinkingDelta})
 				case "text_delta":
 					agg.AddText(ev.Delta.TextDelta)
-					send(ctx, ch, llm.Event{Kind: llm.EventTextDelta, Text: ev.Delta.TextDelta})
+					send(ch, llm.Event{Kind: llm.EventTextDelta, Text: ev.Delta.TextDelta})
 				case "input_json_delta":
 					if id, ok := idxTool[ev.Index]; ok {
 						agg.ToolUseInput(id, ev.Delta.PartialJSON)
@@ -253,21 +258,32 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 				if ev.Usage.OutputTokens > 0 {
 					outTok = ev.Usage.OutputTokens // 最终 usage 以 message_delta 为准
 				}
+				if ev.Delta.StopReason != "" {
+					stop = mapStopReason(ev.Delta.StopReason)
+				}
 			case "message_stop":
-				// 完成信号在 DoSSE 返回后统一发送
+				completed = true
 			case "error":
 				streamErr = true
-				send(ctx, ch, llm.Event{Kind: llm.EventError, Err: fmt.Errorf("anthropic: %s: %s", ev.Err.Type, ev.Err.Message)})
+				send(ch, llm.Event{Kind: llm.EventError, Err: fmt.Errorf("anthropic: %s: %s", ev.Err.Type, ev.Err.Message)})
 			}
 		})
 		if err != nil || streamErr {
 			if err != nil {
-				send(ctx, ch, llm.Event{Kind: llm.EventError, Err: err})
+				if ctx.Err() != nil {
+					// 取消:尽力交付已聚合的部分消息(无结束信号),供上层落盘
+					deliverPartial(ch, agg, inTok, outTok, cachedTok, start)
+					return
+				}
+				send(ch, llm.Event{Kind: llm.EventError, Err: err})
 			}
 			return
 		}
+		if !completed {
+			stop = llm.StopTruncated
+		}
 		msg := agg.Message()
-		send(ctx, ch, llm.Event{
+		send(ch, llm.Event{
 			Kind: llm.EventDone,
 			Usage: llm.Usage{
 				InputTokens:  inTok,
@@ -276,15 +292,46 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 				ElapsedMS:    time.Since(start).Milliseconds(),
 			},
 			Message: &msg,
+			Stop:    stop,
 		})
 	}()
 	return ch, nil
 }
 
-// send 非阻塞安全发送:ctx 取消时丢弃,避免泄漏 goroutine。
-func send(ctx context.Context, ch chan<- llm.Event, ev llm.Event) {
-	select {
-	case ch <- ev:
-	case <-ctx.Done():
+// mapStopReason anthropic stop_reason → 归一化结束信号。
+// end_turn/stop_sequence/pause_turn/refusal = 明确不再继续;
+// tool_use = 因工具而停;max_tokens = 截断。
+func mapStopReason(s string) llm.StopKind {
+	switch s {
+	case "end_turn", "stop_sequence", "pause_turn", "refusal":
+		return llm.StopEndTurn
+	case "tool_use":
+		return llm.StopToolUse
+	case "max_tokens":
+		return llm.StopTruncated
 	}
+	return llm.StopUnspecified
+}
+
+// deliverPartial 取消时尽力交付已聚合的部分消息(仅在有内容时)。
+func deliverPartial(ch chan<- llm.Event, agg *llm.Aggregator, inTok, outTok, cachedTok uint64, start time.Time) {
+	msg := agg.Message()
+	if len(msg.Blocks) == 0 {
+		return
+	}
+	ch <- llm.Event{
+		Kind: llm.EventDone,
+		Usage: llm.Usage{
+			InputTokens: inTok, OutputTokens: outTok, CachedTokens: cachedTok,
+			ElapsedMS: time.Since(start).Milliseconds(),
+		},
+		Message: &msg,
+		Partial: true,
+	}
+}
+
+// send 发送事件;channel 有界且上层必消费到关闭,取消后也不再丢弃
+// (终止前的部分消息与错误必须送达)。
+func send(ch chan<- llm.Event, ev llm.Event) {
+	ch <- ev
 }

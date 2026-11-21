@@ -52,4 +52,6 @@ go generate ./...   # go-tui GSX 代码生成
 go test ./...
 ```
 
+内置提示词统一维护在 [`internal/prompts`](internal/prompts)：`system.go` 管理 Build、Plan 和收尾指令，`tools.go` 管理工具与参数说明，`feedback.go` 管理回传给模型的错误、状态及续读提示。修改后重新构建即可生效，不需要额外配置文件。
+
 架构与各模块契约见 `architecture.md` 与 `internal/*/SPEC.md`。
