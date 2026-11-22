@@ -36,7 +36,7 @@ depends-on: [eicode-tool, eicode-prompts]
    yolo 下仍生效(唯一能穿透 yolo 的询问)。
 4. 档位闸门:plan 非只读拒绝终局;yolo 放行(覆盖 ask/allow 规则,deny 已在前);
    strict 非只读→询问基线;default 工作区内文件放行、bash 询问;未知工具保守询问。基线缓存不返回。
-5. ask 规则:local → project → user 首个命中层询问(全选项卡片,带「始终允许」提议)。
+5. ask 规则:local → project → user 首个命中层询问,仅本次允许或拒绝。allow 规则不能覆盖显式 ask。
 6. allow 规则:local → project → user 首个命中层放行。
 7. 未命中 → 采用 ④ 基线。
 
@@ -82,9 +82,8 @@ depends-on: [eicode-tool, eicode-prompts]
 
 - Decision.Kind=Ask 时 agent 发 EventApprovalAsk(带 ID/主体摘要/ruleID/reason/Options)
   并挂起该工具(select 应答/ctx 取消);同批其余工具照常。
-- 应答三键:本次(approval.once)/ 始终(approval.always,写 local 后执行)/
-  拒绝(rejection.user,可附反馈,回灌带原因的错误;同轮其余挂起询问级联拒绝)。
-  ctx 取消 = rejection.cancel。
+- 审批总是提供本次允许和拒绝。只有普通 Bash 的档位基线询问,且拟保存的命令规则确实匹配本次调用时,才额外提供「始终允许」。`strict` 的写文件基线询问不生成永久规则。
+- 应答校验、永久规则保存失败时的处理与取消契约见 `eicode-agent`。
 - 每次判定的 ruleID+reason 随 ToolEnd 展示并经 ToolResult 落会话 JSONL(决策证据,
   blockJSON 的 perm_rule/perm_reason 字段)。
 

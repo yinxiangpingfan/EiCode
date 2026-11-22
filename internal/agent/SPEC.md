@@ -33,14 +33,14 @@ ReAct 循环与工具执行调度;对 TUI 只暴露事件 channel,不暴露 Prov
 
 ## 事件契约(对 TUI)
 
-八种:User(轮首用户消息,供非 TUI 消费者;TUI 已自行渲染,不重复)、ThinkingDelta/TextDelta(透传)、ToolStart/ToolEnd(带 ToolID:并行时各行独立更新;Start 带原始参数及摘要,End 带多行结果、结果摘要、是否错误、耗时及**权限证据 ruleId/原因**)、ApprovalAsk/ApprovalDone(权限询问:agent 挂起该工具等应答;Done 带 once/always/reject/cancel)、TurnDone(唯一终止事件:最终消息 + `Turn` 本轮新增消息切片 + 完整 History + 整轮累计 Usage + 终止原因 End,请求/协议错误附 Err)。channel 必关;消费者须消费到关闭,失联时事件被丢弃以避免 goroutine 泄漏。
+八种:User(轮首用户消息,供非 TUI 消费者;TUI 已自行渲染,不重复)、ThinkingDelta/TextDelta(透传)、ToolStart/ToolEnd(带 ToolID:并行时各行独立更新;Start 带原始参数及摘要,End 带多行结果、结果摘要、是否错误、耗时及**权限证据 ruleId/原因**)、ApprovalAsk/ApprovalDone(权限询问:agent 挂起该工具等应答;Done 带 once/always/reject/cancel/save_failed)、TurnDone(唯一终止事件:最终消息 + `Turn` 本轮新增消息切片 + 完整 History + 整轮累计 Usage + 终止原因 End,请求/协议错误附 Err)。channel 必关;消费者须消费到关闭,失联时事件被丢弃以避免 goroutine 泄漏。
 
 成功的 `edit` 差异随 `ToolEnd` 交给 TUI，并随对应的 `ToolResult` 保留以便回看。它与回灌给模型的结果文字分开，协议约束见 `eicode-llm`。
 
 ## 不变式
 
 - 终止原因区分:正常完成 / 触顶 / 取消 / 截止 / 请求错误 / 协议错误;无论原因 channel 均关闭,取消轮照常产出可落盘的 Turn。
-- 工具执行错误(含未知工具、权限拒绝、审批拒绝)是 tool_result 回灌,不是终止;只有请求/协议级错误才终止整轮。权限询问(Ask)挂起该工具(select 应答/ctx 取消,取消=rejection.cancel),同批其余照常;拒绝级联同轮其余挂起询问;「始终允许」经引擎写 local 层后执行。引擎缺失(测试装配)时直接执行。工具声明不随模式裁剪(字节级一致),Plan 限制由执行层强制——拒绝回灌即模式反馈。
+- 工具执行错误(含未知工具、权限拒绝、审批拒绝)是 tool_result 回灌,不是终止;只有请求/协议级错误才终止整轮。权限询问(Ask)挂起该工具(select 应答/ctx 取消,取消=rejection.cancel),同批其余照常;拒绝级联同轮其余挂起询问;不支持的应答不消耗待审批请求。选择「始终允许」后,仅在写入本地规则、重新加载且当前调用重新判定为放行时才报告成功并执行;未生效时提示失败,重新等待本次允许或拒绝,若重新判定已拒绝则直接回灌错误。引擎缺失(测试装配)时直接执行。工具声明不随模式裁剪(字节级一致),Plan 限制由执行层强制——拒绝回灌即模式反馈。
 - Usage 按 LLM 请求轮次累计后随 TurnDone 交付(含 CacheWriteTokens);Turn 切片从本轮用户输入起算(含注入的补充消息,随 Turn 落盘)。
 
 ## 测试
