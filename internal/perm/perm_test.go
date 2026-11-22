@@ -229,8 +229,11 @@ func TestModeGates(t *testing.T) {
 	if d := e.Evaluate(ModeDefault, "bash", bashArgs("ls")); d.Kind != KindAsk || d.RuleID != "mode.default.ask" {
 		t.Fatalf("default bash 应询问: %+v", d)
 	}
-	if d := e.Evaluate(ModeStrict, "write", pathArgs("a.txt")); d.Kind != KindAsk {
-		t.Fatalf("strict write 应询问: %+v", d)
+	if d := e.Evaluate(ModeStrict, "write", pathArgs("a.txt")); d.Kind != KindAsk || d.Options != OptionsOnceOnly || d.Always != nil {
+		t.Fatalf("strict write should ask without a permanent option: %+v", d)
+	}
+	if d := e.Evaluate(ModeStrict, "bash", bashArgs("git status")); d.Kind != KindAsk || d.Options != OptionsFull || d.Always == nil {
+		t.Fatalf("strict should still offer a permanent option for a matching command: %+v", d)
 	}
 	if d := e.Evaluate(ModeStrict, "read", pathArgs("a.txt")); d.Kind != KindAllow {
 		t.Fatalf("strict read 应放行: %+v", d)

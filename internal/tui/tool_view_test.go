@@ -116,6 +116,33 @@ func TestWritePreviewHandlesEmptyInvalidAndOversizedContent(t *testing.T) {
 	}
 }
 
+func TestToolPermissionEvidenceLiveAndRestored(t *testing.T) {
+	const rule = "sandbox.outside"
+	const reason = "outside the allowed directories"
+	for _, source := range []string{"live", "restored"} {
+		t.Run(source, func(t *testing.T) {
+			c := New(nil, &store.Session{}, nil, 0)
+			if source == "live" {
+				c.onEvent(agent.Event{Kind: agent.EventToolStart, ToolName: "read", ToolID: "r1"})
+				c.onEvent(agent.Event{Kind: agent.EventToolEnd, ToolID: "r1", IsError: true,
+					PermRuleID: rule, PermReason: reason})
+			} else {
+				c.session.History = toolHistory("r1", "read", `{"path":"note.txt"}`, "denied", "")
+				res := c.session.History[1].Blocks[0].ToolResult
+				res.IsError, res.PermRuleID, res.PermReason = true, rule, reason
+				c.LoadHistory()
+			}
+			if frame := drawTranscript(&c.chat, 65, 14); !strings.Contains(frame, "‹"+rule+"›") {
+				t.Fatalf("missing permission marker:\n%s", frame)
+			}
+			clickRow(t, c, toggleTool)
+			if frame := drawTranscript(&c.chat, 65, 14); !strings.Contains(frame, reason) {
+				t.Fatalf("missing permission reason:\n%s", frame)
+			}
+		})
+	}
+}
+
 func toolHistory(id, name, args, output, diff string) []llm.Message {
 	return []llm.Message{
 		{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockToolUse,
