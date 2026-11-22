@@ -12,7 +12,7 @@ import (
 )
 
 func TestViewportDoesNotJumpWhenStreamGrowsAboveBottom(t *testing.T) {
-	c := New(nil, nil, 0)
+	c := New(nil, nil, nil, 0)
 	c.chat.append(msgView{Role: llm.RoleUser, Text: strings.Repeat("HISTORY\n", 35)})
 	c.chat.append(msgView{Role: llm.RoleAssistant, Text: "LIVE-START", Streaming: true})
 	frame := drawTranscript(&c.chat, 60, 8)
@@ -37,7 +37,7 @@ func TestViewportDoesNotJumpWhenStreamGrowsAboveBottom(t *testing.T) {
 }
 
 func TestBottomFollowDoesNotReboundOnClosingFence(t *testing.T) {
-	c := New(nil, nil, 0)
+	c := New(nil, nil, nil, 0)
 	c.chat.append(msgView{Role: llm.RoleUser, Text: strings.Repeat("History\n", 24)})
 	c.onEvent(agent.Event{Kind: agent.EventTextDelta, Text: "BEFORE-CODE"})
 	const width, height = 54, 12
@@ -91,7 +91,7 @@ func TestTailPaddingIsBoundedAndClearsOnResize(t *testing.T) {
 }
 
 func TestBlankTextDoesNotJumpAtBottom(t *testing.T) {
-	c := New(nil, nil, 0)
+	c := New(nil, nil, nil, 0)
 	c.chat.append(msgView{Role: llm.RoleUser, Text: strings.Repeat("History\n", 24)})
 	c.chat.append(msgView{Role: llm.RoleAssistant, Streaming: true})
 	before := drawTranscript(&c.chat, 60, 10)
@@ -102,7 +102,7 @@ func TestBlankTextDoesNotJumpAtBottom(t *testing.T) {
 }
 
 func TestBlankDeltaDoesNotFoldLiveThinking(t *testing.T) {
-	c := New(nil, nil, 0)
+	c := New(nil, nil, nil, 0)
 	c.onEvent(agent.Event{Kind: agent.EventThinkingDelta, Text: strings.Repeat("Live thinking\n", 24)})
 	before := drawTranscript(&c.chat, 60, 10)
 	c.onEvent(agent.Event{Kind: agent.EventTextDelta, Text: "\n  "})
@@ -116,7 +116,7 @@ func TestBlankDeltaDoesNotFoldLiveThinking(t *testing.T) {
 }
 
 func TestFirstTextKeepsThinkingVisibleWhenScrolledUp(t *testing.T) {
-	c := New(nil, nil, 0)
+	c := New(nil, nil, nil, 0)
 	c.onEvent(agent.Event{Kind: agent.EventThinkingDelta, Text: strings.Repeat("Reading the reasoning\n", 28)})
 	drawTranscript(&c.chat, 60, 8)
 	c.chat.scrollBy(-12)
@@ -139,7 +139,7 @@ func TestScrollAtViewportEdgeIsANoop(t *testing.T) {
 func TestFinishingReplyKeepsPresentedRows(t *testing.T) {
 	for _, mode := range []string{"following", "scrolled"} {
 		t.Run(mode, func(t *testing.T) {
-			c := New(nil, nil, 0)
+			c := New(nil, nil, nil, 0)
 			c.chat.append(msgView{Role: llm.RoleUser, Text: strings.Repeat("Earlier history\n", 30)})
 			c.onEvent(agent.Event{Kind: agent.EventTextDelta, Text: "# Summary\n\n" +
 				strings.Repeat("A line with **emphasis**.\n", 22) + "\n```go\nvar ready = true\n```\n"})
@@ -161,7 +161,7 @@ func TestFinishingReplyKeepsPresentedRows(t *testing.T) {
 }
 
 func TestToolCompletionAboveViewportKeepsReadingPosition(t *testing.T) {
-	c := New(nil, nil, 0)
+	c := New(nil, nil, nil, 0)
 	c.onEvent(agent.Event{Kind: agent.EventToolStart, ToolID: "job", ToolName: "read"})
 	c.chat.entries[0].Tool.Expanded = true
 	for i := range 24 {

@@ -20,7 +20,7 @@ func TestEditToolDetailsShowColoredDiff(t *testing.T) {
 
 	for _, source := range []string{"live", "restored"} {
 		t.Run(source, func(t *testing.T) {
-			c := New(nil, &store.Session{}, 0)
+			c := New(nil, &store.Session{}, nil, 0)
 			if source == "live" {
 				c.onEvent(agent.Event{Kind: agent.EventToolStart, ToolName: "edit", ToolID: "e1", ToolArgs: args})
 				if frame := drawTranscript(&c.chat, 65, 20); strings.Contains(frame, "差异") {
@@ -59,7 +59,7 @@ func TestWriteToolDetailsShowDecodedContent(t *testing.T) {
 
 	for _, source := range []string{"pending", "restored"} {
 		t.Run(source, func(t *testing.T) {
-			c := New(nil, &store.Session{}, 0)
+			c := New(nil, &store.Session{}, nil, 0)
 			if source == "pending" {
 				c.onEvent(agent.Event{Kind: agent.EventToolStart, ToolName: "write", ToolID: "w1", ToolArgs: args})
 			} else {

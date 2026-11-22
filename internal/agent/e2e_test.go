@@ -78,7 +78,7 @@ func TestE2EAnthropicToolLoop(t *testing.T) {
 		Thinking: config.Thinking{Enabled: true, BudgetTokens: 4096},
 	}
 	tools, _ := tool.Builtin(cwd)
-	a := New(anthropic.New(cfg), tools)
+	a := New(anthropic.New(cfg), tools, nil)
 
 	evs := collectEvents(t, a.Run(context.Background(), []llm.Message{
 		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "读 note.txt 告诉我内容"}}},

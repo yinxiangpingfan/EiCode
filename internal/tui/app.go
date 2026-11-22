@@ -13,8 +13,8 @@ import (
 	"eicode/internal/envsnap"
 	"eicode/internal/llm"
 	"eicode/internal/logx"
+	"eicode/internal/perm"
 	"eicode/internal/store"
-	"eicode/internal/tool"
 )
 
 //go:generate go run github.com/grindlemire/go-tui/cmd/tui generate ./...
@@ -28,6 +28,16 @@ type msgView struct {
 	Err       string
 	Streaming bool
 	Tool      *toolView
+	Approval  *approvalView
+}
+
+// approvalView 权限询问卡片:工具 + 主体摘要 + 判定证据 + 选项;
+// 应答后 Resolved 并显示选择结果。
+type approvalView struct {
+	ID, Tool, Summary, RuleID, Reason string
+	OnceOnly                          bool
+	Resolved                          bool
+	Choice                            string // once/always/reject/cancel
 }
 
 type composer struct {
@@ -63,19 +73,28 @@ type ChatApp struct {
 	leading   strings.Builder
 	thinking  time.Time
 	totals    llm.Usage
-	plan      bool // Plan 模式:只读探索;不持久化,重启后从普通模式开始
-	planTurns int  // 进入 Plan 后的用户轮计数(注入节奏:1/5/精简)
-	maxCalls  int  // 每次用户请求的模型调用上限
+	engine    *perm.Engine // 权限引擎(可为 nil:测试装配)
+	mode      perm.Mode    // 当前权限档位;不持久化,重启从 default 开始
+	planTurns int          // 进入 plan 档后的用户轮计数(注入节奏:1/5/精简)
+	maxCalls  int          // 每次用户请求的模型调用上限
+
+	approval  map[string]int // 审批 ID → transcript 条目下标
+	approvalQ []string       // 待应答审批队列(队首即当前卡片)
 }
 
-func New(a *agent.Agent, session *store.Session, maxModelCalls int) *ChatApp {
+func New(a *agent.Agent, session *store.Session, engine *perm.Engine, maxModelCalls int) *ChatApp {
 	if maxModelCalls <= 0 {
 		maxModelCalls = agent.DefaultMaxModelCalls
+	}
+	mode := perm.ModeDefault
+	if engine != nil {
+		mode = engine.Mode()
 	}
 	c := &ChatApp{
 		agent: a, session: session, status: tui.NewState("就绪"),
 		chat: transcript{follow: true}, pending: make(map[string]int),
-		maxCalls: maxModelCalls,
+		engine: engine, mode: mode, maxCalls: maxModelCalls,
+		approval: make(map[string]int),
 	}
 	c.editor = &composer{
 		TextArea: tui.NewTextArea(
@@ -274,9 +293,8 @@ func (c *ChatApp) handleSubmit(text string) {
 	history := append(append([]llm.Message(nil), c.session.History...), user)
 	ctx, cancel := context.WithCancel(context.Background())
 	c.user, c.cancel, c.canceling = text, cancel, false
-	mode := tool.ModeBuild
-	if c.plan {
-		mode = tool.ModePlan
+	mode := c.mode
+	if mode == perm.ModePlan {
 		c.planTurns++
 	}
 	c.turn = c.agent.Run(ctx, history, agent.RunOpts{
@@ -287,6 +305,16 @@ func (c *ChatApp) handleSubmit(text string) {
 
 func (c *ChatApp) command(cmd string) {
 	switch cmd {
+	case "/trust":
+		if c.engine == nil {
+			c.setStatus("权限引擎未启用")
+			return
+		}
+		if err := c.engine.Trust(); err != nil {
+			c.setStatus("信任失败: " + err.Error())
+			return
+		}
+		c.setStatus("已信任本项目的权限配置,项目内规则已生效")
 	case "/new":
 		if err := c.session.NewFile(); err != nil {
 			logx.Dev().Info("新建会话失败", "err", err.Error())
@@ -297,16 +325,16 @@ func (c *ChatApp) command(cmd string) {
 		}
 		c.chat = transcript{follow: true}
 		c.totals = llm.Usage{}
-		c.plan = false
+		c.mode = c.defaultMode()
 		c.planTurns = 0
 		c.setStatus("已开启新会话")
 	case "/plan":
-		c.plan = true
+		c.mode = perm.ModePlan
 		c.planTurns = 0
 		c.setStatus("已进入 Plan(只读探索;/build 退出)")
 	case "/build":
-		was := c.plan
-		c.plan = false
+		was := c.mode == perm.ModePlan
+		c.mode = perm.ModeDefault
 		c.planTurns = 0
 		if was {
 			c.setStatus("已退出 Plan;实施需另行发送指令")
@@ -316,13 +344,36 @@ func (c *ChatApp) command(cmd string) {
 	case "/exit":
 		c.app.Stop()
 	default:
-		c.setStatus(fmt.Sprintf("未知命令 %s(可用:/new /plan /build /exit)", cmd))
+		if fields := strings.Fields(cmd); fields[0] == "/mode" {
+			if len(fields) == 2 {
+				if m, ok := perm.ParseMode(fields[1]); ok {
+					prev := c.mode
+					c.mode = m
+					if m == perm.ModePlan {
+						c.planTurns = 0
+					}
+					c.setStatus(fmt.Sprintf("权限档位: %s → %s", prev, m))
+					return
+				}
+			}
+			c.setStatus("用法: /mode plan|default|strict|yolo")
+			return
+		}
+		c.setStatus(fmt.Sprintf("未知命令 %s(可用:/new /plan /build /mode /trust /exit)", cmd))
 	}
+}
+
+// defaultMode 返回启动档位(用户级 permissions.yaml 的 mode;引擎缺失用 default)。
+func (c *ChatApp) defaultMode() perm.Mode {
+	if c.engine != nil {
+		return c.engine.Mode()
+	}
+	return perm.ModeDefault
 }
 
 // setStatus 统一带 Plan 前缀的状态行更新。
 func (c *ChatApp) setStatus(s string) {
-	if c.plan {
+	if c.mode == perm.ModePlan {
 		s = "Plan · " + s
 	}
 	c.status.Set(s)
@@ -396,6 +447,37 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 			c.setStatus("请求中…")
 		}
 		c.redraw()
+	case agent.EventApprovalAsk:
+		i := c.chat.append(msgView{Approval: &approvalView{
+			ID: ev.ApprovalID, Tool: ev.ToolName, Summary: ev.ApprovalSummary,
+			RuleID: ev.PermRuleID, Reason: ev.PermReason,
+			OnceOnly: ev.ApprovalOptions == perm.OptionsOnceOnly,
+		}})
+		c.chat.follow = true
+		c.chat.invalidate(i)
+		c.approval[ev.ApprovalID] = i
+		c.approvalQ = append(c.approvalQ, ev.ApprovalID)
+		c.setStatus("权限询问:输入框为空时按 y/a/n 应答")
+		c.redraw()
+	case agent.EventApprovalDone:
+		if i, ok := c.approval[ev.ApprovalID]; ok {
+			if a := c.chat.entries[i].Approval; a != nil {
+				a.Resolved, a.Choice = true, ev.ApprovalChoice
+				c.chat.invalidate(i)
+			}
+			delete(c.approval, ev.ApprovalID)
+			q := c.approvalQ[:0]
+			for _, id := range c.approvalQ {
+				if id != ev.ApprovalID {
+					q = append(q, id)
+				}
+			}
+			c.approvalQ = q
+		}
+		if len(c.approvalQ) == 0 && c.turn != nil {
+			c.setStatus("请求中…")
+		}
+		c.redraw()
 	case agent.EventTurnDone:
 		c.finishStream()
 		c.saveTurn(ev)
@@ -424,6 +506,15 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 			c.setStatus(base)
 		}
 	}
+}
+
+// answerApproval 应答队首审批卡片:y=本次 a=始终 n=拒绝。
+func (c *ChatApp) answerApproval(r rune) {
+	if len(c.approvalQ) == 0 {
+		return
+	}
+	id := c.approvalQ[0]
+	c.agent.ReplyApproval(id, r != 'n', r == 'a', "")
 }
 
 func (c *ChatApp) appendReplyText(text string) {
@@ -471,6 +562,9 @@ func (c *ChatApp) Run() error {
 	if err := app.Open(); err != nil {
 		return err
 	}
+	if c.engine != nil && c.engine.NeedTrust() {
+		c.setStatus("检测到项目内权限配置(未信任,已忽略);输入 /trust 信任后生效")
+	}
 
 	frames := time.NewTicker(time.Second / 60)
 	defer frames.Stop()
@@ -495,6 +589,14 @@ func (c *ChatApp) Run() error {
 		case <-app.StopCh():
 			return nil
 		case ev := <-app.Events():
+			if key, ok := ev.(tui.KeyEvent); ok && c.turn != nil && len(c.approvalQ) > 0 &&
+				strings.TrimSpace(c.editor.Text()) == "" {
+				if r, insert := inputRune(key); insert && (r == 'y' || r == 'a' || r == 'n') {
+					flushDelta()
+					c.answerApproval(r)
+					continue
+				}
+			}
 			if key, ok := ev.(tui.KeyEvent); ok && c.editor.IsFocused() {
 				if r, insert := inputRune(key); insert {
 					if c.turn == nil {

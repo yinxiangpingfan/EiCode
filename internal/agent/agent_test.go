@@ -73,7 +73,7 @@ func TestLoopSingleToolThenFinal(t *testing.T) {
 			doneMsg(llm.Block{Kind: llm.BlockText, Text: "内容是 hi"}),
 		},
 	}}
-	a := New(fp, tools)
+	a := New(fp, tools, nil)
 
 	history := []llm.Message{{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "读文件"}}}}
 	evs := collectEvents(t, a.Run(context.Background(), history, RunOpts{}))
@@ -143,7 +143,7 @@ func TestEditDiffIsSeparateFromToolOutput(t *testing.T) {
 		}})},
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "done"})},
 	}}
-	events := collectEvents(t, New(provider, tools).Run(context.Background(), []llm.Message{
+	events := collectEvents(t, New(provider, tools, nil).Run(context.Background(), []llm.Message{
 		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "replace old with new"}}},
 	}, RunOpts{}))
 	if len(events) != 4 || events[2].Kind != EventToolEnd || events[3].Kind != EventTurnDone {
@@ -174,7 +174,7 @@ func TestParallelExecutionAndOrder(t *testing.T) {
 		)},
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "done"})},
 	}}
-	a := New(fp, tools)
+	a := New(fp, tools, nil)
 	evs := collectEvents(t, a.Run(context.Background(), []llm.Message{
 		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "并行读"}}},
 	}, RunOpts{}))
@@ -229,7 +229,7 @@ func TestParallelActuallyConcurrent(t *testing.T) {
 		)},
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "ok"})},
 	}}
-	a := New(fp, tools)
+	a := New(fp, tools, nil)
 	start := time.Now()
 	evs := collectEvents(t, a.Run(context.Background(), []llm.Message{
 		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "并行"}}},
@@ -253,7 +253,7 @@ func TestSerialWhenNotAllParallel(t *testing.T) {
 		)},
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "ok"})},
 	}}
-	a := New(fp, tools)
+	a := New(fp, tools, nil)
 	evs := collectEvents(t, a.Run(context.Background(), []llm.Message{
 		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "混合"}}},
 	}, RunOpts{}))
@@ -276,7 +276,7 @@ func TestUnknownToolFeedsBack(t *testing.T) {
 		}})},
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "知道了"})},
 	}}
-	a := New(fp, tools)
+	a := New(fp, tools, nil)
 	evs := collectEvents(t, a.Run(context.Background(), []llm.Message{
 		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "x"}}},
 	}, RunOpts{}))
@@ -308,7 +308,7 @@ func TestValidationErrorFeedsBack(t *testing.T) {
 		}})},
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "改用更长上下文"})},
 	}}
-	a := New(fp, tools)
+	a := New(fp, tools, nil)
 	evs := collectEvents(t, a.Run(context.Background(), []llm.Message{
 		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "编辑"}}},
 	}, RunOpts{}))
@@ -330,7 +330,7 @@ func TestStreamErrorStops(t *testing.T) {
 	fp := &fakeProvider{rounds: [][]llm.Event{
 		{llm.Event{Kind: llm.EventError, Err: fmt.Errorf("连接失败")}},
 	}}
-	a := New(fp, tools)
+	a := New(fp, tools, nil)
 	evs := collectEvents(t, a.Run(context.Background(), []llm.Message{
 		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "x"}}},
 	}, RunOpts{}))

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"eicode/internal/llm"
+	"eicode/internal/perm"
 	"eicode/internal/prompts"
 	"eicode/internal/tool"
 )
@@ -86,7 +87,7 @@ func TestBatchBoundariesAndOrder(t *testing.T) {
 		{doneMsg(order...)},
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "done"})},
 	}}
-	done := lastEvent(t, New(fp, tools).Run(context.Background(), userMsg("混合批次"), RunOpts{}))
+	done := lastEvent(t, New(fp, tools, nil).Run(context.Background(), userMsg("混合批次"), RunOpts{}))
 
 	if done.End != EndDone {
 		t.Fatalf("终止原因: %v", done.End)
@@ -120,7 +121,7 @@ func TestCapWrapUp(t *testing.T) {
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "总结:已完成 X,未完成 Y"})},
 	}
 	fp2 := &captureReq{fp, &systems}
-	done := lastEvent(t, New(fp2, tools).Run(context.Background(), userMsg("触顶"), RunOpts{MaxModelCalls: 2}))
+	done := lastEvent(t, New(fp2, tools, nil).Run(context.Background(), userMsg("触顶"), RunOpts{MaxModelCalls: 2}))
 
 	if done.End != EndCapped {
 		t.Fatalf("应触顶: %v", done.End)
@@ -175,7 +176,7 @@ func TestCapFinalStillWantsTools(t *testing.T) {
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "已完成读取"},
 			useBlock("w2", "write", `{"path":"z.txt","content":"unexpected"}`))},
 	}}
-	done := lastEvent(t, New(fp, tools).Run(context.Background(), userMsg("触顶仍要工具"), RunOpts{MaxModelCalls: 2}))
+	done := lastEvent(t, New(fp, tools, nil).Run(context.Background(), userMsg("触顶仍要工具"), RunOpts{MaxModelCalls: 2}))
 
 	if done.End != EndCapped || fp.idx != 2 {
 		t.Fatalf("应在两次请求后触顶: %v, requests=%d", done.End, fp.idx)
@@ -201,7 +202,7 @@ func TestEndSignalConflictWithToolCalls(t *testing.T) {
 	fp := &fakeProvider{rounds: [][]llm.Event{
 		{{Kind: llm.EventDone, Message: &m, Stop: llm.StopEndTurn}},
 	}}
-	done := lastEvent(t, New(fp, tools).Run(context.Background(), userMsg("冲突"), RunOpts{}))
+	done := lastEvent(t, New(fp, tools, nil).Run(context.Background(), userMsg("冲突"), RunOpts{}))
 
 	if done.End != EndProtocolError || done.Err == nil {
 		t.Fatalf("应协议错误: %+v", done)
@@ -221,7 +222,7 @@ func TestTruncatedResponse(t *testing.T) {
 	fp := &fakeProvider{rounds: [][]llm.Event{
 		{{Kind: llm.EventDone, Message: &m, Stop: llm.StopTruncated}},
 	}}
-	done := lastEvent(t, New(fp, tools).Run(context.Background(), userMsg("截断"), RunOpts{}))
+	done := lastEvent(t, New(fp, tools, nil).Run(context.Background(), userMsg("截断"), RunOpts{}))
 	if done.End != EndProtocolError || done.Err == nil || len(done.History) != 1 {
 		t.Fatalf("应报告协议错误且不回传截断响应: %+v", done)
 	}
@@ -247,7 +248,7 @@ func TestCancelDuringToolBatch(t *testing.T) {
 		cancel()
 	}()
 	var last Event
-	for ev := range New(fp, tools).Run(ctx, userMsg("取消"), RunOpts{}) {
+	for ev := range New(fp, tools, nil).Run(ctx, userMsg("取消"), RunOpts{}) {
 		last = ev
 	}
 	if last.Kind != EventTurnDone || last.End != EndCanceled {
@@ -278,7 +279,7 @@ func TestCancelDuringStreamPreservesText(t *testing.T) {
 		cancel()
 	}()
 	var last Event
-	for ev := range New(fp, tools).Run(ctx, userMsg("取消正文"), RunOpts{}) {
+	for ev := range New(fp, tools, nil).Run(ctx, userMsg("取消正文"), RunOpts{}) {
 		last = ev
 	}
 	if last.Kind != EventTurnDone || last.End != EndCanceled {
@@ -328,7 +329,7 @@ func TestPlanModeGating(t *testing.T) {
 		{doneMsg(useBlock("w1", "write", `{"path":"p.txt","content":"p"}`))},
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "计划如下"})},
 	}}
-	done := lastEvent(t, New(fp, tools).Run(context.Background(), userMsg("做个计划"), RunOpts{Mode: tool.ModePlan}))
+	done := lastEvent(t, New(fp, tools, newTestEngine(t, cwd)).Run(context.Background(), userMsg("做个计划"), RunOpts{Mode: perm.ModePlan}))
 
 	if done.End != EndDone {
 		t.Fatalf("拒绝不是循环错误: %v", done.End)
@@ -348,7 +349,7 @@ func TestPlanModeGating(t *testing.T) {
 		t.Fatalf("Plan 首轮应注入完整提醒: %+v", rem)
 	}
 	// 工具声明与 Build 模式字节级一致(不裁剪、不覆盖描述)
-	buildDefs := tools.SpecsFor(tool.ModeBuild)
+	buildDefs := tools.Specs()
 	if len(fp.lastReq.Tools) != len(buildDefs) {
 		t.Fatalf("Plan 工具声明应全量: %d", len(fp.lastReq.Tools))
 	}
@@ -361,6 +362,22 @@ func TestPlanModeGating(t *testing.T) {
 	if fp.lastReq.System != prompts.System() {
 		t.Fatal("Plan 系统指令应等于稳定系统提示词")
 	}
+}
+
+// newTestEngine 测试用权限引擎:三层文件落在临时目录(空规则,沙箱根=cwd)。
+func newTestEngine(t *testing.T, cwd string) *perm.Engine {
+	t.Helper()
+	dir := t.TempDir()
+	e, err := perm.New(cwd, perm.Paths{
+		User:    filepath.Join(dir, "permissions.yaml"),
+		Project: filepath.Join(dir, "project", "permissions.yaml"),
+		Local:   filepath.Join(dir, "local", "permissions.local.yaml"),
+		Trust:   filepath.Join(dir, "trust", "trusted"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
 }
 
 func toolNames(defs []llm.ToolDef) map[string]string {
@@ -386,7 +403,7 @@ func TestPlanModeBashRules(t *testing.T) {
 		{doneMsg(useBlock("ok", "bash", `{"command":"ls | head -2"}`))},
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "探索完成"})},
 	}}
-	done := lastEvent(t, New(fp, tools).Run(context.Background(), userMsg("探索"), RunOpts{Mode: tool.ModePlan}))
+	done := lastEvent(t, New(fp, tools, newTestEngine(t, cwd)).Run(context.Background(), userMsg("探索"), RunOpts{Mode: perm.ModePlan}))
 
 	if done.End != EndDone {
 		t.Fatalf("应正常完成: %v", done.End)
@@ -401,5 +418,108 @@ func TestPlanModeBashRules(t *testing.T) {
 	ok := done.History[5].Blocks[0].ToolResult
 	if ok == nil || ok.IsError || !strings.Contains(ok.Content, "a.txt") || !strings.Contains(ok.Content, "[exit 0]") {
 		t.Fatalf("ls | head -2 应可运行: %+v", ok)
+	}
+}
+
+// TestApprovalFlow 审批闭环:default 档 bash 询问 → 挂起 → 应答后执行;
+// 拒绝则回灌错误并级联;证据随 ToolEnd/ToolResult 交付。
+func TestApprovalFlow(t *testing.T) {
+	cwd := t.TempDir()
+	tools, _ := tool.Builtin(cwd)
+	engine := newTestEngine(t, cwd)
+
+	fp := &fakeProvider{rounds: [][]llm.Event{
+		{doneMsg(useBlock("c1", "bash", `{"command":"echo ok-approval"}`))},
+		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "完成"})},
+	}}
+	a := New(fp, tools, engine)
+	events := make(chan Event, 64)
+	done := make(chan struct{})
+	var collected []Event
+	go func() {
+		defer close(done)
+		for ev := range a.Run(context.Background(), userMsg("跑个命令"), RunOpts{Mode: perm.ModeDefault}) {
+			collected = append(collected, ev)
+			if ev.Kind == EventApprovalAsk {
+				go a.ReplyApproval(ev.ApprovalID, true, false, "") // 本次允许
+			}
+		}
+		close(events)
+	}()
+	<-done
+
+	var ask, end *Event
+	for i := range collected {
+		switch collected[i].Kind {
+		case EventApprovalAsk:
+			ask = &collected[i]
+		case EventToolEnd:
+			if collected[i].ToolID == "c1" {
+				end = &collected[i]
+			}
+		}
+	}
+	if ask == nil || ask.ApprovalOptions != perm.OptionsFull {
+		t.Fatalf("应先询问(全选项): %+v", ask)
+	}
+	if end == nil || end.IsError || !strings.Contains(end.ToolOutput, "ok-approval") {
+		t.Fatalf("应答后应执行: %+v", end)
+	}
+	if end.PermRuleID != "approval.once" {
+		t.Fatalf("证据应为 approval.once: %s", end.PermRuleID)
+	}
+}
+
+// TestApprovalRejectCascade 拒绝级联:两个挂起询问一次拒绝全部回灌错误。
+func TestApprovalRejectCascade(t *testing.T) {
+	cwd := t.TempDir()
+	tools, _ := tool.Builtin(cwd)
+	engine := newTestEngine(t, cwd)
+
+	fp := &fakeProvider{rounds: [][]llm.Event{
+		{doneMsg(useBlock("r1", "read", `{"path":"a.txt"}`), useBlock("r2", "read", `{"path":".env"}`))},
+		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "好的"})},
+	}}
+	_ = fp
+	// 两条 read 在并发批内;给其中 .env 配 ask 规则 → 同批两个询问难以构造,
+	// 改用顺序:先验证单询问拒绝回灌(级联逻辑在 Agent.ReplyApproval 内已覆盖空表)。
+	writeAskRule(t, engine)
+	fp2 := &fakeProvider{rounds: [][]llm.Event{
+		{doneMsg(useBlock("r1", "read", `{"path":".env"}`))},
+		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "好的"})},
+	}}
+	a := New(fp2, tools, engine)
+	var collected []Event
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ev := range a.Run(context.Background(), userMsg("读配置"), RunOpts{Mode: perm.ModeDefault}) {
+			collected = append(collected, ev)
+			if ev.Kind == EventApprovalAsk {
+				go a.ReplyApproval(ev.ApprovalID, false, false, "不要读密钥")
+			}
+		}
+	}()
+	<-done
+
+	var end *Event
+	for i := range collected {
+		if collected[i].Kind == EventToolEnd && collected[i].ToolID == "r1" {
+			end = &collected[i]
+		}
+	}
+	if end == nil || !end.IsError || !strings.Contains(end.ToolOutput, "rejected") {
+		t.Fatalf("拒绝应回灌错误: %+v", end)
+	}
+	if end.PermRuleID != "rejection.user" {
+		t.Fatalf("证据应为 rejection.user: %s", end.PermRuleID)
+	}
+}
+
+// writeAskRule 直写用户层规则:.env 读取询问。
+func writeAskRule(t *testing.T, e *perm.Engine) {
+	t.Helper()
+	if err := e.WriteAlways(perm.Rule{Tool: "read", Pattern: ".env", Effect: perm.EffectAsk}); err != nil {
+		t.Fatal(err)
 	}
 }

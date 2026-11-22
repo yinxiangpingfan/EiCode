@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"eicode/internal/agent"
 	"eicode/internal/config"
@@ -15,6 +16,7 @@ import (
 	"eicode/internal/llm/openaichat"
 	"eicode/internal/llm/openairesponses"
 	"eicode/internal/logx"
+	"eicode/internal/perm"
 	"eicode/internal/store"
 	"eicode/internal/tool"
 	"eicode/internal/tui"
@@ -56,7 +58,8 @@ func main() {
 	if err != nil {
 		die(err)
 	}
-	ag := agent.New(provider, tools)
+	engine := buildPermEngine(cwd)
+	ag := agent.New(provider, tools, engine)
 	session, err := store.Open(cwd, provider.Name(), cfg.Model)
 	if err != nil {
 		// 降级为内存会话,提示一次
@@ -73,12 +76,37 @@ func main() {
 		ag.SetGitBaseline(snap.Git)
 	}
 
-	app := tui.New(ag, session, cfg.MaxModelCalls)
+	app := tui.New(ag, session, engine, cfg.MaxModelCalls)
 	app.LoadHistory()
 	if err := app.Run(); err != nil {
 		die(err)
 	}
 	logx.Usage().Info("退出")
+}
+
+// buildPermEngine 装配权限引擎(三层规则 + 信任门槛 + 沙箱);
+// 构造失败降级为无引擎(agent 直接执行),不阻断启动。
+func buildPermEngine(cwd string) *perm.Engine {
+	root, err := store.Root()
+	if err != nil {
+		return nil
+	}
+	projDir, err := store.ProjectDir(cwd)
+	if err != nil {
+		return nil
+	}
+	paths := perm.Paths{
+		User:    filepath.Join(root, "permissions.yaml"),
+		Project: filepath.Join(cwd, ".eicode", "permissions.yaml"),
+		Local:   filepath.Join(cwd, ".eicode", "permissions.local.yaml"),
+		Trust:   filepath.Join(projDir, "trusted"),
+	}
+	e, err := perm.New(cwd, paths)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "警告: 权限引擎初始化失败(已降级为直接执行): %v\n", err)
+		return nil
+	}
+	return e
 }
 
 // buildProvider 按 config.provider 装配具体适配器(唯一发生依赖的地方)。

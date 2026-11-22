@@ -17,7 +17,7 @@ func planResult(t *testing.T, cwd, cmd string) Result {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return r.Execute(context.Background(), ModePlan, "bash", jsonCmd(cmd))
+	return r.ExecutePlanBash(context.Background(), jsonCmd(cmd))
 }
 
 func jsonCmd(cmd string) []byte {
@@ -165,7 +165,7 @@ func TestBuildModeBashUnchanged(t *testing.T) {
 	cwd := t.TempDir()
 	r := NewRegistry(cwd)
 	_ = r.Register(newBashTool(r))
-	res := r.Execute(context.Background(), ModeBuild, "bash", jsonCmd("echo hello"))
+	res := r.Execute(context.Background(), "bash", jsonCmd("echo hello"))
 	if res.IsError || !strings.Contains(res.Content, "hello") {
 		t.Fatalf("普通模式 bash 应保持 bash -c 行为: %+v", res)
 	}
@@ -176,11 +176,11 @@ func TestSpecsForModeIndependent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	build := r.SpecsFor(ModeBuild)
+	build := r.Specs()
 	if len(build) != 6 {
 		t.Fatalf("普通模式应 6 个工具: %d", len(build))
 	}
-	plan := r.SpecsFor(ModePlan)
+	plan := r.Specs()
 	if len(plan) != len(build) {
 		t.Fatalf("Plan 声明应全量(不随模式裁剪): %d", len(plan))
 	}
@@ -197,15 +197,4 @@ func TestSpecsForModeIndependent(t *testing.T) {
 		}
 	}
 	// Plan 仍提供 write 声明,但执行层拒绝(见 TestPlanModeRejectsUnavailableTool)
-}
-
-func TestPlanModeRejectsUnavailableTool(t *testing.T) {
-	r, err := Builtin(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	res := r.Execute(context.Background(), ModePlan, "edit", []byte(`{"path":"x","old_text":"a","new_text":"b"}`))
-	if !res.IsError || !strings.Contains(res.Content, "not available in plan mode") {
-		t.Fatalf("Plan 应拒绝 edit: %+v", res)
-	}
 }

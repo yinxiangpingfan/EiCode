@@ -53,7 +53,7 @@ data: {"type":"response.function_call_arguments.delta","item_id":"fc_test","delt
 				t.Fatal(err)
 			}
 			provider := tc.provider(&config.Config{Model: "fixture", BaseURL: srv.URL, APIKey: "fixture"})
-			events := collectEvents(t, New(provider, registry).Run(context.Background(), userMsg("read"), RunOpts{}))
+			events := collectEvents(t, New(provider, registry, nil).Run(context.Background(), userMsg("read"), RunOpts{}))
 			last := events[len(events)-1]
 			if len(events) != 2 || events[0].Kind != EventUser || last.Kind != EventTurnDone || last.End != EndProtocolError || len(last.History) != 1 || requests.Load() != 1 {
 				t.Fatalf("incomplete stream should stop before tool dispatch, got %d events and %d requests; terminal event: %+v", len(events), requests.Load(), last)

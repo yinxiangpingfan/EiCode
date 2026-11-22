@@ -205,6 +205,36 @@ func (tr *transcript) renderEntry(v msgView, width int) []chatRow {
 	line := func(text string, style tui.Style, action rowAction) {
 		rows = append(rows, chatRow{text: clipLine(text, width), style: style, action: action})
 	}
+	if a := v.Approval; a != nil {
+		yellow := tui.NewStyle().Foreground(tui.Yellow).Bold()
+		green := tui.NewStyle().Foreground(tui.Green)
+		red := tui.NewStyle().Foreground(tui.Red)
+		if a.Resolved {
+			label, style := "已取消", dim
+			switch a.Choice {
+			case "once":
+				label, style = "✓ 已允许(本次)", green
+			case "always":
+				label, style = "✓ 已允许(始终,已写入本地规则)", green
+			case "reject":
+				label, style = "✗ 已拒绝", red
+			}
+			line(fmt.Sprintf("%s %s · %s", label, a.Tool, clipLine(a.Summary, max(10, width-24))), style, noAction)
+			return append(rows, chatRow{})
+		}
+		line("⚠ 权限询问 · "+a.Tool+" · "+a.RuleID, yellow, noAction)
+		rows = appendPlain(rows, a.Summary, "  ", width, tui.NewStyle().Bold())
+		if a.Reason != "" {
+			rows = appendPlain(rows, limitDetail(a.Reason, 2000), "  ", width, dim)
+		}
+		if a.OnceOnly {
+			line("  [y] 本次允许   [n] 拒绝", yellow, noAction)
+		} else {
+			line("  [y] 本次允许   [a] 始终允许   [n] 拒绝", yellow, noAction)
+		}
+		line("  (输入框为空时按对应键应答)", dim, noAction)
+		return append(rows, chatRow{})
+	}
 	if t := v.Tool; t != nil {
 		arrow, status, style := "▸", "…", dim
 		if t.Expanded {
@@ -224,6 +254,9 @@ func (tr *transcript) renderEntry(v msgView, width int) []chatRow {
 		prefix := fmt.Sprintf("%s %s · %s", arrow, t.Name, status)
 		if summary := clipLine(t.Summary, width-tui.StringWidth(prefix)-2); summary != "" {
 			prefix += "  " + summary
+		}
+		if t.PermRuleID != "" {
+			prefix += "  ‹" + t.PermRuleID + "›"
 		}
 		line(prefix, style, toggleTool)
 		if t.Expanded {

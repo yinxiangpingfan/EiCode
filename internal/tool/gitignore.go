@@ -134,8 +134,8 @@ func translateSegment(s string) string {
 
 // fileWalker 遍历项目文件:跳过内置目录,遵守逐目录 .gitignore。
 type fileWalker struct {
-	root    string // 绝对根
-	layers  []ignoreLayer
+	root   string // 绝对根
+	layers []ignoreLayer
 }
 
 // walkFiles 遍历 absRoot 下的文件(不含目录与 .gitignore 自身),

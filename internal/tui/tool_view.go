@@ -16,6 +16,7 @@ type toolView struct {
 	ElapsedMS                   int64
 	Done, IsError, Interrupted  bool
 	Expanded                    bool
+	PermRuleID                  string // 决策证据:生效判定(展示用)
 }
 
 func newToolView(name, summary, args string) *toolView {

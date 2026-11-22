@@ -15,7 +15,7 @@ func TestBashParentCancellationMarksError(t *testing.T) {
 	r, _ := mustRegistry(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	res := r.Execute(ctx, ModeBuild, "bash", []byte(`{"command":"pwd"}`))
+	res := r.Execute(ctx, "bash", []byte(`{"command":"pwd"}`))
 	if !res.IsError || !strings.Contains(res.Content, "[canceled after") {
 		t.Fatalf("parent cancellation must not be reported as success: %+v", res)
 	}

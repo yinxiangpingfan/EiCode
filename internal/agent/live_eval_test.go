@@ -120,7 +120,7 @@ func runLive(t *testing.T, p llm.Provider, tools *tool.Registry, cwd, prompt str
 	hist := []llm.Message{{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: prompt}}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
-	return drain(t, New(p, tools).Run(ctx, hist, RunOpts{CacheKey: "live-eval", MaxModelCalls: 25}))
+	return drain(t, New(p, tools, nil).Run(ctx, hist, RunOpts{CacheKey: "live-eval", MaxModelCalls: 25}))
 }
 
 func drain(t *testing.T, ch <-chan Event) Event {

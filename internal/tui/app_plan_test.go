@@ -10,15 +10,16 @@ import (
 
 	"eicode/internal/agent"
 	"eicode/internal/llm"
+	"eicode/internal/perm"
 	"eicode/internal/prompts"
 	"eicode/internal/store"
 	"eicode/internal/tool"
 )
 
 func TestPlanBuildCommandsToggleStatusPrefix(t *testing.T) {
-	c := New(nil, &store.Session{}, 0)
+	c := New(nil, &store.Session{}, nil, 0)
 	c.command("/plan")
-	if !c.plan {
+	if c.mode != perm.ModePlan {
 		t.Fatal("/plan 应进入 Plan")
 	}
 	if !strings.Contains(c.status.Get(), "Plan · ") {
@@ -29,7 +30,7 @@ func TestPlanBuildCommandsToggleStatusPrefix(t *testing.T) {
 		t.Fatalf("状态行前缀: %q", c.status.Get())
 	}
 	c.command("/build")
-	if c.plan {
+	if c.mode == perm.ModePlan {
 		t.Fatal("/build 应退出 Plan")
 	}
 	c.setStatus("就绪")
@@ -50,10 +51,10 @@ func TestNewSessionStartsInBuildMode(t *testing.T) {
 	}
 	defer session.Close()
 	previousID := session.ID
-	c := New(nil, session, 0)
+	c := New(nil, session, nil, 0)
 	c.handleSubmit("/plan")
 	c.handleSubmit("/new")
-	if session.ID == previousID || c.turn != nil || c.plan || strings.HasPrefix(c.status.Get(), "Plan · ") {
+	if session.ID == previousID || c.turn != nil || c.mode == perm.ModePlan || strings.HasPrefix(c.status.Get(), "Plan · ") {
 		t.Fatalf("expected a new idle session in Build mode; session=%s, status=%q", session.ID, c.status.Get())
 	}
 }
@@ -66,7 +67,7 @@ func TestSubmitUsesPlanModeTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := New(agent.New(p, r), &store.Session{}, 0)
+	c := New(agent.New(p, r, nil), &store.Session{}, nil, 0)
 	c.command("/plan")
 	c.editor.InsertText("做个计划")
 	c.editor.HandleEvent(tui.KeyEvent{Key: tui.KeyEnter})
@@ -95,7 +96,7 @@ func TestSubmitUsesPlanModeTools(t *testing.T) {
 
 func TestTurnDoneCanceledSavesTurn(t *testing.T) {
 	session := &store.Session{}
-	c := New(nil, session, 0)
+	c := New(nil, session, nil, 0)
 	c.user = "取消我"
 	c.chat.append(msgView{Role: llm.RoleAssistant, Streaming: true})
 	c.onEvent(agent.Event{Kind: agent.EventTextDelta, Text: "半段"})
@@ -112,7 +113,7 @@ func TestTurnDoneCanceledSavesTurn(t *testing.T) {
 }
 
 func TestEventUserIsNotRenderedTwice(t *testing.T) {
-	c := New(nil, &store.Session{}, 0)
+	c := New(nil, &store.Session{}, nil, 0)
 	c.chat.append(msgView{Role: llm.RoleUser, Text: "问题"})
 	n := len(c.chat.entries)
 	c.onEvent(agent.Event{Kind: agent.EventUser, Text: "问题"})

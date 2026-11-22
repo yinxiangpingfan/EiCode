@@ -239,3 +239,48 @@ func TestLegacyTurnCompat(t *testing.T) {
 		t.Fatalf("混写应 4 条: %d", len(s2.History))
 	}
 }
+
+// TestPermEvidenceRoundTrip 决策证据(perm_rule/perm_reason)随工具结果落盘与恢复。
+func TestPermEvidenceRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	rootOverride = dir
+	t.Cleanup(func() { rootOverride = "" })
+	cwd := t.TempDir()
+	s, err := Open(cwd, "test", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	turn := Turn{
+		TS: time.Now(), User: "跑个命令",
+		Messages: []llm.Message{
+			{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockToolUse,
+				ToolUse: &llm.ToolUse{ID: "t1", Name: "bash", Input: []byte(`{"command":"ls"}`)}}}},
+			{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockToolResult,
+				ToolResult: &llm.ToolResult{ToolID: "t1", Name: "bash", Content: "[exit 0]",
+					PermRuleID: "approval.once", PermReason: ""}}}},
+		},
+	}
+	if err := s.AppendTurn(turn); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	s2, err := Open(cwd, "test", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	var got *llm.ToolResult
+	for _, m := range s2.History {
+		for _, b := range m.Blocks {
+			if b.Kind == llm.BlockToolResult && b.ToolResult != nil && b.ToolResult.ToolID == "t1" {
+				got = b.ToolResult
+			}
+		}
+	}
+	if got == nil || got.PermRuleID != "approval.once" {
+		t.Fatalf("决策证据应往返保留: %+v", got)
+	}
+}

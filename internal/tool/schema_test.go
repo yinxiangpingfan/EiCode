@@ -23,7 +23,7 @@ func TestBuiltinToolParameterHelp(t *testing.T) {
 		{"grep", map[string]string{"pattern": "string", "path": "string"}, []string{"pattern"}},
 		{"bash", map[string]string{"command": "string", "timeout_ms": "integer"}, []string{"command"}},
 	}
-	defs := registry.SpecsFor(ModeBuild)
+	defs := registry.Specs()
 	if len(defs) != len(want) {
 		t.Fatalf("expected %d built-in tools, got %d", len(want), len(defs))
 	}

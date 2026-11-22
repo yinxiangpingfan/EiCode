@@ -51,6 +51,24 @@ func (r *Registry) execPlanBash(ctx context.Context, args json.RawMessage) Resul
 	return runPlanPipeline(ctx, r.Cwd(), segs, timeout)
 }
 
+// CheckPlanCommand 校验整条命令是否全部通过 Plan 受限白名单。
+// 供 perm 引擎在 plan 档对 bash 做终局判定;语义与受限执行完全一致。
+func CheckPlanCommand(cmd string) error {
+	_, err := parsePlanCommand(cmd)
+	return err
+}
+
+// ExecutePlanBash 执行受限 bash(perm 判定放行后的 plan 档专用)。
+func (r *Registry) ExecutePlanBash(ctx context.Context, args json.RawMessage) Result {
+	return r.execPlanBash(ctx, args)
+}
+
+// SplitPipeline 暴露受限 bash 词法切分:按管道拆子命令、引号字面串切词。
+// 语法不安全(重定向/替换/展开/;、&、||等)返回错误,调用方退化为整串匹配。
+func SplitPipeline(cmd string) ([][]string, error) {
+	return tokenizePlan(cmd)
+}
+
 // parsePlanCommand 词法切分 + 逐段白名单;全部通过才返回可执行段。
 func parsePlanCommand(cmd string) ([]planSegment, error) {
 	wordsPerSeg, err := tokenizePlan(cmd)

@@ -63,9 +63,11 @@ type blockJSON struct {
 	ToolName  string          `json:"tool_name,omitempty"`
 	ToolInput json.RawMessage `json:"tool_input,omitempty"`
 	// tool_result
-	Content string `json:"content,omitempty"`
-	IsError bool   `json:"is_error,omitempty"`
-	Diff    string `json:"diff,omitempty"`
+	Content    string `json:"content,omitempty"`
+	IsError    bool   `json:"is_error,omitempty"`
+	Diff       string `json:"diff,omitempty"`
+	PermRuleID string `json:"perm_rule,omitempty"`   // 决策证据:生效判定 id
+	PermReason string `json:"perm_reason,omitempty"` // 决策证据:判定原因(仅拒绝/询问时有)
 }
 
 func toMsgJSON(m llm.Message) msgJSON {
@@ -106,6 +108,8 @@ func toBlockJSON(b llm.Block) blockJSON {
 			j.Content = b.ToolResult.Content
 			j.IsError = b.ToolResult.IsError
 			j.Diff = b.ToolResult.Diff
+			j.PermRuleID = b.ToolResult.PermRuleID
+			j.PermReason = b.ToolResult.PermReason
 		}
 	}
 	return j
@@ -121,7 +125,7 @@ func fromBlockJSON(j blockJSON) llm.Block {
 		b.ToolUse = &llm.ToolUse{ID: j.ToolID, Name: j.ToolName, Input: j.ToolInput}
 	case "tool_result":
 		b.Kind = llm.BlockToolResult
-		b.ToolResult = &llm.ToolResult{ToolID: j.ToolID, Name: j.ToolName, Content: j.Content, IsError: j.IsError, Diff: j.Diff}
+		b.ToolResult = &llm.ToolResult{ToolID: j.ToolID, Name: j.ToolName, Content: j.Content, IsError: j.IsError, Diff: j.Diff, PermRuleID: j.PermRuleID, PermReason: j.PermReason}
 	default:
 		b.Kind = llm.BlockText
 	}
@@ -176,6 +180,15 @@ func Root() (string, error) {
 		return "", fmt.Errorf("无法确定用户主目录: %w", err)
 	}
 	return filepath.Join(home, ".eicode"), nil
+}
+
+// ProjectDir 返回项目数据目录 ~/.eicode/projects/<cwd编码>(供权限信任标记等使用)。
+func ProjectDir(cwd string) (string, error) {
+	root, err := Root()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(root, "projects", encodeCwd(cwd)), nil
 }
 
 // encodeCwd 项目路径编码:非字母数字一律替换为 '-'(对齐 Claude Code 先例)。

@@ -31,7 +31,7 @@ func TestEditNotUniqueRecoversFromFeedback(t *testing.T) {
 		{doneMsg(useBlock("e2", "edit", ctxual))},
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "已改好"})},
 	}}
-	done := lastEvent(t, New(fp, tools).Run(context.Background(), userMsg("改 B 里那行"), RunOpts{MaxModelCalls: 8}))
+	done := lastEvent(t, New(fp, tools, nil).Run(context.Background(), userMsg("改 B 里那行"), RunOpts{MaxModelCalls: 8}))
 
 	if done.End != EndDone {
 		t.Fatalf("应正常完成: %v", done.End)

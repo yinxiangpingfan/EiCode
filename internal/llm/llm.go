@@ -40,6 +40,9 @@ type ToolResult struct {
 	Content string
 	IsError bool
 	Diff    string `json:"-"` // Local display data; provider payloads use Content.
+	// 决策证据(eicode 权限引擎):仅持久化与展示,不参与协议编码。
+	PermRuleID string `json:"-"`
+	PermReason string `json:"-"`
 }
 
 // Block 顺序保留的内容块。

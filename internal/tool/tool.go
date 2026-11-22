@@ -18,14 +18,6 @@ import (
 // MaxResultBytes 工具结果回灌上限(超出截断,头尾保留)。
 const MaxResultBytes = 50 << 10
 
-// Mode 工具执行模式:决定提供给模型的工具列表与执行入口校验。
-type Mode int
-
-const (
-	ModeBuild Mode = iota // 普通:全部工具
-	ModePlan              // Plan:只读探索;禁写入,仅白名单只读 Bash
-)
-
 // Tool 统一工具接口。每个工具声明元数据与两个函数:
 // Validate 无副作用预检(可读文件,不可写),Execute 真正执行。
 type Tool struct {
@@ -112,14 +104,9 @@ func (r *Registry) Tools() []Tool {
 }
 
 // Specs 转成 API 认得的中性工具列表(适配器再转各家 wire 格式)。
+// 声明不随档位裁剪、描述字节级一致——权限差异由 perm 引擎在派发前强制,
+// 模式信号走运行时补充消息;这样工具表在前缀缓存中恒定。
 func (r *Registry) Specs() []llm.ToolDef {
-	return r.SpecsFor(ModeBuild)
-}
-
-// SpecsFor 返回提供给模型的工具声明。
-// 声明不随模式裁剪、描述字节级一致——模式差异由执行层强制、
-// 由运行时补充消息告知;这样工具表在前缀缓存中恒定。
-func (r *Registry) SpecsFor(mode Mode) []llm.ToolDef {
 	ts := r.Tools()
 	out := make([]llm.ToolDef, 0, len(ts))
 	for _, t := range ts {
@@ -145,17 +132,12 @@ func objectSchema(properties map[string]parameterSpec, required ...string) json.
 
 // Execute 三步执行链:参数必须是 JSON 对象 → Validate → Execute。
 // 任何一步失败都作为 Result{IsError: true} 回灌,不返回 error。
-// mode 在入口处强制权限:Plan 拒绝不可用工具,bash 只跑白名单只读命令。
-func (r *Registry) Execute(ctx context.Context, mode Mode, name string, args json.RawMessage) Result {
+// 权限判定已前移到 perm 引擎(agent 派发前);本入口只执行已批准的调用,
+// plan 档受限 bash 走 ExecutePlanBash。
+func (r *Registry) Execute(ctx context.Context, name string, args json.RawMessage) Result {
 	t, ok := r.Get(name)
 	if !ok {
 		return errorResult(fmt.Sprintf(prompts.ToolUnknown, name, strings.Join(r.order, ", ")))
-	}
-	if mode == ModePlan && !t.Plan {
-		return errorResult(fmt.Sprintf(prompts.ToolUnavailablePlan, name))
-	}
-	if mode == ModePlan && name == "bash" {
-		return r.execPlanBash(ctx, args)
 	}
 	if !isJSONObject(args) {
 		return errorResult(fmt.Sprintf(prompts.ToolRequireObject, name, truncateTail(string(args), 200)))

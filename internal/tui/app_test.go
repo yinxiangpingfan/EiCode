@@ -31,7 +31,7 @@ func TestLongPromptSubmitClearsEditorAndKeepsWholeMessage(t *testing.T) {
 	p := &captureProvider{requests: make(chan llm.Request, 1), events: make(chan llm.Event)}
 	defer close(p.events)
 	r := tool.NewRegistry(t.TempDir())
-	c := New(agent.New(p, r), &store.Session{}, 0)
+	c := New(agent.New(p, r, nil), &store.Session{}, nil, 0)
 	defer c.finishStream()
 	prompt := "  START\n" + strings.Repeat("中文提示词 — abc 123\n", 600) + "END\n"
 	c.editor.InsertText(prompt)
@@ -54,7 +54,7 @@ func TestLongPromptSubmitClearsEditorAndKeepsWholeMessage(t *testing.T) {
 }
 
 func TestStreamDeltasPaintBeforeTurnDone(t *testing.T) {
-	c := New(nil, &store.Session{}, 0)
+	c := New(nil, &store.Session{}, nil, 0)
 	c.chat.append(msgView{Role: llm.RoleAssistant, Streaming: true})
 	c.onEvent(agent.Event{Kind: agent.EventThinkingDelta, Text: "THINKING-NOW"})
 	if got := drawTranscript(&c.chat, 70, 20); !strings.Contains(got, "THINKING-NOW") {
@@ -81,7 +81,7 @@ func TestToolDetailsAreClickableForLiveAndRestoredCalls(t *testing.T) {
 			name = "restored"
 		}
 		t.Run(name, func(t *testing.T) {
-			c := New(nil, &store.Session{}, 0)
+			c := New(nil, &store.Session{}, nil, 0)
 			const args = `{"path":"source.go","offset":3}`
 			const payload = "FIRST-LINE\nSECOND-LINE"
 			if restored {
@@ -113,7 +113,7 @@ func TestToolDetailsAreClickableForLiveAndRestoredCalls(t *testing.T) {
 }
 
 func TestThinkingCanBeOpenedAndClosedByClick(t *testing.T) {
-	c := New(nil, &store.Session{}, 0)
+	c := New(nil, &store.Session{}, nil, 0)
 	c.chat.append(msgView{Role: llm.RoleAssistant, Text: "RESULT", Thinking: "REASONING", Collapsed: true})
 	drawTranscript(&c.chat, 40, 9)
 	clickRow(t, c, toggleThinking)

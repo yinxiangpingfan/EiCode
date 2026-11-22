@@ -13,9 +13,10 @@ status: draft
 ## 模块图
 
 ```
-cmd/eicode ──> internal/config, internal/logx, internal/llm/<adapters>, internal/tool, internal/agent, internal/store, internal/tui
-internal/tui ──> internal/agent(仅事件契约)、internal/store、internal/llm(仅类型)
-internal/agent ──> internal/llm、internal/tool、internal/logx、internal/prompts
+cmd/eicode ──> internal/config, internal/logx, internal/llm/<adapters>, internal/tool, internal/perm, internal/agent, internal/store, internal/tui
+internal/tui ──> internal/agent(仅事件契约)、internal/perm(档位/信任)、internal/store、internal/llm(仅类型)
+internal/agent ──> internal/llm、internal/tool、internal/perm、internal/logx、internal/prompts
+internal/perm ──> internal/tool(仅受限校验导出)、internal/prompts
 internal/tool ──> internal/llm(仅 ToolDef 类型)、internal/prompts
 internal/llm/<adapters> ──> internal/llm(接口与 SSE 解析)、internal/config(类型)、internal/logx
 ```
@@ -94,7 +95,8 @@ GSX 描述全屏布局，go-tui 主线程处理键鼠、Agent 增量及视口渲
 ## 工具与循环拓扑
 
 - `internal/tool` 统一 Tool 接口与注册层:Registry.Execute 三步链(参数 JSON 对象 → Validate 无副作用预检 → Execute),错误文案即工具结果回灌;edit 唯一匹配语义;结果 50KB 截断;详见其 SPEC。
-- `internal/agent` ReAct 循环:流式 → 归一化结束信号判定 → 见 ToolUse 分批执行(连续 CanParallel 并发、不可并行独占,结果按原 tool_use 顺序回灌)→ 回灌再请求,直到无工具调用/触顶/取消/截止/请求或协议错误;对 TUI 只暴露事件 channel。每次用户请求有模型调用上限(默认 100,`max_model_calls` 可调),触顶最后一轮无工具文字收尾;Plan 模式由执行入口强制工具权限。审批与子 agent 委派为后续日程。
+- `internal/agent` ReAct 循环:流式 → 归一化结束信号判定 → 见 ToolUse 分批执行(连续 CanParallel 并发、不可并行独占,结果按原 tool_use 顺序回灌)→ 回灌再请求,直到无工具调用/触顶/取消/截止/请求或协议错误;对 TUI 只暴露事件 channel。每次用户请求有模型调用上限(默认 100,`max_model_calls` 可调),触顶最后一轮无工具文字收尾。派发前每工具过 `internal/perm` 权限引擎:拒绝回灌、询问挂起(ApprovalAsk/Done 事件 + ReplyApproval)、放行执行(plan 档受限 bash走专用入口);判定 ruleId+原因随工具记录落 JSONL。子 agent 委派为后续日程。
+- `internal/perm` 权限引擎:档位(plan/default/strict/yolo)、三层规则(含目录信任门槛)、危险命令两级集、工作区硬沙箱、审批判定链——契约见其 SPEC。
 - 工具命名对齐 Claude Code(read/write/edit/glob/grep/bash)。内置系统指令、工具说明与回灌文案由 `eicode-prompts` 统一维护；指令选择、工具权限和执行留在各自的模块。
 
 ## 提示词分层与缓存拓扑
@@ -109,6 +111,9 @@ GSX 描述全屏布局，go-tui 主线程处理键鼠、Agent 增量及视口渲
 
 ## 决策记录
 
+- **权限判定链顺序即语义**(2026-11,调研 opencode v2/ZCode/Claude Code/Codex/Gemini CLI 后定稿):plan 档 bash 白名单前置终局(审批不能解除只读)→ 内置危险 deny 集(yolo 也不越过)→ 工作区硬沙箱 → 三层 deny → 危险单次确认 → 档位闸门基线 → ask → allow → 基线兜底。理由:ZCode yolo 无视 deny 是其争议点,opencode「always 永不覆盖 deny」是行业共识;plan 下非白名单直接拒绝(白名单/拒绝派:ZCode、Gemini、eicode),不走 Claude Code 的询问/分类器路线。
+- **三层权限文件 + 信任门槛**(Claude Code 式):local > project > user;项目内两层首次生效前需 `/trust` 确认,防恶意 repo 预置 allow 提权;「始终允许」= 显式信任动作,写入 local 并落信任标记。无会话级内存记忆。
+- **路径沙箱是参数级硬边界,不是 OS 沙箱**:cwd+temp 双默认根 + extra_roots 配置扩根;越界直接拒绝不弹审批(「永久允许」不用于路径);bash 不受路径检查,由档位询问兜底;OS 级沙箱(Seatbelt/landlock)列为后续层。
 - **SSE 而非整段返回**:需求明定;三家适配器都以流式实现,不做非流式回退。
 - **思考块回传三段式**(推翻原「思考块不入历史」):anthropic 全回传(带签名)、无签名降级文本、redacted 原样;openaichat 剔除+DeepSeek 空字段补丁;openairesponses 回传 encrypted reasoning。依据:Anthropic 官方工具循环硬性要求 + pi/opencode 源码级先例(漏传即 400)。
 - **工具调用拼完随 Done 交付,不新增流式事件**:工具参数量小,聚合延迟无感;事件契约保持四种。

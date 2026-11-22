@@ -24,7 +24,7 @@ func mustRegistry(t *testing.T) (*Registry, string) {
 
 func run(t *testing.T, r *Registry, name, args string) Result {
 	t.Helper()
-	res := r.Execute(context.Background(), ModeBuild, name, json.RawMessage(args))
+	res := r.Execute(context.Background(), name, json.RawMessage(args))
 	return res
 }
 
@@ -183,7 +183,7 @@ func TestEditValidateDoesNotReadFile(t *testing.T) {
 	if err := edit.Validate(args); err != nil {
 		t.Fatalf("valid parameters must pass even when the target does not exist: %v", err)
 	}
-	res := r.Execute(context.Background(), ModeBuild, "edit", args)
+	res := r.Execute(context.Background(), "edit", args)
 	if !res.IsError || !strings.Contains(res.Content, "edit missing.txt failed:") {
 		t.Fatalf("execution should report the failed read: %+v", res)
 	}

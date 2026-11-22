@@ -16,6 +16,7 @@ import (
 	"eicode/internal/envsnap"
 	"eicode/internal/llm"
 	"eicode/internal/logx"
+	"eicode/internal/perm"
 	"eicode/internal/prompts"
 	"eicode/internal/tool"
 )
@@ -32,6 +33,8 @@ const (
 	EventTextDelta                      // 正文增量(透传)
 	EventToolStart                      // 工具开始执行
 	EventToolEnd                        // 工具执行结束
+	EventApprovalAsk                    // 权限询问:等待用户应答(工具已挂起)
+	EventApprovalDone                   // 权限询问已应答(once/always/reject/cancel)
 	EventTurnDone                       // 唯一终止事件:携带终止原因,此后 channel 关闭
 )
 
@@ -77,6 +80,13 @@ type Event struct {
 	ToolDiff      string // ToolEnd: optional local edit diff
 	IsError       bool   // ToolEnd:是否工具错误
 	ElapsedMS     int64  // ToolEnd
+	PermRuleID    string // ToolEnd/ApprovalAsk:生效判定(决策证据)
+	PermReason    string // ToolEnd/ApprovalAsk:判定原因
+
+	ApprovalID      string       // ApprovalAsk/ApprovalDone
+	ApprovalSummary string       // ApprovalAsk:主体摘要(命令/路径)
+	ApprovalOptions perm.Options // ApprovalAsk:卡片选项集
+	ApprovalChoice  string       // ApprovalDone:once/always/reject/cancel
 
 	Message *llm.Message  // User/TurnDone:消息
 	Turn    []llm.Message // TurnDone:本轮新增的消息(含首轮用户输入,供落盘)
@@ -86,25 +96,84 @@ type Event struct {
 	Err     error         // TurnDone(请求/协议错误):错误详情
 }
 
-// RunOpts 一次 Run 的模式与预算;Run 开始时固定,期间不变。
+// RunOpts 一次 Run 的档位与预算;Run 开始时固定,期间不变。
 type RunOpts struct {
-	Mode          tool.Mode // 默认 ModeBuild
+	Mode          perm.Mode // 默认 ModeDefault(perm.Engine 记录的用户级缺省由 TUI 传入)
 	MaxModelCalls int       // <=0 用 DefaultMaxModelCalls
-	PlanTurns     int       // Plan 模式内(含本轮)的第几个用户轮,1 起;<=0 按 1 处理
+	PlanTurns     int       // plan 档内(含本轮)的第几个用户轮,1 起;<=0 按 1 处理
 	CacheKey      string    // 会话 id:anthropic 顶层 cache_control 自动缓存;OpenAI 系 prompt_cache_key
 	GitWatch      bool      // 开启 git 变更探测与补发
+}
+
+// approvalReply 一次审批询问的用户应答。
+type approvalReply struct {
+	allow    bool
+	always   bool
+	feedback string
+	canceled bool
+}
+
+type approvalEnquiry struct {
+	tool string
+	ch   chan approvalReply
 }
 
 // Agent ReAct 循环执行器。
 type Agent struct {
 	provider llm.Provider
 	tools    *tool.Registry
+	perm     *perm.Engine
 	git      *gitWatcher
+
+	approvalsMu sync.Mutex
+	approvals   map[string]*approvalEnquiry
+	approvalSeq atomic.Int64
 }
 
-// New 构造 agent;provider 与 tools 由 cmd 层装配。
-func New(provider llm.Provider, tools *tool.Registry) *Agent {
-	return &Agent{provider: provider, tools: tools, git: newGitWatcher(false)}
+// New 构造 agent;provider、tools 与权限引擎由 cmd 层装配。
+func New(provider llm.Provider, tools *tool.Registry, engine *perm.Engine) *Agent {
+	return &Agent{
+		provider: provider, tools: tools, perm: engine,
+		git: newGitWatcher(false), approvals: map[string]*approvalEnquiry{},
+	}
+}
+
+// ReplyApproval 应答一条权限询问(TUI 调用)。
+// 拒绝会级联拒绝同轮其余挂起询问。
+func (a *Agent) ReplyApproval(id string, allow, always bool, feedback string) {
+	a.approvalsMu.Lock()
+	q, ok := a.approvals[id]
+	if ok {
+		delete(a.approvals, id)
+	}
+	var cascade []*approvalEnquiry
+	if ok && !allow {
+		for oid, oq := range a.approvals {
+			cascade = append(cascade, oq)
+			delete(a.approvals, oid)
+		}
+	}
+	a.approvalsMu.Unlock()
+	if ok {
+		q.ch <- approvalReply{allow: allow, always: always, feedback: feedback}
+	}
+	for _, oq := range cascade {
+		oq.ch <- approvalReply{} // allow=false 级联拒绝
+	}
+}
+
+func (a *Agent) registerApproval(id string, toolName string) chan approvalReply {
+	ch := make(chan approvalReply, 1)
+	a.approvalsMu.Lock()
+	a.approvals[id] = &approvalEnquiry{tool: toolName, ch: ch}
+	a.approvalsMu.Unlock()
+	return ch
+}
+
+func (a *Agent) unregisterApproval(id string) {
+	a.approvalsMu.Lock()
+	delete(a.approvals, id)
+	a.approvalsMu.Unlock()
 }
 
 // EnableGitWatch 开启 git 变更探测(首次探测只建立基线)。
@@ -124,6 +193,9 @@ func (a *Agent) Run(ctx context.Context, history []llm.Message, opts RunOpts) <-
 	if opts.PlanTurns <= 0 {
 		opts.PlanTurns = 1
 	}
+	if opts.Mode == "" {
+		opts.Mode = perm.ModeDefault
+	}
 	a.git.setEnabled(opts.GitWatch)
 	ch := make(chan Event, 64)
 	r := &runner{a: a, ch: ch, mode: opts.Mode, budget: opts.MaxModelCalls,
@@ -139,11 +211,11 @@ func (a *Agent) Run(ctx context.Context, history []llm.Message, opts RunOpts) <-
 type runner struct {
 	a         *Agent
 	ch        chan Event
-	mode      tool.Mode
+	mode      perm.Mode
 	budget    int
-	planTurns int    // Plan 模式内用户轮次(1 起)
+	planTurns int    // plan 档内用户轮次(1 起)
 	cacheKey  string // 会话 id,随每个请求发送
-	sys       string // 稳定系统提示词(与模式无关)
+	sys       string // 稳定系统提示词(与档位无关)
 
 	total llm.Usage
 
@@ -183,7 +255,7 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 		}
 		req := llm.Request{History: hist, System: r.sys, CacheKey: r.cacheKey}
 		if !final {
-			req.Tools = r.a.tools.SpecsFor(r.mode)
+			req.Tools = r.a.tools.Specs()
 		}
 
 		done, streamErr, err := r.streamOnce(ctx, req)
@@ -359,24 +431,108 @@ func (r *runner) batches(uses []llm.ToolUse) [][]int {
 	return out
 }
 
-// execOne 执行单个工具调用,发 ToolStart/ToolEnd 事件,返回 ToolResult 块。
+// execOne 执行单个工具调用:先过权限引擎(拒绝回灌/询问挂起/放行执行),
+// 发 ToolStart/ToolEnd 事件(带决策证据),返回 ToolResult 块。
 func (r *runner) execOne(ctx context.Context, u llm.ToolUse) llm.Block {
 	r.send(Event{
 		Kind: EventToolStart, ToolID: u.ID, ToolName: u.Name,
 		ArgsSummary: summarizeArgs(u.Input), ToolArgs: string(u.Input),
 	})
 	start := time.Now()
-	res := r.a.tools.Execute(ctx, r.mode, u.Name, u.Input)
+	res, evRuleID, evReason := r.executeWithPerm(ctx, u)
 	elapsed := time.Since(start).Milliseconds()
-	logx.Dev().Info("tool", "name", u.Name, "id", u.ID, "ms", elapsed, "is_error", res.IsError)
+	logx.Dev().Info("tool", "name", u.Name, "id", u.ID, "ms", elapsed,
+		"is_error", res.IsError, "perm", evRuleID)
 	r.send(Event{
 		Kind: EventToolEnd, ToolID: u.ID, ToolName: u.Name,
 		ResultSummary: summarizeResult(res.Content), ToolOutput: res.Content, ToolDiff: res.Diff,
 		IsError: res.IsError, ElapsedMS: elapsed,
+		PermRuleID: evRuleID, PermReason: evReason,
 	})
 	b := resultBlock(u, res.Content, res.IsError)
 	b.ToolResult.Diff = res.Diff
+	b.ToolResult.PermRuleID = evRuleID
+	b.ToolResult.PermReason = evReason
 	return b
+}
+
+// executeWithPerm 权限判定与执行:deny→错误回灌;ask→挂起等审批;
+// allow→执行(含 plan 档受限 bash)。返回结果与决策证据。
+func (r *runner) executeWithPerm(ctx context.Context, u llm.ToolUse) (tool.Result, string, string) {
+	if r.a.perm == nil { // 引擎缺失(测试装配):直接执行
+		res := r.a.tools.Execute(ctx, u.Name, u.Input)
+		return res, "", ""
+	}
+	dec := r.a.perm.Evaluate(r.mode, u.Name, u.Input)
+	switch dec.Kind {
+	case perm.KindDeny:
+		return tool.Result{Output: tool.Output{Content: dec.Reason}, IsError: true}, dec.RuleID, dec.Reason
+	case perm.KindAllow:
+		res := r.runApproved(ctx, u, dec.PlanBash)
+		return res, dec.RuleID, ""
+	default: // KindAsk
+		rep := r.askUser(ctx, u, dec)
+		switch {
+		case rep.canceled:
+			return tool.Result{Output: tool.Output{Content: prompts.PermCanceledT}, IsError: true},
+				"rejection.cancel", prompts.PermCanceledT
+		case !rep.allow:
+			return tool.Result{Output: tool.Output{Content: prompts.PermRejected(rep.feedback)}, IsError: true},
+				"rejection.user", prompts.PermRejected(rep.feedback)
+		case rep.always && dec.Always != nil:
+			if err := r.a.perm.WriteAlways(*dec.Always); err != nil {
+				logx.Dev().Info("始终允许写入失败", "err", err.Error())
+			}
+			res := r.runApproved(ctx, u, dec.PlanBash)
+			return res, "approval.always", ""
+		default:
+			res := r.runApproved(ctx, u, dec.PlanBash)
+			return res, "approval.once", ""
+		}
+	}
+}
+
+// runApproved 执行已批准的调用(plan 档受限 bash 走专用入口)。
+func (r *runner) runApproved(ctx context.Context, u llm.ToolUse, planBash bool) tool.Result {
+	if planBash {
+		return r.a.tools.ExecutePlanBash(ctx, u.Input)
+	}
+	return r.a.tools.Execute(ctx, u.Name, u.Input)
+}
+
+// askUser 挂起等待审批应答:发 ApprovalAsk,select 应答/取消;
+// 取消按「用户取消」拒绝。级联拒绝由 Agent.ReplyApproval 统一处理。
+func (r *runner) askUser(ctx context.Context, u llm.ToolUse, dec perm.Decision) approvalReply {
+	id := fmt.Sprintf("ap%04d", r.a.approvalSeq.Add(1))
+	ch := r.a.registerApproval(id, u.Name)
+	defer r.a.unregisterApproval(id)
+
+	summary, _ := perm.SubjectOf(u.Name, u.Input)
+	if summary == "" {
+		summary = summarizeArgs(u.Input)
+	}
+	r.send(Event{
+		Kind: EventApprovalAsk, ApprovalID: id, ToolName: u.Name,
+		ApprovalSummary: summary, ApprovalOptions: dec.Options,
+		PermRuleID: dec.RuleID, PermReason: dec.Reason,
+	})
+	select {
+	case rep := <-ch:
+		choice := "once"
+		switch {
+		case rep.canceled:
+			choice = "cancel"
+		case !rep.allow:
+			choice = "reject"
+		case rep.always:
+			choice = "always"
+		}
+		r.send(Event{Kind: EventApprovalDone, ApprovalID: id, ToolName: u.Name, ApprovalChoice: choice})
+		return rep
+	case <-ctx.Done():
+		r.send(Event{Kind: EventApprovalDone, ApprovalID: id, ToolName: u.Name, ApprovalChoice: "cancel"})
+		return approvalReply{canceled: true}
+	}
 }
 
 // resultBlock 构造回灌用的 ToolResult 块。

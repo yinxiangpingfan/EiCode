@@ -8,6 +8,7 @@ import (
 
 	"eicode/internal/envsnap"
 	"eicode/internal/llm"
+	"eicode/internal/perm"
 	"eicode/internal/prompts"
 	"eicode/internal/tool"
 )
@@ -33,7 +34,7 @@ func TestBuildModeNoNotices(t *testing.T) {
 	fp := &fakeProvider{rounds: [][]llm.Event{
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "好的"})},
 	}}
-	done := lastEvent(t, New(fp, tools).Run(context.Background(), userMsg("hi"), RunOpts{}))
+	done := lastEvent(t, New(fp, tools, nil).Run(context.Background(), userMsg("hi"), RunOpts{}))
 	if len(done.History) != 2 { // [user, assistant]
 		t.Fatalf("Build 无注入,历史应 2 条: %d", len(done.History))
 	}
@@ -52,7 +53,7 @@ func TestPlanCadenceInjection(t *testing.T) {
 		fp := &fakeProvider{rounds: [][]llm.Event{
 			{doneMsg(llm.Block{Kind: llm.BlockText, Text: "ok"})},
 		}}
-		done := lastEvent(t, New(fp, tools).Run(context.Background(), userMsg("hi"), RunOpts{Mode: tool.ModePlan, PlanTurns: tc.turn}))
+		done := lastEvent(t, New(fp, tools, nil).Run(context.Background(), userMsg("hi"), RunOpts{Mode: perm.ModePlan, PlanTurns: tc.turn}))
 		rem := done.History[1]
 		if rem.Origin != llm.OriginReminder {
 			t.Fatalf("第 %d 轮历史[1]应为提醒: %+v", tc.turn, rem)
@@ -72,7 +73,7 @@ func TestGitChangeNotice(t *testing.T) {
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "ok一"})},
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "ok二"})},
 	}}
-	ag := New(fp, tools)
+	ag := New(fp, tools, nil)
 
 	// 第一次 Run:建基线,无 git 提醒
 	done := lastEvent(t, ag.Run(context.Background(), userMsg("一"), RunOpts{GitWatch: true}))
@@ -110,7 +111,7 @@ func TestGitBaselineFromSnapshot(t *testing.T) {
 	fp := &fakeProvider{rounds: [][]llm.Event{
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "ok"})},
 	}}
-	ag := New(fp, tools)
+	ag := New(fp, tools, nil)
 	ag.SetGitBaseline(before)
 	done := lastEvent(t, ag.Run(context.Background(), userMsg("一"), RunOpts{GitWatch: true}))
 	for _, m := range done.History {
@@ -127,7 +128,7 @@ func TestCacheKeyPassthrough(t *testing.T) {
 	fp := &fakeProvider{rounds: [][]llm.Event{
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "ok"})},
 	}}
-	lastEvent(t, New(fp, tools).Run(context.Background(), userMsg("hi"), RunOpts{CacheKey: "sess-42"}))
+	lastEvent(t, New(fp, tools, nil).Run(context.Background(), userMsg("hi"), RunOpts{CacheKey: "sess-42"}))
 	if fp.lastReq.CacheKey != "sess-42" {
 		t.Fatalf("CacheKey 应透传: %q", fp.lastReq.CacheKey)
 	}
@@ -143,7 +144,7 @@ func TestEnvSnapshotCarried(t *testing.T) {
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "ok"})},
 	}}
 	hist := append([]llm.Message{envMsg}, userMsg("hi")...)
-	done := lastEvent(t, New(fp, tools).Run(context.Background(), hist, RunOpts{}))
+	done := lastEvent(t, New(fp, tools, nil).Run(context.Background(), hist, RunOpts{}))
 	if done.History[0].Origin != llm.OriginEnv || done.History[0].Text() != envMsg.Text() {
 		t.Fatalf("env 快照应原样保留在首位: %+v", done.History[0])
 	}

@@ -7,8 +7,8 @@ import (
 
 	"eicode/internal/envsnap"
 	"eicode/internal/llm"
+	"eicode/internal/perm"
 	"eicode/internal/prompts"
-	"eicode/internal/tool"
 )
 
 // gitWatcher 跨轮跟踪已告知模型的 git 状态;首次探测只建立基线不补发。
@@ -76,7 +76,7 @@ func planReminderText(turn int) string {
 // (Plan 节奏提醒、git 变更补发)。追加式增长,不破坏前缀缓存。
 func (r *runner) injectTurnNotices(hist []llm.Message) []llm.Message {
 	var texts []string
-	if r.mode == tool.ModePlan {
+	if r.mode == perm.ModePlan {
 		texts = append(texts, planReminderText(r.planTurns))
 	}
 	if n := r.a.git.notice(r.a.tools.Cwd()); n != "" {

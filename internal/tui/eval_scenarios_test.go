@@ -110,7 +110,7 @@ func TestEvalB5PlanCadenceSixTurns(t *testing.T) {
 	}
 
 	p := &scriptProvider{reply: "计划如下"}
-	c := New(agent.New(p, builtinRegistry(t, cwd)), session, 0)
+	c := New(agent.New(p, builtinRegistry(t, cwd), nil), session, nil, 0)
 	c.command("/plan")
 
 	for turn := 1; turn <= 6; turn++ {
@@ -166,7 +166,7 @@ func TestEvalB6GitChangeKeepsSnapshot(t *testing.T) {
 	head0 := gitOutEval(t, cwd, "rev-parse", "--short", "HEAD")
 
 	p := &scriptProvider{reply: "看到变更"}
-	ag := agent.New(p, tools)
+	ag := agent.New(p, tools, nil)
 	envText := "<env>\nGit: branch main @ " + head0 + ", clean\n</env>"
 	hist := []llm.Message{
 		{Role: llm.RoleUser, Origin: llm.OriginEnv, Blocks: []llm.Block{{Kind: llm.BlockText, Text: envText}}},
@@ -216,7 +216,7 @@ func TestEvalC2RestartKeepsSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := &scriptProvider{reply: "回答一"}
-	c1 := New(agent.New(p, builtinRegistry(t, cwd)), s1, 0)
+	c1 := New(agent.New(p, builtinRegistry(t, cwd), nil), s1, nil, 0)
 	c1.submit(t, "问题一")
 	if len(c1.chat.entries) != 2 {
 		t.Fatalf("首轮视口应 2 条: %d", len(c1.chat.entries))
@@ -237,7 +237,7 @@ func TestEvalC2RestartKeepsSnapshot(t *testing.T) {
 	if s2.History[0].Text() != envMsg.Text() {
 		t.Fatal("重启后快照内容应逐字不变")
 	}
-	c2 := New(nil, s2, 0)
+	c2 := New(nil, s2, nil, 0)
 	c2.LoadHistory()
 	if len(c2.chat.entries) != 2 {
 		t.Fatalf("恢复后视口应只有真实对话 2 条: %d", len(c2.chat.entries))
