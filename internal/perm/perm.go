@@ -59,7 +59,7 @@ type Options int
 
 const (
 	OptionsFull     Options = iota // [y]本次 [a]始终 [n]拒绝
-	OptionsOnceOnly                // [y]本次 [n]拒绝(危险单次确认)
+	OptionsOnceOnly                // [y]本次 [n]拒绝
 )
 
 // Decision 一次判定的结果与证据。
@@ -254,8 +254,7 @@ func (e *Engine) Evaluate(mode Mode, toolName string, args json.RawMessage) Deci
 			Kind:    KindAsk,
 			RuleID:  "rule.ask." + layer,
 			Reason:  prompts.PermRuleAsk(layer, rule.Pattern),
-			Options: OptionsFull,
-			Always:  proposedAlways(toolName, rule.Pattern, subj),
+			Options: OptionsOnceOnly, // An allow rule cannot override an explicit ask.
 		}
 	}
 
@@ -266,13 +265,21 @@ func (e *Engine) Evaluate(mode Mode, toolName string, args json.RawMessage) Deci
 
 	// 7. 未命中 → 采用 4 的基线。
 	if baselineAsk {
-		return Decision{
+		decision := Decision{
 			Kind:    KindAsk,
 			RuleID:  "mode." + string(mode) + ".ask",
 			Reason:  prompts.PermModeAsk(string(mode), toolName),
-			Options: OptionsFull,
-			Always:  proposedAlways(toolName, "", subj),
+			Options: OptionsOnceOnly,
 		}
+		if toolName == "bash" {
+			if prefix := commandPrefix(subj); prefix != "" {
+				rule := Rule{Tool: "bash", Pattern: prefix + " *", Effect: EffectAllow}
+				if _, ok := matchBash([]Rule{rule}, EffectAllow, subj); ok {
+					decision.Options, decision.Always = OptionsFull, &rule
+				}
+			}
+		}
+		return decision
 	}
 	return Decision{Kind: KindAllow, RuleID: allowRuleID(mode, toolName)}
 }
@@ -305,22 +312,6 @@ func subject(toolName string, args json.RawMessage) (string, bool) {
 		}
 	}
 	return "", false
-}
-
-// proposedAlways 构造「始终允许」的提议规则:bash→命令前缀(git status *),
-// 其余沿用触发规则的模式;显式空 pattern 时不提供「始终」。
-func proposedAlways(toolName, pattern, subj string) *Rule {
-	if toolName == "bash" {
-		prefix := commandPrefix(subj)
-		if prefix == "" {
-			return nil
-		}
-		return &Rule{Tool: "bash", Pattern: prefix + " *", Effect: EffectAllow}
-	}
-	if pattern == "" {
-		return nil
-	}
-	return &Rule{Tool: toolName, Pattern: pattern, Effect: EffectAllow}
 }
 
 // commandPrefix 命令前缀:首个词;已知多级命令(git/npm/…)取前两词。

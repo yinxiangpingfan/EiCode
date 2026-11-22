@@ -37,7 +37,7 @@ type approvalView struct {
 	ID, Tool, Summary, RuleID, Reason string
 	OnceOnly                          bool
 	Resolved                          bool
-	Choice                            string // once/always/reject/cancel
+	Choice                            string // once/always/reject/cancel/save_failed
 }
 
 type composer struct {
@@ -172,6 +172,7 @@ func (c *ChatApp) LoadHistory() {
 						c.chat.append(msgView{Tool: t})
 					}
 					t.Result, t.Diff = r.Content, r.Diff
+					t.PermRuleID, t.PermReason = r.PermRuleID, r.PermReason
 					t.IsError, t.Done = r.IsError, true
 					delete(pending, r.ToolID)
 				}
@@ -439,6 +440,7 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 		if i, ok := c.pending[ev.ToolID]; ok {
 			t := c.chat.entries[i].Tool
 			t.Result, t.Diff = ev.ToolOutput, ev.ToolDiff
+			t.PermRuleID, t.PermReason = ev.PermRuleID, ev.PermReason
 			t.Done, t.IsError, t.ElapsedMS = true, ev.IsError, ev.ElapsedMS
 			c.chat.invalidate(i)
 			delete(c.pending, ev.ToolID)
@@ -457,7 +459,7 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 		c.chat.invalidate(i)
 		c.approval[ev.ApprovalID] = i
 		c.approvalQ = append(c.approvalQ, ev.ApprovalID)
-		c.setStatus("权限询问:输入框为空时按 y/a/n 应答")
+		c.setStatus("等待权限确认")
 		c.redraw()
 	case agent.EventApprovalDone:
 		if i, ok := c.approval[ev.ApprovalID]; ok {
@@ -508,13 +510,19 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 	}
 }
 
-// answerApproval 应答队首审批卡片:y=本次 a=始终 n=拒绝。
+// answerApproval accepts only the choices visible on the active card.
 func (c *ChatApp) answerApproval(r rune) {
 	if len(c.approvalQ) == 0 {
 		return
 	}
 	id := c.approvalQ[0]
-	c.agent.ReplyApproval(id, r != 'n', r == 'a', "")
+	if r == 'a' && c.chat.entries[c.approval[id]].Approval.OnceOnly {
+		return
+	}
+	switch r {
+	case 'y', 'a', 'n':
+		c.agent.ReplyApproval(id, r != 'n', r == 'a', "")
+	}
 }
 
 func (c *ChatApp) appendReplyText(text string) {

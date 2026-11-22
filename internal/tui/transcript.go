@@ -218,6 +218,8 @@ func (tr *transcript) renderEntry(v msgView, width int) []chatRow {
 				label, style = "✓ 已允许(始终,已写入本地规则)", green
 			case "reject":
 				label, style = "✗ 已拒绝", red
+			case "save_failed":
+				label, style = "✗ 本地授权未生效", red
 			}
 			line(fmt.Sprintf("%s %s · %s", label, a.Tool, clipLine(a.Summary, max(10, width-24))), style, noAction)
 			return append(rows, chatRow{})
@@ -252,14 +254,21 @@ func (tr *transcript) renderEntry(v msgView, width int) []chatRow {
 			status += fmt.Sprintf(" %.1fs", float64(t.ElapsedMS)/1000)
 		}
 		prefix := fmt.Sprintf("%s %s · %s", arrow, t.Name, status)
-		if summary := clipLine(t.Summary, width-tui.StringWidth(prefix)-2); summary != "" {
+		badge := ""
+		if t.PermRuleID != "" {
+			badge = "  ‹" + t.PermRuleID + "›"
+		}
+		if summary := clipLine(t.Summary, width-tui.StringWidth(prefix+badge)-2); summary != "" {
 			prefix += "  " + summary
 		}
-		if t.PermRuleID != "" {
-			prefix += "  ‹" + t.PermRuleID + "›"
-		}
-		line(prefix, style, toggleTool)
+		line(prefix+badge, style, toggleTool)
 		if t.Expanded {
+			if t.PermRuleID != "" {
+				rows = appendPlain(rows, "权限: "+t.PermRuleID, "  ", width, dim)
+			}
+			if t.PermReason != "" {
+				rows = appendPlain(rows, limitDetail(t.PermReason, 2000), "  ", width, dim)
+			}
 			if t.Done && !t.IsError && t.Diff != "" {
 				line("  差异", dim.Bold(), noAction)
 				rows = appendToolDiff(rows, t.Diff, width, dim)

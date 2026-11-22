@@ -34,7 +34,7 @@ const (
 	EventToolStart                      // 工具开始执行
 	EventToolEnd                        // 工具执行结束
 	EventApprovalAsk                    // 权限询问:等待用户应答(工具已挂起)
-	EventApprovalDone                   // 权限询问已应答(once/always/reject/cancel)
+	EventApprovalDone                   // 权限询问已处理(once/always/reject/cancel/save_failed)
 	EventTurnDone                       // 唯一终止事件:携带终止原因,此后 channel 关闭
 )
 
@@ -86,7 +86,7 @@ type Event struct {
 	ApprovalID      string       // ApprovalAsk/ApprovalDone
 	ApprovalSummary string       // ApprovalAsk:主体摘要(命令/路径)
 	ApprovalOptions perm.Options // ApprovalAsk:卡片选项集
-	ApprovalChoice  string       // ApprovalDone:once/always/reject/cancel
+	ApprovalChoice  string       // ApprovalDone:once/always/reject/cancel/save_failed
 
 	Message *llm.Message  // User/TurnDone:消息
 	Turn    []llm.Message // TurnDone:本轮新增的消息(含首轮用户输入,供落盘)
@@ -114,8 +114,8 @@ type approvalReply struct {
 }
 
 type approvalEnquiry struct {
-	tool string
-	ch   chan approvalReply
+	options perm.Options
+	ch      chan approvalReply
 }
 
 // Agent ReAct 循环执行器。
@@ -138,34 +138,34 @@ func New(provider llm.Provider, tools *tool.Registry, engine *perm.Engine) *Agen
 	}
 }
 
-// ReplyApproval 应答一条权限询问(TUI 调用)。
+// ReplyApproval 应答一条权限询问。无效应答不消费请求。
 // 拒绝会级联拒绝同轮其余挂起询问。
 func (a *Agent) ReplyApproval(id string, allow, always bool, feedback string) {
 	a.approvalsMu.Lock()
 	q, ok := a.approvals[id]
-	if ok {
-		delete(a.approvals, id)
+	if !ok || (always && (!allow || q.options != perm.OptionsFull)) {
+		a.approvalsMu.Unlock()
+		return
 	}
+	delete(a.approvals, id)
 	var cascade []*approvalEnquiry
-	if ok && !allow {
+	if !allow {
 		for oid, oq := range a.approvals {
 			cascade = append(cascade, oq)
 			delete(a.approvals, oid)
 		}
 	}
 	a.approvalsMu.Unlock()
-	if ok {
-		q.ch <- approvalReply{allow: allow, always: always, feedback: feedback}
-	}
+	q.ch <- approvalReply{allow: allow, always: always, feedback: feedback}
 	for _, oq := range cascade {
 		oq.ch <- approvalReply{} // allow=false 级联拒绝
 	}
 }
 
-func (a *Agent) registerApproval(id string, toolName string) chan approvalReply {
+func (a *Agent) registerApproval(id string, options perm.Options) chan approvalReply {
 	ch := make(chan approvalReply, 1)
 	a.approvalsMu.Lock()
-	a.approvals[id] = &approvalEnquiry{tool: toolName, ch: ch}
+	a.approvals[id] = &approvalEnquiry{options: options, ch: ch}
 	a.approvalsMu.Unlock()
 	return ch
 }
@@ -471,24 +471,42 @@ func (r *runner) executeWithPerm(ctx context.Context, u llm.ToolUse) (tool.Resul
 		res := r.runApproved(ctx, u, dec.PlanBash)
 		return res, dec.RuleID, ""
 	default: // KindAsk
-		rep := r.askUser(ctx, u, dec)
+		return r.executeAfterApproval(ctx, u, dec)
+	}
+}
+
+func (r *runner) executeAfterApproval(ctx context.Context, u llm.ToolUse, dec perm.Decision) (tool.Result, string, string) {
+	for {
+		id, rep := r.askUser(ctx, u, dec)
 		switch {
-		case rep.canceled:
+		case rep.canceled || ctx.Err() != nil:
+			r.resolveApproval(id, u.Name, "cancel")
 			return tool.Result{Output: tool.Output{Content: prompts.PermCanceledT}, IsError: true},
 				"rejection.cancel", prompts.PermCanceledT
 		case !rep.allow:
-			return tool.Result{Output: tool.Output{Content: prompts.PermRejected(rep.feedback)}, IsError: true},
-				"rejection.user", prompts.PermRejected(rep.feedback)
-		case rep.always && dec.Always != nil:
-			if err := r.a.perm.WriteAlways(*dec.Always); err != nil {
-				logx.Dev().Info("始终允许写入失败", "err", err.Error())
-			}
-			res := r.runApproved(ctx, u, dec.PlanBash)
-			return res, "approval.always", ""
-		default:
-			res := r.runApproved(ctx, u, dec.PlanBash)
-			return res, "approval.once", ""
+			r.resolveApproval(id, u.Name, "reject")
+			reason := prompts.PermRejected(rep.feedback)
+			return tool.Result{Output: tool.Output{Content: reason}, IsError: true}, "rejection.user", reason
+		case !rep.always:
+			r.resolveApproval(id, u.Name, "once")
+			return r.runApproved(ctx, u, dec.PlanBash), "approval.once", dec.Reason
 		}
+
+		err := r.a.perm.WriteAlways(*dec.Always)
+		updated := r.a.perm.Evaluate(r.mode, u.Name, u.Input)
+		if err == nil && updated.Kind == perm.KindAllow {
+			r.resolveApproval(id, u.Name, "always")
+			return r.runApproved(ctx, u, updated.PlanBash), "approval.always", dec.Reason
+		}
+		if err != nil {
+			logx.Dev().Info("始终允许写入失败", "err", err.Error())
+		}
+		r.resolveApproval(id, u.Name, "save_failed")
+		if updated.Kind == perm.KindDeny {
+			return tool.Result{Output: tool.Output{Content: updated.Reason}, IsError: true}, updated.RuleID, updated.Reason
+		}
+		dec.Options, dec.Always = perm.OptionsOnceOnly, nil
+		dec.Reason = "未能保存并启用本地授权规则。请选择本次允许或拒绝。"
 	}
 }
 
@@ -502,9 +520,13 @@ func (r *runner) runApproved(ctx context.Context, u llm.ToolUse, planBash bool) 
 
 // askUser 挂起等待审批应答:发 ApprovalAsk,select 应答/取消;
 // 取消按「用户取消」拒绝。级联拒绝由 Agent.ReplyApproval 统一处理。
-func (r *runner) askUser(ctx context.Context, u llm.ToolUse, dec perm.Decision) approvalReply {
+func (r *runner) askUser(ctx context.Context, u llm.ToolUse, dec perm.Decision) (string, approvalReply) {
 	id := fmt.Sprintf("ap%04d", r.a.approvalSeq.Add(1))
-	ch := r.a.registerApproval(id, u.Name)
+	options := dec.Options
+	if dec.Always == nil {
+		options = perm.OptionsOnceOnly
+	}
+	ch := r.a.registerApproval(id, options)
 	defer r.a.unregisterApproval(id)
 
 	summary, _ := perm.SubjectOf(u.Name, u.Input)
@@ -513,26 +535,19 @@ func (r *runner) askUser(ctx context.Context, u llm.ToolUse, dec perm.Decision) 
 	}
 	r.send(Event{
 		Kind: EventApprovalAsk, ApprovalID: id, ToolName: u.Name,
-		ApprovalSummary: summary, ApprovalOptions: dec.Options,
+		ApprovalSummary: summary, ApprovalOptions: options,
 		PermRuleID: dec.RuleID, PermReason: dec.Reason,
 	})
 	select {
 	case rep := <-ch:
-		choice := "once"
-		switch {
-		case rep.canceled:
-			choice = "cancel"
-		case !rep.allow:
-			choice = "reject"
-		case rep.always:
-			choice = "always"
-		}
-		r.send(Event{Kind: EventApprovalDone, ApprovalID: id, ToolName: u.Name, ApprovalChoice: choice})
-		return rep
+		return id, rep
 	case <-ctx.Done():
-		r.send(Event{Kind: EventApprovalDone, ApprovalID: id, ToolName: u.Name, ApprovalChoice: "cancel"})
-		return approvalReply{canceled: true}
+		return id, approvalReply{canceled: true}
 	}
+}
+
+func (r *runner) resolveApproval(id, toolName, choice string) {
+	r.send(Event{Kind: EventApprovalDone, ApprovalID: id, ToolName: toolName, ApprovalChoice: choice})
 }
 
 // resultBlock 构造回灌用的 ToolResult 块。
