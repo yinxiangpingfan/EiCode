@@ -618,10 +618,9 @@ func TestToolNameAndIdentifier(t *testing.T) {
 
 func TestCallResultMapping(t *testing.T) {
 	imgDir := t.TempDir()
-	png := base64.StdEncoding.EncodeToString([]byte("png-bytes"))
 	res := &sdkmcp.CallToolResult{Content: []sdkmcp.Content{
 		&sdkmcp.TextContent{Text: "line1"},
-		&sdkmcp.ImageContent{MIMEType: "image/png", Data: []byte(png)},
+		&sdkmcp.ImageContent{MIMEType: "image/png", Data: []byte("png-bytes")},
 		&sdkmcp.EmbeddedResource{Resource: &sdkmcp.ResourceContents{URI: "file:///a", Text: "embedded text"}},
 		&sdkmcp.EmbeddedResource{Resource: &sdkmcp.ResourceContents{URI: "file:///b", Blob: []byte("xy")}},
 		&sdkmcp.ResourceLink{URI: "https://x", Name: "x"},
@@ -646,26 +645,26 @@ func TestCallResultMapping(t *testing.T) {
 
 func TestCallResultImageLimits(t *testing.T) {
 	imgDir := t.TempDir()
-	big := base64.StdEncoding.EncodeToString(make([]byte, MaxImageBytes+1))
+	big := make([]byte, MaxImageBytes+1)
 	var content []sdkmcp.Content
 	for i := 0; i < MaxImagesPerResult+2; i++ {
-		content = append(content, &sdkmcp.ImageContent{MIMEType: "image/png", Data: []byte(base64.StdEncoding.EncodeToString([]byte("ok")))})
+		content = append(content, &sdkmcp.ImageContent{MIMEType: "image/png", Data: []byte("ok")})
 	}
-	content = append(content, &sdkmcp.ImageContent{MIMEType: "image/png", Data: []byte(big)}, &sdkmcp.ImageContent{MIMEType: "image/png", Data: []byte("!!!not base64")})
+	content = append(content, &sdkmcp.ImageContent{MIMEType: "image/png", Data: big}, &sdkmcp.ImageContent{MIMEType: "image/png"})
 	got := callResult(&sdkmcp.CallToolResult{Content: content}, imgDir)
 	if len(got.Images) != MaxImagesPerResult {
 		t.Fatalf("应恰好保留 %d 张: %d", MaxImagesPerResult, len(got.Images))
 	}
-	for _, want := range []string{"more than 20 images in one result", "exceeds the 5.0 MB limit", "invalid base64"} {
+	for _, want := range []string{"more than 20 images in one result", "exceeds the 5.0 MB limit", "empty image"} {
 		if !strings.Contains(got.Text, want) {
 			t.Fatalf("占位符应含 %q:\n%s", want, got.Text)
 		}
 	}
 	// 总量上限:4 张 4.5 MB 的图,前三张 13.5 MB 放行,第四张超出 16 MB 总量
-	mid := base64.StdEncoding.EncodeToString(make([]byte, 9<<19))
+	mid := make([]byte, 9<<19)
 	content = nil
 	for i := 0; i < 4; i++ {
-		content = append(content, &sdkmcp.ImageContent{MIMEType: "image/png", Data: []byte(mid)})
+		content = append(content, &sdkmcp.ImageContent{MIMEType: "image/png", Data: mid})
 	}
 	got = callResult(&sdkmcp.CallToolResult{Content: content}, imgDir)
 	if len(got.Images) != 3 || !strings.Contains(got.Text, "exceed the 16.0 MB total limit") {

@@ -19,23 +19,21 @@ import (
 
 // fakeMCP 记录调用的 MCPController 替身。
 type fakeMCP struct {
-	statuses   []MCPStatus
-	updates    chan struct{}
-	ready      func(ctx context.Context) error
-	readyCalls int
-	login      func(name string, showURL func(string)) error
-	logouts    []string
-	pending    bool // 存在未信任的项目级声明
-	trusted    bool // TrustProject 被调用
-	trustN     int
-	trustErr   error
+	statuses []MCPStatus
+	updates  chan struct{}
+	ready    func(ctx context.Context) error
+	login    func(name string, showURL func(string)) error
+	logouts  []string
+	pending  bool // 存在未信任的项目级声明
+	trusted  bool // TrustProject 被调用
+	trustN   int
+	trustErr error
 }
 
 func (f *fakeMCP) Statuses() []MCPStatus    { return f.statuses }
 func (f *fakeMCP) Updates() <-chan struct{} { return f.updates }
 func (f *fakeMCP) Ready() func(context.Context) error {
 	return func(ctx context.Context) error {
-		f.readyCalls++
 		if f.ready != nil {
 			return f.ready(ctx)
 		}
@@ -143,8 +141,10 @@ func TestMcpUpdateHintsOncePerOutage(t *testing.T) {
 
 func TestFirstTurnWaitsForMcpReady(t *testing.T) {
 	p := &captureProvider{requests: make(chan llm.Request, 1), events: make(chan llm.Event)}
+	readyStarted := make(chan struct{})
 	release := make(chan struct{})
 	f := &fakeMCP{ready: func(ctx context.Context) error {
+		close(readyStarted)
 		select {
 		case <-release:
 			return nil
@@ -161,12 +161,10 @@ func TestFirstTurnWaitsForMcpReady(t *testing.T) {
 	if got := statusText(c); got != "等待 MCP 连接…" {
 		t.Fatalf("首个请求应先等待连接: %q", got)
 	}
-	deadlineReady := time.Now().Add(2 * time.Second)
-	for f.readyCalls != 1 && time.Now().Before(deadlineReady) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if f.readyCalls != 1 {
-		t.Fatalf("应调用一次 Ready: %d", f.readyCalls)
+	select {
+	case <-readyStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("首个请求未开始等待 MCP")
 	}
 	select {
 	case <-p.requests:

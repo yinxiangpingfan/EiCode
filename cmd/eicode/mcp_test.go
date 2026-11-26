@@ -1,8 +1,8 @@
 package main
 
 import (
+	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"io"
 	"os"
@@ -275,7 +275,7 @@ func TestMCPImagesEndToEnd(t *testing.T) {
 	capture := func(context.Context, *sdkmcp.CallToolRequest, map[string]any) (*sdkmcp.CallToolResult, any, error) {
 		return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{
 			&sdkmcp.TextContent{Text: "captured"},
-			&sdkmcp.ImageContent{MIMEType: "image/png", Data: []byte(base64.StdEncoding.EncodeToString(png))}, // SDK 约定 Data 为 base64 文本
+			&sdkmcp.ImageContent{MIMEType: "image/png", Data: png},
 		}}, nil, nil
 	}
 	shots := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "shots", Version: "0"}, nil)
@@ -334,14 +334,14 @@ func TestMCPImagesEndToEnd(t *testing.T) {
 		t.Fatalf("应完成两次工具调用: end=%v n=%d", final.End, len(ends))
 	}
 	cm := ends[0]
-	if cm.IsError || !strings.Contains(cm.ToolOutput, "captured") || len(cm.ToolImages) != 1 || !strings.Contains(cm.ToolOutput, "[image 1: image/png, 67 B, saved to "+imgDir) {
+	if cm.IsError || !strings.Contains(cm.ToolOutput, "captured") || len(cm.ToolImages) != 1 || !bytes.Equal(cm.ToolImages[0].Data, png) || !strings.Contains(cm.ToolOutput, "[image 1: image/png, 67 B, saved to "+imgDir) {
 		t.Fatalf("codemode 应带回一张图:\n%s\n%+v", cm.ToolOutput, cm.ToolImages)
 	}
 	if len(cm.ToolCalls) != 1 || cm.ToolCalls[0].Images != 1 {
 		t.Fatalf("嵌套记录应记图片数: %+v", cm.ToolCalls)
 	}
 	direct := ends[1]
-	if direct.IsError || len(direct.ToolImages) != 1 || !strings.Contains(direct.ToolOutput, "[image: image/png, 67 B, saved to "+imgDir) || !strings.Contains(direct.ToolOutput, "captured") {
+	if direct.IsError || len(direct.ToolImages) != 1 || !bytes.Equal(direct.ToolImages[0].Data, png) || !strings.Contains(direct.ToolOutput, "[image: image/png, 67 B, saved to "+imgDir) || !strings.Contains(direct.ToolOutput, "captured") {
 		t.Fatalf("direct 工具应带回一张图:\n%s", direct.ToolOutput)
 	}
 	// 最后一次请求里,前两轮的 ToolResult 都带图片进入历史

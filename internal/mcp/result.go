@@ -1,7 +1,6 @@
 package mcp
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -35,7 +34,7 @@ func callResult(res *sdkmcp.CallToolResult, imageDir string) Result {
 				parts = append(parts, v.Text)
 			}
 		case *sdkmcp.ImageContent:
-			img, line, ok := decodeImage(v, imageDir, len(images), total)
+			img, line, ok := collectImage(v, imageDir, len(images), total)
 			if ok {
 				images = append(images, img)
 				total += len(img.Data)
@@ -75,14 +74,14 @@ func callResult(res *sdkmcp.CallToolResult, imageDir string) Result {
 	return Result{Text: text, Images: images, IsError: res.IsError}
 }
 
-// decodeImage 解码一张图片并写临时副本;超限时返回占位行而不产出图片。
-func decodeImage(v *sdkmcp.ImageContent, imageDir string, index, totalSoFar int) (tool.Image, string, bool) {
+// collectImage 接收 SDK 已解码的图片字节并写临时副本。超限时只返回占位行。
+func collectImage(v *sdkmcp.ImageContent, imageDir string, index, totalSoFar int) (tool.Image, string, bool) {
 	mime := mimeOr(v.MIMEType, "image")
-	data, err := base64.StdEncoding.DecodeString(string(v.Data))
+	data := v.Data
 	omit := ""
 	switch {
-	case err != nil:
-		omit = "invalid base64"
+	case len(data) == 0:
+		omit = "empty image"
 	case len(data) > MaxImageBytes:
 		omit = fmt.Sprintf("%s exceeds the %s limit", humanSize(len(data)), humanSize(MaxImageBytes))
 	case index >= MaxImagesPerResult:
