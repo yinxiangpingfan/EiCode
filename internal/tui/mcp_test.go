@@ -1,0 +1,281 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	tui "github.com/grindlemire/go-tui"
+
+	"eicode/internal/agent"
+	"eicode/internal/llm"
+	"eicode/internal/store"
+	"eicode/internal/tool"
+)
+
+// fakeMCP 记录调用的 MCPController 替身。
+type fakeMCP struct {
+	statuses   []MCPStatus
+	updates    chan struct{}
+	ready      func(ctx context.Context) error
+	readyCalls int
+	login      func(name string, showURL func(string)) error
+	logouts    []string
+}
+
+func (f *fakeMCP) Statuses() []MCPStatus    { return f.statuses }
+func (f *fakeMCP) Updates() <-chan struct{} { return f.updates }
+func (f *fakeMCP) Ready() func(context.Context) error {
+	return func(ctx context.Context) error {
+		f.readyCalls++
+		if f.ready != nil {
+			return f.ready(ctx)
+		}
+		return nil
+	}
+}
+func (f *fakeMCP) Login(_ context.Context, name string, showURL func(string)) error {
+	return f.login(name, showURL)
+}
+func (f *fakeMCP) Logout(name string) error {
+	f.logouts = append(f.logouts, name)
+	return nil
+}
+
+func lastNotice(c *ChatApp) string {
+	for i := len(c.chat.entries) - 1; i >= 0; i-- {
+		if c.chat.entries[i].Notice != "" {
+			return c.chat.entries[i].Notice
+		}
+	}
+	return ""
+}
+
+func statusText(c *ChatApp) string { return c.status.Get() }
+
+func TestMcpCommandListsServers(t *testing.T) {
+	c := New(nil, &store.Session{}, nil, 0)
+	c.command("/mcp")
+	if !strings.Contains(lastNotice(c), "MCP 未启用") {
+		t.Fatalf("未装配: %q", lastNotice(c))
+	}
+
+	c.SetMCP(&fakeMCP{statuses: []MCPStatus{
+		{Name: "grafana", State: MCPReady, Exposure: "codemode", Tools: 3},
+		{Name: "ctx7", State: MCPNeedLogin, Exposure: "direct", Err: "MCP server 需要 OAuth 登录"},
+		{Name: "bad", State: MCPFailed, Exposure: "codemode", Err: "command not found: nope"},
+	}})
+	c.command("/mcp")
+	report := lastNotice(c)
+	for _, want := range []string{
+		"grafana · 正常 · codemode · 3 个工具",
+		"ctx7 · 需要登录 · direct", "输入 /mcp login ctx7 登录",
+		"bad · 失败 · codemode", "command not found: nope",
+	} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("/mcp 输出缺少 %q:\n%s", want, report)
+		}
+	}
+	if frame := drawTranscript(&c.chat, 100, 20); !strings.Contains(frame, "3 个工具") {
+		t.Fatalf("通知应渲染在转录区:\n%s", frame)
+	}
+	c.command("/mcp foo")
+	if !strings.Contains(statusText(c), "用法") {
+		t.Fatalf("参数错误应提示用法: %q", statusText(c))
+	}
+
+	empty := New(nil, &store.Session{}, nil, 0)
+	empty.SetMCP(&fakeMCP{})
+	empty.command("/mcp")
+	if !strings.Contains(lastNotice(empty), "未配置 MCP server") {
+		t.Fatalf("空配置: %q", lastNotice(empty))
+	}
+}
+
+func TestMcpUpdateHintsOncePerOutage(t *testing.T) {
+	f := &fakeMCP{statuses: []MCPStatus{{Name: "grafana", State: MCPFailed, Err: "boom"}}}
+	c := New(nil, &store.Session{}, nil, 0)
+	c.SetMCP(f)
+	c.onMcpUpdate()
+	if got := statusText(c); !strings.Contains(got, "MCP: grafana 连接失败(/mcp 查看)") {
+		t.Fatalf("失败应提示一次: %q", got)
+	}
+	c.onMcpUpdate()
+	if strings.Count(statusText(c), "grafana") != 1 {
+		t.Fatalf("同一故障不应重复提示: %q", statusText(c))
+	}
+	f.statuses[0].State = MCPReady
+	c.onMcpUpdate()
+	f.statuses[0].State, f.statuses[0].Err = MCPNeedLogin, "需要登录"
+	c.onMcpUpdate()
+	if got := statusText(c); !strings.Contains(got, "/mcp login grafana") {
+		t.Fatalf("恢复后再次出问题应重新提示: %q", got)
+	}
+
+	// 生成期间收到提示:留到本轮结束再显示
+	c = New(nil, &store.Session{}, nil, 0)
+	c.SetMCP(&fakeMCP{statuses: []MCPStatus{{Name: "a", State: MCPFailed}, {Name: "b", State: MCPNeedLogin}}})
+	c.turn = make(chan agent.Event)
+	defer c.finishStream()
+	c.setStatus("回复中…")
+	c.onMcpUpdate()
+	if got := statusText(c); got != "回复中…" {
+		t.Fatalf("生成期间不应改写状态行: %q", got)
+	}
+	c.onEvent(agent.Event{Kind: agent.EventTurnDone})
+	if got := statusText(c); !strings.Contains(got, "MCP: a 连接失败") || !strings.Contains(got, "MCP: b 需要登录") {
+		t.Fatalf("本轮结束应补上提示: %q", got)
+	}
+}
+
+func TestFirstTurnWaitsForMcpReady(t *testing.T) {
+	p := &captureProvider{requests: make(chan llm.Request, 1), events: make(chan llm.Event)}
+	release := make(chan struct{})
+	f := &fakeMCP{ready: func(ctx context.Context) error {
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}}
+	c := New(agent.New(p, tool.NewRegistry(t.TempDir()), nil), &store.Session{}, nil, 0)
+	c.SetMCP(f)
+	defer c.finishStream()
+
+	c.editor.InsertText("hi")
+	c.editor.HandleEvent(tui.KeyEvent{Key: tui.KeyEnter})
+	if got := statusText(c); got != "等待 MCP 连接…" {
+		t.Fatalf("首个请求应先等待连接: %q", got)
+	}
+	deadlineReady := time.Now().Add(2 * time.Second)
+	for f.readyCalls != 1 && time.Now().Before(deadlineReady) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if f.readyCalls != 1 {
+		t.Fatalf("应调用一次 Ready: %d", f.readyCalls)
+	}
+	select {
+	case <-p.requests:
+		t.Fatal("等待期间不应发出模型请求")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case req := <-p.requests:
+		if len(req.History) != 1 || req.History[0].Text() != "hi" {
+			t.Fatalf("释放后应发出带用户输入的请求: %+v", req.History)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("释放后未发出模型请求")
+	}
+
+	// 事件经转发通道原样到达,终止事件后通道关闭
+	p.events <- llm.Event{Kind: llm.EventDone, Stop: llm.StopEndTurn,
+		Message: &llm.Message{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "ok"}}}}
+	close(p.events) // agent 消费到流关闭才判定本轮结束
+	deadline := time.After(2 * time.Second)
+	for done := false; !done; {
+		var ev agent.Event
+		var ok bool
+		select {
+		case ev, ok = <-c.turn:
+			if !ok {
+				t.Fatal("通道在终止事件之前关闭")
+			}
+			if ev.Kind == agent.EventTurnDone {
+				if _, open := <-c.turn; open {
+					t.Fatal("终止事件后通道应关闭")
+				}
+				done = true
+			}
+		case <-deadline:
+			t.Fatal("未收到终止事件")
+		}
+	}
+
+	// 之后的请求不再等待
+	c.finishStream()
+	p.events = make(chan llm.Event)
+	defer close(p.events)
+	f.ready = func(context.Context) error {
+		t.Error("非首个请求不应等待 MCP")
+		return nil
+	}
+	c.editor.InsertText("again")
+	c.editor.HandleEvent(tui.KeyEvent{Key: tui.KeyEnter})
+	select {
+	case <-p.requests:
+	case <-time.After(2 * time.Second):
+		t.Fatal("第二个请求未发出")
+	}
+}
+
+func TestMcpLoginAndLogoutFlow(t *testing.T) {
+	f := &fakeMCP{login: func(name string, showURL func(string)) error {
+		showURL("https://auth.example/authorize?x=1")
+		return nil
+	}}
+	c := New(nil, &store.Session{}, nil, 0)
+	c.SetMCP(f)
+	c.command("/mcp login ctx7")
+	if !strings.Contains(statusText(c), "登录中:ctx7") {
+		t.Fatalf("状态行: %q", statusText(c))
+	}
+	var r loginResult
+	select {
+	case r = <-c.loginDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("登录未完成")
+	}
+	if r.name != "ctx7" || r.err != nil {
+		t.Fatalf("登录结果: %+v", r)
+	}
+	c.drainNotices()
+	c.onLoginDone(r.name, r.err)
+	if got := lastNotice(c); !strings.Contains(got, "登录 ctx7 完成") {
+		t.Fatalf("完成通知: %q", got)
+	}
+	if !strings.Contains(statusText(c), "已登录:ctx7") {
+		t.Fatalf("状态行: %q", statusText(c))
+	}
+
+	// 登录进行中不接受第二个;授权链接通知显示在转录区
+	block := make(chan struct{})
+	f.login = func(name string, showURL func(string)) error {
+		showURL("https://auth.example/authorize?y=2")
+		<-block
+		return errors.New("user denied")
+	}
+	c.command("/mcp login other")
+	if !strings.Contains(statusText(c), "登录中:other") {
+		t.Fatalf("上一次登录已结束,应能发起新的登录: %q", statusText(c))
+	}
+	c.command("/mcp login third")
+	if !strings.Contains(statusText(c), "登录进行中:other") {
+		t.Fatalf("登录进行中应拒绝新的登录: %q", statusText(c))
+	}
+	close(block)
+	r = <-c.loginDone
+	c.drainNotices()
+	c.onLoginDone(r.name, r.err)
+	if got := lastNotice(c); !strings.Contains(got, "失败:user denied") || !strings.Contains(statusText(c), "登录失败") {
+		t.Fatalf("失败应报告: 通知=%q 状态=%q", got, statusText(c))
+	}
+	found := false
+	for _, e := range c.chat.entries {
+		if strings.Contains(e.Notice, "https://auth.example/authorize?y=2") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("授权链接应显示在转录区")
+	}
+
+	c.command("/mcp logout ctx7")
+	if len(f.logouts) != 1 || f.logouts[0] != "ctx7" || !strings.Contains(statusText(c), "已退出登录:ctx7") {
+		t.Fatalf("退出登录: %v %q", f.logouts, statusText(c))
+	}
+}

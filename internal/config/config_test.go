@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func writeCfg(t *testing.T, content string) string {
@@ -134,5 +135,119 @@ api_key: sk-test
 	}
 	if _, err = Load(writeCfg(t, base+"max_model_calls: -1\n")); err == nil {
 		t.Fatal("负数应报错")
+	}
+}
+
+const mcpBase = `
+provider: anthropic
+model: m
+base_url: https://api.anthropic.com
+api_key: sk-test
+`
+
+func TestMCPLoadAndDefaults(t *testing.T) {
+	cfg, err := Load(writeCfg(t, mcpBase+`
+mcp:
+  servers:
+    grafana:
+      type: stdio
+      command: npx
+      args: ["-y", "mcp-grafana"]
+      env: { TOKEN: "abc" }
+    context7:
+      type: http
+      url: https://mcp.context7.com/mcp
+      headers: { Authorization: "Bearer x" }
+      exposure: direct
+      startup_timeout: 45s
+      timeout: 2m
+    off:
+      type: stdio
+      command: some-mcp
+      enabled: false
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.MCP.ServerNames(); len(got) != 3 || got[0] != "context7" || got[1] != "grafana" || got[2] != "off" {
+		t.Fatalf("server 名应按字母序: %v", got)
+	}
+	g := cfg.MCP.Servers["grafana"]
+	if g.Type != MCPStdio || g.Command != "npx" || len(g.Args) != 2 || g.Env["TOKEN"] != "abc" {
+		t.Fatalf("grafana 解析不符: %+v", g)
+	}
+	if !g.IsEnabled() || g.Exposure != "" || g.StartupTimeoutOr() != DefaultMCPStartupTimeout || g.TimeoutOr() != DefaultMCPTimeout {
+		t.Fatalf("缺省值不符: enabled=%v exposure=%q startup=%v timeout=%v", g.IsEnabled(), g.Exposure, g.StartupTimeoutOr(), g.TimeoutOr())
+	}
+	c := cfg.MCP.Servers["context7"]
+	if c.Type != MCPHTTP || c.URL != "https://mcp.context7.com/mcp" || c.Headers["Authorization"] != "Bearer x" {
+		t.Fatalf("context7 解析不符: %+v", c)
+	}
+	if c.Exposure != ExposureDirect || c.StartupTimeoutOr() != 45*time.Second || c.TimeoutOr() != 2*time.Minute {
+		t.Fatalf("context7 可选项不符: %+v", c)
+	}
+	if cfg.MCP.Servers["off"].IsEnabled() {
+		t.Fatal("enabled: false 应为未启用")
+	}
+}
+
+func TestMCPEnvExpansion(t *testing.T) {
+	t.Setenv("EICODE_TEST_TOKEN", "s3cret")
+	cfg, err := Load(writeCfg(t, mcpBase+`
+mcp:
+  servers:
+    svc:
+      type: http
+      url: https://example.com/mcp
+      headers: { Authorization: "Bearer ${EICODE_TEST_TOKEN}" }
+      env: { A: "${EICODE_TEST_TOKEN}-x" }
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	s := cfg.MCP.Servers["svc"]
+	if s.Headers["Authorization"] != "Bearer s3cret" || s.Env["A"] != "s3cret-x" {
+		t.Fatalf("${VAR} 未展开: %+v", s)
+	}
+
+	_, err = Load(writeCfg(t, mcpBase+`
+mcp:
+  servers:
+    svc:
+      type: http
+      url: https://example.com/mcp
+      headers: { Authorization: "Bearer ${EICODE_TEST_MISSING_VAR}" }
+`))
+	if err == nil || !contains(err.Error(), "EICODE_TEST_MISSING_VAR") || !contains(err.Error(), "mcp.servers.svc.headers.Authorization") {
+		t.Fatalf("未定义变量应报错并指明字段: %v", err)
+	}
+}
+
+func TestMCPValidateErrors(t *testing.T) {
+	cases := []struct {
+		name, servers, want string
+	}{
+		{"no type", "a: {command: x}", "type"},
+		{"bad type", "a: {type: tcp, url: http://x}", "type"},
+		{"stdio no command", "a: {type: stdio}", "command"},
+		{"stdio with url", "a: {type: stdio, command: x, url: http://x}", "不能同时"},
+		{"http no url", "a: {type: http}", "url"},
+		{"http bad url", "a: {type: http, url: ftp://x}", "url"},
+		{"http with command", "a: {type: http, url: http://x, command: y}", "不能同时"},
+		{"stdio with headers", "a: {type: stdio, command: x, headers: {a: b}}", "headers"},
+		{"bad exposure", "a: {type: stdio, command: x, exposure: inline}", "exposure"},
+		{"bad name", "my server: {type: stdio, command: x}", "名称"},
+		{"bad timeout", "a: {type: stdio, command: x, timeout: 5}", "时长"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := Load(writeCfg(t, mcpBase+"mcp:\n  servers:\n    "+c.servers+"\n"))
+			if err == nil {
+				t.Fatalf("应报错")
+			}
+			if !contains(err.Error(), c.want) || !contains(err.Error(), "mcp.servers.") {
+				t.Fatalf("错误信息应含 %q 与字段路径: %v", c.want, err)
+			}
+		})
 	}
 }

@@ -205,6 +205,10 @@ func (tr *transcript) renderEntry(v msgView, width int) []chatRow {
 	line := func(text string, style tui.Style, action rowAction) {
 		rows = append(rows, chatRow{text: clipLine(text, width), style: style, action: action})
 	}
+	if v.Notice != "" {
+		rows = appendPlain(rows, v.Notice, "", width, dim)
+		return append(rows, chatRow{})
+	}
 	if a := v.Approval; a != nil {
 		yellow := tui.NewStyle().Foreground(tui.Yellow).Bold()
 		green := tui.NewStyle().Foreground(tui.Green)

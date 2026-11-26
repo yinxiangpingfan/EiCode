@@ -4,8 +4,13 @@ package config
 
 import (
 	"fmt"
+	neturl "net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -39,6 +44,74 @@ type Log struct {
 	Dev string `yaml:"dev"` // off | info | debug,缺省 info
 }
 
+// MCP MCP server 列表(mcp.servers),按名称映射。
+type MCP struct {
+	Servers map[string]*MCPServer `yaml:"servers"`
+}
+
+// MCP server 的传输类型与工具暴露方式。
+const (
+	MCPStdio = "stdio" // 子进程,stdin/stdout 上换行分隔的 JSON-RPC
+	MCPHTTP  = "http"  // Streamable HTTP
+
+	ExposureCodemode = "codemode" // 只能从 codemode 脚本调用(缺省)
+	ExposureDirect   = "direct"   // 像普通工具一样直接声明给模型
+)
+
+// MCP 超时缺省值。
+const (
+	DefaultMCPStartupTimeout = 30 * time.Second
+	DefaultMCPTimeout        = 120 * time.Second
+)
+
+var mcpServerName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// MCPServer 一个 MCP server 的声明。
+type MCPServer struct {
+	Type        string            `yaml:"type"` // stdio | http(必填)
+	Command     string            `yaml:"command"`
+	Args        []string          `yaml:"args"`
+	Env         map[string]string `yaml:"env"` // 覆盖继承的环境变量
+	URL         string            `yaml:"url"`
+	Headers     map[string]string `yaml:"headers"` // 仅 http
+	Enabled     *bool             `yaml:"enabled"` // nil = true
+	Description string            `yaml:"description"`
+	Exposure    string            `yaml:"exposure"`     // 空 = codemode
+	AutoApprove bool              `yaml:"auto_approve"` // default 档免审批(见权限引擎)
+
+	StartupTimeout Duration `yaml:"startup_timeout"` // 连接 + 列工具
+	Timeout        Duration `yaml:"timeout"`         // 单次工具调用
+}
+
+// IsEnabled 是否启用(缺省启用)。
+func (s *MCPServer) IsEnabled() bool { return s.Enabled == nil || *s.Enabled }
+
+// StartupTimeoutOr 启动超时,未配置用缺省值。
+func (s *MCPServer) StartupTimeoutOr() time.Duration {
+	return s.StartupTimeout.Or(DefaultMCPStartupTimeout)
+}
+
+// TimeoutOr 单次调用超时,未配置用缺省值。
+func (s *MCPServer) TimeoutOr() time.Duration {
+	return s.Timeout.Or(DefaultMCPTimeout)
+}
+
+// Duration YAML 时长字符串(如 30s、1m);空串表示未设置。
+// 解析推迟到校验阶段,报错才能带上字段路径。
+type Duration string
+
+// Or 返回时长;未设置用缺省值(已通过校验,解析不会失败)。
+func (d Duration) Or(def time.Duration) time.Duration {
+	if d == "" {
+		return def
+	}
+	v, err := time.ParseDuration(string(d))
+	if err != nil {
+		return def
+	}
+	return v
+}
+
 type Config struct {
 	Provider string   `yaml:"provider"`
 	Model    string   `yaml:"model"`
@@ -49,6 +122,9 @@ type Config struct {
 
 	// MaxModelCalls 每次用户请求的模型调用上限(正整数;缺省 100)。
 	MaxModelCalls int `yaml:"max_model_calls"`
+
+	// MCP 外部 MCP server 列表(可为空)。
+	MCP MCP `yaml:"mcp"`
 }
 
 // DefaultMaxModelCalls max_model_calls 缺省值。
@@ -82,6 +158,9 @@ func Load(path string) (*Config, error) {
 	if cfg.MaxModelCalls == 0 {
 		cfg.MaxModelCalls = DefaultMaxModelCalls
 	}
+	if err := expandMCPEnv(&cfg.MCP); err != nil {
+		return nil, err
+	}
 	cfg.BaseURL = normalizeBaseURL(cfg.BaseURL)
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -111,7 +190,126 @@ func (c *Config) validate() error {
 	if c.MaxModelCalls < 0 {
 		return fmt.Errorf("max_model_calls 必须是正整数,当前为 %d", c.MaxModelCalls)
 	}
+	for _, name := range c.MCP.ServerNames() {
+		if err := c.MCP.Servers[name].validate(name); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// ServerNames 按 ASCII 序返回全部 server 名(确定顺序)。
+func (m *MCP) ServerNames() []string {
+	names := make([]string, 0, len(m.Servers))
+	for name := range m.Servers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// validate 单个 server 的声明校验;name 为配置里的键。
+func (s *MCPServer) validate(name string) error {
+	where := "mcp.servers." + name
+	if !mcpServerName.MatchString(name) {
+		return fmt.Errorf("%s: 名称只能含字母、数字、- 和 _", where)
+	}
+	switch s.Type {
+	case MCPStdio:
+		if s.Command == "" {
+			return fmt.Errorf("%s: stdio 类型必须配置 command", where)
+		}
+		if s.URL != "" {
+			return fmt.Errorf("%s: command 与 url 不能同时配置", where)
+		}
+		if len(s.Headers) > 0 {
+			return fmt.Errorf("%s: headers 仅适用于 http 类型", where)
+		}
+	case MCPHTTP:
+		if s.URL == "" {
+			return fmt.Errorf("%s: http 类型必须配置 url", where)
+		}
+		if s.Command != "" || len(s.Args) > 0 {
+			return fmt.Errorf("%s: command 与 url 不能同时配置", where)
+		}
+		u, err := neturl.Parse(s.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("%s: url 必须是 http(s) 地址,当前为 %q", where, s.URL)
+		}
+	case "":
+		return fmt.Errorf("%s: 必须配置 type(stdio 或 http)", where)
+	default:
+		return fmt.Errorf("%s: type 必须是 stdio 或 http,当前为 %q", where, s.Type)
+	}
+	switch s.Exposure {
+	case "", ExposureCodemode, ExposureDirect:
+	default:
+		return fmt.Errorf("%s: exposure 必须是 codemode 或 direct,当前为 %q", where, s.Exposure)
+	}
+	for field, d := range map[string]Duration{"startup_timeout": s.StartupTimeout, "timeout": s.Timeout} {
+		if d == "" {
+			continue
+		}
+		if v, err := time.ParseDuration(string(d)); err != nil || v <= 0 {
+			return fmt.Errorf("%s.%s: 时长 %q 无效(应形如 30s、1m)", where, field, d)
+		}
+	}
+	return nil
+}
+
+// expandMCPEnv 把 server 声明里的 ${VAR} 从 eicode 的环境展开(密钥不必明文落盘)。
+// 未定义的变量报错并指明字段。
+func expandMCPEnv(m *MCP) error {
+	for _, name := range m.ServerNames() {
+		s := m.Servers[name]
+		where := "mcp.servers." + name
+		var err error
+		expand := func(field, in string) string {
+			if err != nil {
+				return ""
+			}
+			var out string
+			out, err = expandEnvVars(in)
+			if err != nil {
+				err = fmt.Errorf("%s.%s: %w", where, field, err)
+			}
+			return out
+		}
+		s.Command = expand("command", s.Command)
+		for i, a := range s.Args {
+			s.Args[i] = expand(fmt.Sprintf("args[%d]", i), a)
+		}
+		s.URL = expand("url", s.URL)
+		for k, v := range s.Env {
+			s.Env[k] = expand("env."+k, v)
+		}
+		for k, v := range s.Headers {
+			s.Headers[k] = expand("headers."+k, v)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// expandEnvVars 展开 ${VAR};未定义的变量报错。
+func expandEnvVars(s string) (string, error) {
+	var missing []string
+	out := envRef.ReplaceAllStringFunc(s, func(ref string) string {
+		name := ref[2 : len(ref)-1]
+		if v, ok := os.LookupEnv(name); ok {
+			return v
+		}
+		missing = append(missing, ref)
+		return ""
+	})
+	if len(missing) > 0 {
+		return "", fmt.Errorf("环境变量 %s 未定义", strings.Join(missing, "、"))
+	}
+	return out, nil
 }
 
 // normalizeBaseURL 去掉尾部斜杠,便于适配器直接拼接路径。

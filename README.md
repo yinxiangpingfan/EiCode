@@ -33,11 +33,43 @@ EOF
 | `thinking.enabled` | 思考模式;anthropic 用 `budget_tokens`,openai-responses 折算 effort,openai 兼容生态按 `reasoning_content` 展示 |
 | `log.dev` | 开发日志级别(`~/.eicode/logs/dev.log`);使用日志固定 info(`eicode.log`) |
 
+### MCP server
+
+`mcp.servers` 按名称声明外部 MCP server,启动后在后台连接(stdio 拉起子进程,http 走 Streamable HTTP,新旧两版协议都支持):
+
+```yaml
+mcp:
+  servers:
+    grafana:                      # 名称即工具名前缀:mcp__grafana__<tool>
+      type: stdio                 # stdio | http
+      command: npx
+      args: ["-y", "mcp-grafana"]
+      env: { GRAFANA_TOKEN: "${GRAFANA_TOKEN}" }   # 继承当前环境后覆盖;${VAR} 从环境展开,未定义则启动报错
+      description: "查指标和仪表盘"                  # 可选:一句话简介(未填时取 server 自报说明的首行)
+    context7:
+      type: http
+      url: https://mcp.context7.com/mcp
+      headers: { Authorization: "Bearer ${CTX7_TOKEN}" }   # 未写 Authorization 的 http server 遇 401 走 OAuth
+    slow:
+      type: stdio
+      command: java
+      args: ["-jar", "slow-mcp.jar"]
+      startup_timeout: 60s        # 可选:连接 + 列工具,缺省 30s
+      timeout: 300s               # 可选:单次工具调用,缺省 120s
+    off:
+      type: stdio
+      command: some-mcp
+      enabled: false
+```
+
+- OAuth 登录的 token 存 `~/.eicode/mcp-auth.json`(0600),自动刷新;启动过程不会弹浏览器,`/mcp login <server>` 才开始登录。
+
 ### 界面操作
 
 - `Enter` 发送 · `Ctrl+J` 换行 · `Ctrl+C` 中断流式/退出
 - 点击工具行查看参数和结果；点击思考行或按 `Ctrl+T` 展开/折叠思考
 - 滚轮或 `Page Up` / `Page Down` 翻阅聊天；滚回底部继续跟随生成
+- `/mcp` 查看 server 状态 · `/mcp login <server>` OAuth 登录 · `/mcp logout <server>` 退出登录
 - `/new` 新会话 · `/exit` 退出
 
 ## 数据落盘(均在 `~/.eicode/`)
@@ -53,5 +85,7 @@ go test ./...
 ```
 
 内置提示词统一维护在 [`internal/prompts`](internal/prompts)：`system.go` 管理 Build、Plan 和收尾指令，`tools.go` 管理工具与参数说明，`feedback.go` 管理回传给模型的错误、状态及续读提示。修改后重新构建即可生效，不需要额外配置文件。
+
+MCP 客户端在 [`internal/mcp`](internal/mcp):每个 server 一个长生命周期客户端,断开后在下一次调用时惰性重连。
 
 架构与各模块契约见 `architecture.md` 与 `internal/*/SPEC.md`。

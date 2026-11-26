@@ -29,6 +29,7 @@ type msgView struct {
 	Streaming bool
 	Tool      *toolView
 	Approval  *approvalView
+	Notice    string // 界面通知(/mcp 输出、登录链接):仅显示,不进会话
 }
 
 // approvalView 权限询问卡片:工具 + 主体摘要 + 判定证据 + 选项;
@@ -80,6 +81,20 @@ type ChatApp struct {
 
 	approval  map[string]int // 审批 ID → transcript 条目下标
 	approvalQ []string       // 待应答审批队列(队首即当前卡片)
+
+	mcp         MCPController   // 可为 nil:未装配
+	mcpNotified map[string]bool // 已在状态行提示过的失败/需登录 server
+	mcpHint     string          // 生成期间收到的提示,本轮结束后补显示
+	loggingIn   string          // 正在登录的 server名(空 = 无)
+	firstTurn   bool            // 本次启动后的第一个用户请求尚未发出
+	notices     chan string     // 其他 goroutine 投递的界面通知
+	loginDone   chan loginResult
+}
+
+// loginResult 一次 /mcp login 的结局(经 loginDone 交回界面线程)。
+type loginResult struct {
+	name string
+	err  error
 }
 
 func New(a *agent.Agent, session *store.Session, engine *perm.Engine, maxModelCalls int) *ChatApp {
@@ -94,7 +109,8 @@ func New(a *agent.Agent, session *store.Session, engine *perm.Engine, maxModelCa
 		agent: a, session: session, status: tui.NewState("就绪"),
 		chat: transcript{follow: true}, pending: make(map[string]int),
 		engine: engine, mode: mode, maxCalls: maxModelCalls,
-		approval: make(map[string]int),
+		approval: make(map[string]int), mcpNotified: map[string]bool{}, firstTurn: true,
+		notices: make(chan string, 16), loginDone: make(chan loginResult, 1),
 	}
 	c.editor = &composer{
 		TextArea: tui.NewTextArea(
@@ -298,10 +314,39 @@ func (c *ChatApp) handleSubmit(text string) {
 	if mode == perm.ModePlan {
 		c.planTurns++
 	}
-	c.turn = c.agent.Run(ctx, history, agent.RunOpts{
+	c.startTurn(ctx, history, agent.RunOpts{
 		Mode: mode, MaxModelCalls: c.maxCalls,
 		PlanTurns: c.planTurns, CacheKey: c.session.ID, GitWatch: true,
 	})
+}
+
+// startTurn 启动本轮。本次启动后的第一个请求前,若有 MCP server 仍在连接,
+// 最多等 5 秒(状态行可见,界面不阻塞);之后的请求一律不等。
+func (c *ChatApp) startTurn(ctx context.Context, history []llm.Message, opts agent.RunOpts) {
+	if c.mcp == nil || !c.firstTurn {
+		c.turn = c.agent.Run(ctx, history, opts)
+		return
+	}
+	c.firstTurn = false
+	c.setStatus("等待 MCP 连接…")
+	out := make(chan agent.Event, 64)
+	c.turn = out
+	ready := c.mcp.Ready()
+	go func() {
+		_ = ready(ctx)
+		ch := c.agent.Run(ctx, history, opts)
+		for ev := range ch {
+			select {
+			case out <- ev:
+			case <-ctx.Done(): // 界面已脱离:把 agent 的事件消费完,让它正常收尾
+				for range ch {
+				}
+				close(out)
+				return
+			}
+		}
+		close(out)
+	}()
 }
 
 func (c *ChatApp) command(cmd string) {
@@ -345,7 +390,9 @@ func (c *ChatApp) command(cmd string) {
 	case "/exit":
 		c.app.Stop()
 	default:
-		if fields := strings.Fields(cmd); fields[0] == "/mode" {
+		fields := strings.Fields(cmd)
+		switch fields[0] {
+		case "/mode":
 			if len(fields) == 2 {
 				if m, ok := perm.ParseMode(fields[1]); ok {
 					prev := c.mode
@@ -358,9 +405,20 @@ func (c *ChatApp) command(cmd string) {
 				}
 			}
 			c.setStatus("用法: /mode plan|default|strict|yolo")
-			return
+		case "/mcp":
+			switch {
+			case len(cmd) == len("/mcp"):
+				c.notice(c.mcpReport())
+			case len(fields) == 3 && fields[1] == "login":
+				c.mcpLogin(fields[2])
+			case len(fields) == 3 && fields[1] == "logout":
+				c.mcpLogout(fields[2])
+			default:
+				c.setStatus("用法: /mcp 查看;或 /mcp login|logout <server>")
+			}
+		default:
+			c.setStatus(fmt.Sprintf("未知命令 %s(可用:/new /plan /build /mode /trust /mcp /exit)", cmd))
 		}
-		c.setStatus(fmt.Sprintf("未知命令 %s(可用:/new /plan /build /mode /trust /exit)", cmd))
 	}
 }
 
@@ -490,6 +548,10 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 		// 口径:InputTokens 已含缓存命中与写入;缓存数不再叠加,单独展示
 		base := fmt.Sprintf("就绪 · 累计 ↑%d(缓存读 %d/写 %d) ↓%d token · 上轮 %dms",
 			c.totals.InputTokens, c.totals.CachedTokens, c.totals.CacheWriteTokens, c.totals.OutputTokens, ev.Usage.ElapsedMS)
+		if c.mcpHint != "" {
+			base += " · " + c.mcpHint
+			c.mcpHint = ""
+		}
 		switch ev.End {
 		case agent.EndCapped:
 			c.setStatus("已触顶收尾 · " + base)
@@ -592,10 +654,22 @@ func (c *ChatApp) Run() error {
 			nextDeltaFrame = time.Now().Add(time.Second / 30)
 		}
 	}
+	var mcpUpdates <-chan struct{}
+	if c.mcp != nil {
+		mcpUpdates = c.mcp.Updates()
+	}
 	for {
 		select {
 		case <-app.StopCh():
 			return nil
+		case <-mcpUpdates:
+			c.onMcpUpdate()
+			c.drainNotices()
+			app.Render()
+		case r := <-c.loginDone:
+			c.drainNotices() // 授权链接先于结果通知显示
+			c.onLoginDone(r.name, r.err)
+			app.Render()
 		case ev := <-app.Events():
 			if key, ok := ev.(tui.KeyEvent); ok && c.turn != nil && len(c.approvalQ) > 0 &&
 				strings.TrimSpace(c.editor.Text()) == "" {

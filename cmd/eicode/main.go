@@ -1,8 +1,9 @@
-// eicode 启动入口:装配 config → logx → provider → tools → agent → session → TUI。
+// eicode 启动入口:装配 config → logx → provider → tools → mcp → agent → session → TUI。
 // 依赖方向铁律见 architecture.md:TUI 不依赖具体适配器,由这里按 config 装配。
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"eicode/internal/llm/openaichat"
 	"eicode/internal/llm/openairesponses"
 	"eicode/internal/logx"
+	"eicode/internal/mcp"
 	"eicode/internal/perm"
 	"eicode/internal/store"
 	"eicode/internal/tool"
@@ -47,7 +49,8 @@ func main() {
 		// 降级:日志不可用不阻断,提示一次
 		fmt.Fprintf(os.Stderr, "警告: %v(已降级为静默日志)\n", err)
 	}
-	logx.Usage().Info("启动", "version", store.Version, "provider", cfg.Provider, "model", cfg.Model)
+	logx.Usage().Info("启动", "version", store.Version, "provider", cfg.Provider, "model", cfg.Model,
+		"mcp_servers", len(cfg.MCP.Servers))
 
 	provider := buildProvider(cfg)
 	cwd, err := os.Getwd()
@@ -58,6 +61,12 @@ func main() {
 	if err != nil {
 		die(err)
 	}
+	// MCP server 在后台异步连接;凭据存 ~/.eicode/mcp-auth.json。退出时先关子进程与会话。
+	mcpMgr := mcp.New(mcp.SpecsFromConfig(cfg), mcp.Options{
+		Cwd: cwd, ClientVersion: store.Version, TokenFile: filepath.Join(root, "mcp-auth.json"),
+	})
+	mcpMgr.Start()
+	defer mcpMgr.Close()
 	engine := buildPermEngine(cwd)
 	ag := agent.New(provider, tools, engine)
 	session, err := store.Open(cwd, provider.Name(), cfg.Model)
@@ -77,6 +86,7 @@ func main() {
 	}
 
 	app := tui.New(ag, session, engine, cfg.MaxModelCalls)
+	app.SetMCP(mcpAdapter{mcpMgr})
 	app.LoadHistory()
 	if err := app.Run(); err != nil {
 		die(err)
@@ -119,6 +129,43 @@ func buildProvider(cfg *config.Config) llm.Provider {
 	default:
 		return openaichat.New(cfg)
 	}
+}
+
+// mcpAdapter 把 mcp.Manager 适配成 TUI 的 MCPController(TUI 不依赖 mcp 包)。
+type mcpAdapter struct{ m *mcp.Manager }
+
+func (a mcpAdapter) Statuses() []tui.MCPStatus {
+	src := a.m.Statuses()
+	out := make([]tui.MCPStatus, 0, len(src))
+	for _, st := range src {
+		exposure := st.Exposure
+		if exposure == "" {
+			exposure = config.ExposureCodemode
+		}
+		out = append(out, tui.MCPStatus{Name: st.Name, State: mcpState(st.State), Exposure: exposure, Tools: st.Tools, Err: st.Err})
+	}
+	return out
+}
+
+func (a mcpAdapter) Updates() <-chan struct{}           { return a.m.Updates() }
+func (a mcpAdapter) Ready() func(context.Context) error { return a.m.Ready() }
+func (a mcpAdapter) Login(ctx context.Context, name string, showURL func(string)) error {
+	return a.m.Login(ctx, name, showURL)
+}
+func (a mcpAdapter) Logout(name string) error { return a.m.Logout(name) }
+
+func mcpState(s mcp.State) tui.MCPState {
+	switch s {
+	case mcp.StateReady:
+		return tui.MCPReady
+	case mcp.StateNeedLogin:
+		return tui.MCPNeedLogin
+	case mcp.StateFailed:
+		return tui.MCPFailed
+	case mcp.StateDisabled:
+		return tui.MCPDisabled
+	}
+	return tui.MCPConnecting
 }
 
 func die(err error) {
