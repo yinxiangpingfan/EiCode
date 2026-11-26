@@ -80,6 +80,7 @@ mcp:
 ## 数据落盘(均在 `~/.eicode/`)
 
 - `projects/<项目路径编码>/session-*.jsonl` — 会话记录,按项目分组,每轮含 usage(model、tokens、耗时);会话文件即使用记录
+- `projects/<项目路径编码>/tool-results/` — 超过 50 KB 的工具结果把完整输出存在这里,回灌保留头尾并给出路径(模型可用 read 分页续读,TUI 展开工具行可看完整内容);只读工具可访问该目录,写工具不可
 - `logs/eicode.log` — 使用日志;`logs/dev.log` — 开发日志(HTTP/SSE 细节,级别可调)
 
 ## 开发

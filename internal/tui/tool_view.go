@@ -15,6 +15,7 @@ type toolView struct {
 	Name, Summary, Args, Result string
 	Script                      string           // codemode 的脚本源码
 	Calls                       []llm.NestedCall // codemode 内部的嵌套调用
+	Spill                       string           // 超限结果的完整输出落盘路径
 	Diff, Path                  string
 	WritePreview                *string
 	ElapsedMS                   int64

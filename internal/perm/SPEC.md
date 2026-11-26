@@ -83,6 +83,8 @@ depends-on: [eicode-tool, eicode-prompts]
 - 越界 = 终局拒绝,文案带加白方式提示,不弹审批;「始终允许」不用于路径(跨目录走配置)。
 - glob 取首个通配符前的静态基目录;grep 无 path 视为 cwd。bash 不做路径检查
   (主体是命令文本),由档位询问与危险集兜底。
+- 只读根(`Engine.AddReadOnlyRoot`):只对 read/glob/grep 开放的目录,写工具仍按越界拒绝;
+  用于工具结果落盘目录,规则重载后保留。
 
 ## 审批契约(与 agent/TUI 的接口)
 

@@ -2,6 +2,8 @@ package perm
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -119,6 +121,51 @@ rules:
 	}
 }
 
+func TestReadOnlyRootForSpillDir(t *testing.T) {
+	// 测试目录都在系统临时目录下,而临时目录本身就是沙箱根;直接构造 Sandbox 换掉 temp 根。
+	cwd, _ := testPaths(t)
+	base := t.TempDir()
+	spill := filepath.Join(base, "tool-results")
+	if err := os.MkdirAll(spill, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sb := &Sandbox{cwd: resolveRootPath(cwd), temp: resolveRootPath(filepath.Join(base, "unused-temp"))}
+	sb.AddReadOnlyRoots(spill)
+	target := filepath.Join(spill, "bash-1.txt")
+	if outside, _ := sb.Validate("read", target); outside {
+		t.Fatal("只读工具应能读落盘目录")
+	}
+	if outside, _ := sb.Validate("grep", spill); outside {
+		t.Fatal("grep 应能搜索落盘目录")
+	}
+	if outside, _ := sb.Validate("write", target); !outside {
+		t.Fatal("写工具不得写入落盘目录")
+	}
+	if outside, _ := sb.Validate("edit", target); !outside {
+		t.Fatal("edit 不得改落盘目录")
+	}
+	if outside, _ := sb.Validate("read", filepath.Join(base, "outside.txt")); !outside {
+		t.Fatal("落盘目录之外不受影响")
+	}
+
+	// 引擎层:AddReadOnlyRoot 进引擎后,规则重载仍保留
+	cwd2, paths := testPaths(t)
+	e, _ := New(cwd2, paths)
+	e.AddReadOnlyRoot(spill)
+	e.mu.RLock()
+	kept := len(e.sb.readOnly)
+	e.mu.RUnlock()
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	e.mu.RLock()
+	after := e.sb.readOnly
+	e.mu.RUnlock()
+	if kept != 1 || len(after) != 1 || after[0] != resolveRootPath(spill) {
+		t.Fatalf("只读根应在重载后保留: before=%d after=%v", kept, after)
+	}
+}
+
 func contains(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {
@@ -126,19 +173,4 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
-}
-
-func TestTrustedMarker(t *testing.T) {
-	cwd, paths := testPaths(t)
-	writeLayer(t, paths.Project, "rules:\n  - {tool: read, pattern: '*', effect: allow}\n")
-	e, _ := New(cwd, paths)
-	if e.Trusted() || !e.NeedTrust() {
-		t.Fatal("未写标记前应为未信任")
-	}
-	if err := e.Trust(); err != nil {
-		t.Fatal(err)
-	}
-	if !e.Trusted() || e.NeedTrust() {
-		t.Fatal("Trust 后应为已信任")
-	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"unicode"
@@ -299,11 +300,23 @@ func (tr *transcript) renderEntry(v msgView, width int) []chatRow {
 				}
 			}
 			if t.Done {
-				line("  结果", style.Bold(), noAction)
-				output := t.Result
+				output, label := t.Result, "结果"
 				if output == "" {
 					output = "(空)"
 				}
+				if t.Spill != "" {
+					// 落盘的大结果:展开时读文件(最多 256 KiB);文件已不在就显示截断内容并注明
+					if full, err := os.ReadFile(t.Spill); err == nil {
+						output = string(full)
+						if len(output) > maxSpillView {
+							output = output[:maxSpillView] + "\n…(仅显示前 256 KiB,完整内容见文件)"
+						}
+						label = "结果(完整输出已存:" + t.Spill + ")"
+					} else {
+						label = "结果(完整输出的文件已不在:" + t.Spill + ")"
+					}
+				}
+				line("  "+label, style.Bold(), noAction)
 				rows = appendPlain(rows, limitDetail(output, 64<<10), "  ", width, style)
 			}
 		}
@@ -375,6 +388,9 @@ func appendNestedCall(rows []chatRow, c llm.NestedCall, width int) []chatRow {
 	}
 	return rows
 }
+
+// maxSpillView 展开落盘结果时最多显示的字节数。
+const maxSpillView = 256 << 10
 
 func displayText(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")

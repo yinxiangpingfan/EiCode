@@ -189,7 +189,7 @@ func (c *ChatApp) LoadHistory() {
 						t = &toolView{Name: r.Name}
 						c.chat.append(msgView{Tool: t})
 					}
-					t.Result, t.Diff, t.Calls = r.Content, r.Diff, r.Calls
+					t.Result, t.Diff, t.Calls, t.Spill = r.Content, r.Diff, r.Calls, r.Spill
 					t.PermRuleID, t.PermReason = r.PermRuleID, r.PermReason
 					if len(t.Calls) > 0 {
 						t.Summary = fmt.Sprintf("调用 %d 个工具", len(t.Calls))
@@ -505,7 +505,7 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 	case agent.EventToolEnd:
 		if i, ok := c.pending[ev.ToolID]; ok {
 			t := c.chat.entries[i].Tool
-			t.Result, t.Diff, t.Calls = ev.ToolOutput, ev.ToolDiff, ev.ToolCalls
+			t.Result, t.Diff, t.Calls, t.Spill = ev.ToolOutput, ev.ToolDiff, ev.ToolCalls, ev.Spill
 			if ev.ToolScript != "" {
 				t.Script = ev.ToolScript
 			}

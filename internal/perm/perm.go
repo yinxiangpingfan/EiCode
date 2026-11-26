@@ -110,10 +110,11 @@ type Paths struct {
 type Engine struct {
 	cwd string
 
-	mu       sync.RWMutex
-	layers   *Layers
-	sb       *Sandbox
-	toolMeta func(name string) (ToolMeta, bool) // 可注入的元信息查询;nil = 只有内置工具
+	mu            sync.RWMutex
+	layers        *Layers
+	sb            *Sandbox
+	readOnlyRoots []string                           // 重载规则后仍保留(applyLayers 重新套用)
+	toolMeta      func(name string) (ToolMeta, bool) // 可注入的元信息查询;nil = 只有内置工具
 }
 
 // New 构造引擎:加载三层规则(项目内两层受信任门槛约束)并建立沙箱根。
@@ -131,6 +132,16 @@ func (e *Engine) applyLayers(l *Layers) {
 	extra := l.SandboxRoots(e.cwd)
 	e.layers = l
 	e.sb = NewSandbox(e.cwd, extra)
+	e.sb.AddReadOnlyRoots(e.readOnlyRoots...)
+}
+
+// AddReadOnlyRoot 给只读工具(read/glob/grep)增加一个可访问的目录(写工具仍受沙箱约束);
+// 规则重载后保留。用于工具结果的落盘目录。
+func (e *Engine) AddReadOnlyRoot(path string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.readOnlyRoots = append(e.readOnlyRoots, path)
+	e.sb.AddReadOnlyRoots(path)
 }
 
 // Reload 重新加载三层规则(写入「始终允许」后调用)。

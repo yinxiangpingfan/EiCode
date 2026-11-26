@@ -69,6 +69,7 @@ type blockJSON struct {
 	PermRuleID string           `json:"perm_rule,omitempty"`   // 决策证据:生效判定 id
 	PermReason string           `json:"perm_reason,omitempty"` // 决策证据:判定原因(仅拒绝/询问时有)
 	Calls      []llm.NestedCall `json:"calls,omitempty"`       // 复合工具内部的嵌套调用(codemode)
+	Spill      string           `json:"spill,omitempty"`       // 超限结果的完整输出落盘路径
 }
 
 func toMsgJSON(m llm.Message) msgJSON {
@@ -112,6 +113,7 @@ func toBlockJSON(b llm.Block) blockJSON {
 			j.PermRuleID = b.ToolResult.PermRuleID
 			j.PermReason = b.ToolResult.PermReason
 			j.Calls = b.ToolResult.Calls
+			j.Spill = b.ToolResult.Spill
 		}
 	}
 	return j
@@ -127,7 +129,7 @@ func fromBlockJSON(j blockJSON) llm.Block {
 		b.ToolUse = &llm.ToolUse{ID: j.ToolID, Name: j.ToolName, Input: j.ToolInput}
 	case "tool_result":
 		b.Kind = llm.BlockToolResult
-		b.ToolResult = &llm.ToolResult{ToolID: j.ToolID, Name: j.ToolName, Content: j.Content, IsError: j.IsError, Diff: j.Diff, PermRuleID: j.PermRuleID, PermReason: j.PermReason, Calls: j.Calls}
+		b.ToolResult = &llm.ToolResult{ToolID: j.ToolID, Name: j.ToolName, Content: j.Content, IsError: j.IsError, Diff: j.Diff, PermRuleID: j.PermRuleID, PermReason: j.PermReason, Calls: j.Calls, Spill: j.Spill}
 	default:
 		b.Kind = llm.BlockText
 	}

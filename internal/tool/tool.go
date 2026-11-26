@@ -7,10 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"eicode/internal/llm"
 	"eicode/internal/prompts"
@@ -48,15 +50,17 @@ type Output struct {
 type Result struct {
 	Output
 	IsError bool
+	Spill   string // 超限结果的完整输出已落盘时的文件路径(空 = 未落盘)
 }
 
 // Registry 工具注册层:统一注册、查询、转 API 工具列表、执行。
 type Registry struct {
 	cwd string
 
-	mu    sync.RWMutex
-	tools map[string]Tool
-	order []string
+	mu       sync.RWMutex
+	tools    map[string]Tool
+	order    []string
+	spillDir string // 超限结果的落盘目录(空 = 只截断不落盘)
 }
 
 // NewRegistry 创建注册层;cwd 为会话项目目录(相对路径与 bash 的基准)。
@@ -66,6 +70,21 @@ func NewRegistry(cwd string) *Registry {
 
 // Cwd 返回项目目录。
 func (r *Registry) Cwd() string { return r.cwd }
+
+// SetSpillDir 设置超限结果的落盘目录(cmd 用 ~/.eicode/projects/<项目>/tool-results/,
+// 并登记为沙箱的只读根);传空关闭落盘。
+func (r *Registry) SetSpillDir(dir string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.spillDir = dir
+}
+
+// SpillDir 当前落盘目录。
+func (r *Registry) SpillDir() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.spillDir
+}
 
 // Register 注册工具;重名报错。
 func (r *Registry) Register(t Tool) error {
@@ -162,8 +181,9 @@ func (r *Registry) Execute(ctx context.Context, name string, args json.RawMessag
 	if err != nil {
 		return errorResult(err.Error())
 	}
-	out.Content = truncateResult(out.Content)
-	return Result{Output: out, IsError: out.Interrupted}
+	var spill string
+	out.Content, spill = r.limitResult(name, out.Content)
+	return Result{Output: out, IsError: out.Interrupted, Spill: spill}
 }
 
 func errorResult(message string) Result {
@@ -187,17 +207,50 @@ func isJSONObject(args json.RawMessage) bool {
 	return args != nil && json.Unmarshal(args, &m) == nil
 }
 
-// truncateResult 工具结果超长截断:头尾保留,中间省略标记。
+// limitResult 工具结果超长时处理:配置了落盘目录就把完整输出写进文件,头尾保留并在中间
+// 给出路径与续读提示(模型按需用 read 分页读);否则只保留头尾。写盘失败退回纯截断。
+func (r *Registry) limitResult(toolName, s string) (content, spill string) {
+	const head, tail = 32 << 10, 16 << 10
+	if len(s) <= MaxResultBytes {
+		return s, ""
+	}
+	omitted, total := len(s)-head-tail, len(s)
+	if dir := r.SpillDir(); dir != "" {
+		if path, err := writeSpill(dir, toolName, s); err == nil {
+			return s[:head] + fmt.Sprintf(prompts.ToolResultSpilled, omitted, total, path) + s[len(s)-tail:], path
+		}
+	}
+	return s[:head] + fmt.Sprintf(prompts.ToolResultTruncated, omitted, total) + s[len(s)-tail:], ""
+}
+
+// writeSpill 把完整输出写到 <dir>/<tool>-<纳秒时间戳>.txt(0600);目录不存在则创建。
+func writeSpill(dir, toolName, content string) (string, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	safe := IdentifierOf(toolName)
+	path := filepath.Join(dir, fmt.Sprintf("%s-%d.txt", safe, time.Now().UnixNano()))
+	return path, os.WriteFile(path, []byte(content), 0o600)
+}
+
+// IdentifierOf 工具名里非 [A-Za-z0-9_-] 的字符换成 _(用于文件名)。
+func IdentifierOf(name string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
+			return r
+		}
+		return '_'
+	}, name)
+}
+
+// truncateResult 兜底截断:头尾保留,中间省略标记(不落盘的调用点使用)。
 func truncateResult(s string) string {
-	const head = 32 << 10
-	const tail = 16 << 10
+	const head, tail = 32 << 10, 16 << 10
 	if len(s) <= MaxResultBytes {
 		return s
 	}
-	return s[:head] +
-		fmt.Sprintf(prompts.ToolResultTruncated,
-			len(s)-head-tail, len(s)) +
-		s[len(s)-tail:]
+	return s[:head] + fmt.Sprintf(prompts.ToolResultTruncated, len(s)-head-tail, len(s)) + s[len(s)-tail:]
 }
 
 // truncateTail 通用截断(尾部省略)。

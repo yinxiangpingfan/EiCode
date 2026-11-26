@@ -284,3 +284,30 @@ func TestPermEvidenceRoundTrip(t *testing.T) {
 		t.Fatalf("决策证据应往返保留: %+v", got)
 	}
 }
+
+func TestToolResultSpillRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	s, err := create(dir, dir, "p", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &llm.ToolResult{ToolID: "1", Name: "bash", Content: "head…tail", Spill: "/x/tool-results/bash-1.txt"}
+	if err := s.AppendTurn(Turn{TS: time.Now(), User: "u", Messages: []llm.Message{
+		{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockToolUse, ToolUse: &llm.ToolUse{ID: "1", Name: "bash", Input: json.RawMessage(`{}`)}}}},
+		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockToolResult, ToolResult: tr}}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	loaded := loadLatest(dir, dir, "p", "m")
+	var got string
+	for _, m := range loaded.History {
+		for _, b := range m.Blocks {
+			if b.ToolResult != nil {
+				got = b.ToolResult.Spill
+			}
+		}
+	}
+	if got != tr.Spill {
+		t.Fatalf("落盘路径应随会话往返: %q", got)
+	}
+}

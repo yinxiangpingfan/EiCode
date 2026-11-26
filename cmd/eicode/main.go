@@ -62,7 +62,14 @@ func main() {
 	if err != nil {
 		die(err)
 	}
+	// 超限的工具结果落盘到项目数据目录,并让只读工具能读它(模型按需分页续读)。
+	if projDir, err := store.ProjectDir(cwd); err == nil {
+		tools.SetSpillDir(filepath.Join(projDir, "tool-results"))
+	}
 	engine := buildPermEngine(cwd)
+	if engine != nil && tools.SpillDir() != "" {
+		engine.AddReadOnlyRoot(tools.SpillDir())
+	}
 	// MCP server 在后台异步连接;凭据存 ~/.eicode/mcp-auth.json。退出时先关子进程与会话。
 	// 项目级 <项目>/.eicode/mcp.yaml 只在项目已信任时参与(同名整项覆盖用户级);
 	// 未信任时留待 /trust 后再加载。

@@ -45,6 +45,8 @@ type ToolResult struct {
 	PermReason string `json:"-"`
 	// 嵌套调用记录(codemode 等复合工具内部调用其它工具):仅持久化与展示,不参与协议编码。
 	Calls []NestedCall `json:"-"`
+	// 超限结果的完整输出落盘路径:仅持久化与展示,不参与协议编码(路径已写在 Content 里)。
+	Spill string `json:"-"`
 }
 
 // NestedCall 复合工具内部的一次工具调用(展示与持久化用)。

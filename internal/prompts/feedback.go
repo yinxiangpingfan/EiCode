@@ -9,7 +9,9 @@ const (
 	ToolRequireObject   = "Tool %q arguments must be a JSON object, got: %s"
 	ToolInvalidArgs     = "%s: invalid arguments (%v) — check the parameter types against the tool schema"
 	ToolResultTruncated = "\n…[truncated %d bytes; head and tail kept, %d bytes total]…\n"
-	ExcerptEllipsis     = "…"
+	// ToolResultSpilled 超限结果的完整输出已落盘:省略字节数、总字节数、文件路径。
+	ToolResultSpilled = "\n…[%d bytes omitted; the full output (%d bytes) is saved to %s — use the read tool with offset/limit if you need more]…\n"
+	ExcerptEllipsis   = "…"
 
 	ReadEmptyPath     = "read: path must not be empty"
 	ReadInvalidOffset = "read: offset must be >= 1 (1-based line numbers)"

@@ -12,9 +12,23 @@ import (
 
 // Sandbox 工作区边界(只读,构造时解析完毕)。
 type Sandbox struct {
-	cwd   string // 会话项目目录(已 resolveSymlinks)
-	temp  string // 系统临时目录(已 resolveSymlinks)
-	extra []string
+	cwd      string // 会话项目目录(已 resolveSymlinks)
+	temp     string // 系统临时目录(已 resolveSymlinks)
+	extra    []string
+	readOnly []string // 只对只读工具(read/glob/grep)开放的根(如工具结果落盘目录)
+}
+
+// readOnlyFileTools 受只读根放行的工具:只读探索类,不含 write/edit。
+var readOnlyFileTools = map[string]bool{"read": true, "glob": true, "grep": true}
+
+// AddReadOnlyRoots 增加只读工具可访问的根(全部经符号链接解析)。
+func (s *Sandbox) AddReadOnlyRoots(paths ...string) {
+	for _, p := range paths {
+		if v := resolveRootPath(p); v != "" {
+			s.readOnly = append(s.readOnly, v)
+		}
+	}
+	sort.Strings(s.readOnly)
 }
 
 // NewSandbox 建立边界。extra 中相对路径以 cwd 为基准;全部经符号链接解析。
@@ -83,11 +97,16 @@ func (s *Sandbox) Validate(toolName, requested string) (bool, string) {
 		abs = filepath.Clean(abs)
 	}
 	real := resolveTarget(abs)
-	return !s.within(real), real
+	if s.within(real) || (readOnlyFileTools[toolName] && s.withinRoot(s.readOnly, real)) {
+		return false, ""
+	}
+	return true, real
 }
 
-func (s *Sandbox) within(real string) bool {
-	for _, root := range s.roots() {
+func (s *Sandbox) within(real string) bool { return s.withinRoot(s.roots(), real) }
+
+func (s *Sandbox) withinRoot(roots []string, real string) bool {
+	for _, root := range roots {
 		if real == root || strings.HasPrefix(real, root+string(filepath.Separator)) {
 			return true
 		}
