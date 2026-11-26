@@ -3,6 +3,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	neturl "net/url"
 	"os"
@@ -196,6 +197,44 @@ func (c *Config) validate() error {
 		}
 	}
 	return nil
+}
+
+// LoadMCPServers 读取项目级 mcp.yaml(<项目>/.eicode/mcp.yaml,同样的 mcp.servers 结构):
+// ${VAR} 展开与逐项校验;文件不存在返回 (nil, nil)。是否读取由调用方按项目信任决定。
+func LoadMCPServers(path string) (*MCP, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取 MCP 配置失败 %s: %w", path, err)
+	}
+	var cfg Config
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return nil, fmt.Errorf("解析 MCP 配置失败 %s: %w", path, err)
+	}
+	m := &cfg.MCP
+	if err := expandMCPEnv(m); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	for _, name := range m.ServerNames() {
+		if err := m.Servers[name].validate(name); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+	}
+	return m, nil
+}
+
+// MergeMCP 合并两层声明:同名时 project 整项覆盖 user(不做字段合并),返回新映射。
+func MergeMCP(user, project *MCP) *MCP {
+	out := &MCP{Servers: map[string]*MCPServer{}}
+	for name, s := range user.Servers {
+		out.Servers[name] = s
+	}
+	for name, s := range project.Servers {
+		out.Servers[name] = s
+	}
+	return out
 }
 
 // ServerNames 按 ASCII 序返回全部 server 名(确定顺序)。

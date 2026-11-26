@@ -6,8 +6,10 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,15 +75,17 @@ type Event struct {
 
 	ToolID        string // ToolStart/ToolEnd
 	ToolName      string
-	ArgsSummary   string // ToolStart:参数摘要
-	ToolArgs      string // ToolStart: complete arguments for the detail view
-	ResultSummary string // ToolEnd:结果摘要
-	ToolOutput    string // ToolEnd: multiline result as returned by the registry
-	ToolDiff      string // ToolEnd: optional local edit diff
-	IsError       bool   // ToolEnd:是否工具错误
-	ElapsedMS     int64  // ToolEnd
-	PermRuleID    string // ToolEnd/ApprovalAsk:生效判定(决策证据)
-	PermReason    string // ToolEnd/ApprovalAsk:判定原因
+	ArgsSummary   string           // ToolStart:参数摘要
+	ToolArgs      string           // ToolStart: complete arguments for the detail view
+	ResultSummary string           // ToolEnd:结果摘要
+	ToolOutput    string           // ToolEnd: multiline result as returned by the registry
+	ToolDiff      string           // ToolEnd: optional local edit diff
+	ToolScript    string           // ToolEnd:codemode 的脚本源码
+	ToolCalls     []llm.NestedCall // ToolEnd:codemode 内部的嵌套调用(按发生顺序)
+	IsError       bool             // ToolEnd:是否工具错误
+	ElapsedMS     int64            // ToolEnd
+	PermRuleID    string           // ToolEnd/ApprovalAsk:生效判定(决策证据)
+	PermReason    string           // ToolEnd/ApprovalAsk:判定原因
 
 	ApprovalID      string       // ApprovalAsk/ApprovalDone
 	ApprovalSummary string       // ApprovalAsk:主体摘要(命令/路径)
@@ -118,16 +122,112 @@ type approvalEnquiry struct {
 	ch      chan approvalReply
 }
 
+// ToolExecutor 执行一个不在 Registry 里的远端工具(codemode 脚本里的嵌套调用):
+// 返回文本结果;err 表示未能执行(传输/协议错误),工具自报的错误用 Result.IsError。
+type ToolExecutor func(ctx context.Context, name string, args json.RawMessage) (tool.Result, error)
+
+// MCPServer 摘要来源里的一行:命名空间(mcp__<server>)与一句话简介。
+type MCPServer = prompts.MCPServer
+
+// MCPSource 已就绪的 codemode server(每次需要时现取;由 cmd 用 mcp.Manager 适配)。
+type MCPSource interface {
+	Servers() []MCPServer
+}
+
 // Agent ReAct 循环执行器。
 type Agent struct {
 	provider llm.Provider
 	tools    *tool.Registry
 	perm     *perm.Engine
 	git      *gitWatcher
+	exec     ToolExecutor // 嵌套调用的执行入口(nil = 不支持,脚本内调用会被拒绝)
+	mcp      MCPSource    // MCP server 摘要来源(nil = 没有 MCP)
 
+	mcpMu       sync.Mutex
+	mcpBuilt    bool              // 本次会话的系统提示词段已生成
+	mcpSection  string            // <mcp_servers> 段(会话内恒定)
+	mcpKnown    map[string]string // 已告知模型的 server → 简介
 	approvalsMu sync.Mutex
 	approvals   map[string]*approvalEnquiry
 	approvalSeq atomic.Int64
+	logsMu      sync.Mutex
+	logs        map[string]*nestedLog // 工具调用 ID → 嵌套调用记录
+}
+
+// EnableToolExecutor 注入嵌套调用执行入口(codemode 脚本里的 tools.<name>())。
+func (a *Agent) EnableToolExecutor(exec ToolExecutor) { a.exec = exec }
+
+// SetMCPSource 注入 MCP server 摘要来源:会话首个请求前生成系统提示词段,
+// 之后变化时经补充消息告知模型。
+func (a *Agent) SetMCPSource(src MCPSource) {
+	a.mcpMu.Lock()
+	a.mcp = src
+	a.mcpBuilt = false
+	a.mcpMu.Unlock()
+}
+
+// NewSession 新会话:系统提示词里的 server 段在下一个请求前按当前状态重新生成。
+func (a *Agent) NewSession() {
+	a.mcpMu.Lock()
+	a.mcpBuilt, a.mcpSection, a.mcpKnown = false, "", nil
+	a.mcpMu.Unlock()
+}
+
+// systemPrompt 稳定系统提示词 + 会话级 <mcp_servers> 段(首个请求前生成一次,会话内恒定)。
+func (a *Agent) systemPrompt() string {
+	a.mcpMu.Lock()
+	defer a.mcpMu.Unlock()
+	if !a.mcpBuilt {
+		var servers []MCPServer
+		if a.mcp != nil {
+			servers = a.mcp.Servers()
+		}
+		a.mcpSection = prompts.McpServersSection(servers)
+		a.mcpKnown = map[string]string{}
+		for _, s := range servers {
+			a.mcpKnown[s.Name] = s.Summary
+		}
+		a.mcpBuilt = true
+	}
+	return prompts.System() + a.mcpSection
+}
+
+// mcpNotice 对比当前 server 集合与已告知的内容:新增/简介变化的记为新增,消失的记为移除;
+// 无变化返回空串。
+func (a *Agent) mcpNotice() string {
+	if a.mcp == nil {
+		return ""
+	}
+	a.mcpMu.Lock()
+	defer a.mcpMu.Unlock()
+	current := map[string]string{}
+	for _, s := range a.mcp.Servers() {
+		current[s.Name] = s.Summary
+	}
+	var added, removed []string
+	for name, summary := range current {
+		if known, ok := a.mcpKnown[name]; !ok || known != summary {
+			added = append(added, name)
+		}
+	}
+	for name := range a.mcpKnown {
+		if _, ok := current[name]; !ok {
+			removed = append(removed, name)
+		}
+	}
+	if len(added) == 0 && len(removed) == 0 {
+		return ""
+	}
+	sort.Strings(added)
+	sort.Strings(removed)
+	text := prompts.NoticeMcpServersChanged(added, removed)
+	for _, n := range added {
+		a.mcpKnown[n] = current[n]
+	}
+	for _, n := range removed {
+		delete(a.mcpKnown, n)
+	}
+	return text
 }
 
 // New 构造 agent;provider、tools 与权限引擎由 cmd 层装配。
@@ -199,7 +299,7 @@ func (a *Agent) Run(ctx context.Context, history []llm.Message, opts RunOpts) <-
 	a.git.setEnabled(opts.GitWatch)
 	ch := make(chan Event, 64)
 	r := &runner{a: a, ch: ch, mode: opts.Mode, budget: opts.MaxModelCalls,
-		planTurns: opts.PlanTurns, cacheKey: opts.CacheKey, sys: prompts.System()}
+		planTurns: opts.PlanTurns, cacheKey: opts.CacheKey, sys: a.systemPrompt()}
 	go func() {
 		defer close(ch)
 		r.loop(ctx, append([]llm.Message(nil), history...))
@@ -434,31 +534,57 @@ func (r *runner) batches(uses []llm.ToolUse) [][]int {
 // execOne 执行单个工具调用:先过权限引擎(拒绝回灌/询问挂起/放行执行),
 // 发 ToolStart/ToolEnd 事件(带决策证据),返回 ToolResult 块。
 func (r *runner) execOne(ctx context.Context, u llm.ToolUse) llm.Block {
+	argsSummary, script := summarizeToolArgs(u.Name, u.Input)
 	r.send(Event{
 		Kind: EventToolStart, ToolID: u.ID, ToolName: u.Name,
-		ArgsSummary: summarizeArgs(u.Input), ToolArgs: string(u.Input),
+		ArgsSummary: argsSummary, ToolArgs: string(u.Input),
 	})
 	start := time.Now()
 	res, evRuleID, evReason := r.executeWithPerm(ctx, u)
 	elapsed := time.Since(start).Milliseconds()
+	calls := r.takeCalls(u.ID)
 	logx.Dev().Info("tool", "name", u.Name, "id", u.ID, "ms", elapsed,
-		"is_error", res.IsError, "perm", evRuleID)
+		"is_error", res.IsError, "perm", evRuleID, "nested", len(calls))
 	r.send(Event{
 		Kind: EventToolEnd, ToolID: u.ID, ToolName: u.Name,
 		ResultSummary: summarizeResult(res.Content), ToolOutput: res.Content, ToolDiff: res.Diff,
 		IsError: res.IsError, ElapsedMS: elapsed,
-		PermRuleID: evRuleID, PermReason: evReason,
+		PermRuleID: evRuleID, PermReason: evReason, ToolScript: script, ToolCalls: calls,
 	})
 	b := resultBlock(u, res.Content, res.IsError)
 	b.ToolResult.Diff = res.Diff
 	b.ToolResult.PermRuleID = evRuleID
 	b.ToolResult.PermReason = evReason
+	b.ToolResult.Calls = calls
 	return b
+}
+
+// summarizeToolArgs 工具行的参数摘要;codemode 用脚本首行代替整段 JSON,并返回脚本源码。
+func summarizeToolArgs(name string, input json.RawMessage) (summary, script string) {
+	if name != prompts.CodemodeName {
+		return summarizeArgs(input), ""
+	}
+	var a struct {
+		Code string `json:"code"`
+	}
+	if json.Unmarshal(input, &a) != nil || a.Code == "" {
+		return summarizeArgs(input), ""
+	}
+	first := strings.TrimSpace(a.Code)
+	if i := strings.IndexByte(first, '\n'); i >= 0 {
+		first = first[:i] + " …"
+	}
+	if r := []rune(first); len(r) > 160 {
+		first = string(r[:160]) + "…"
+	}
+	return first, a.Code
 }
 
 // executeWithPerm 权限判定与执行:deny→错误回灌;ask→挂起等审批;
 // allow→执行(含 plan 档受限 bash)。返回结果与决策证据。
 func (r *runner) executeWithPerm(ctx context.Context, u llm.ToolUse) (tool.Result, string, string) {
+	// 复合工具(codemode)内部的嵌套调用经 ctx 拿到调用器:与直接调用走同一条判定与审批路径。
+	ctx = tool.WithNestedCaller(ctx, nestedCaller{r: r, log: r.callLog(u.ID)})
 	if r.a.perm == nil { // 引擎缺失(测试装配):直接执行
 		res := r.a.tools.Execute(ctx, u.Name, u.Input)
 		return res, "", ""
@@ -477,7 +603,7 @@ func (r *runner) executeWithPerm(ctx context.Context, u llm.ToolUse) (tool.Resul
 
 func (r *runner) executeAfterApproval(ctx context.Context, u llm.ToolUse, dec perm.Decision) (tool.Result, string, string) {
 	for {
-		id, rep := r.askUser(ctx, u, dec)
+		id, rep := r.askUser(ctx, u.Name, u.Input, dec)
 		switch {
 		case rep.canceled || ctx.Err() != nil:
 			r.resolveApproval(id, u.Name, "cancel")
@@ -520,7 +646,7 @@ func (r *runner) runApproved(ctx context.Context, u llm.ToolUse, planBash bool) 
 
 // askUser 挂起等待审批应答:发 ApprovalAsk,select 应答/取消;
 // 取消按「用户取消」拒绝。级联拒绝由 Agent.ReplyApproval 统一处理。
-func (r *runner) askUser(ctx context.Context, u llm.ToolUse, dec perm.Decision) (string, approvalReply) {
+func (r *runner) askUser(ctx context.Context, name string, input json.RawMessage, dec perm.Decision) (string, approvalReply) {
 	id := fmt.Sprintf("ap%04d", r.a.approvalSeq.Add(1))
 	options := dec.Options
 	if dec.Always == nil {
@@ -529,12 +655,12 @@ func (r *runner) askUser(ctx context.Context, u llm.ToolUse, dec perm.Decision) 
 	ch := r.a.registerApproval(id, options)
 	defer r.a.unregisterApproval(id)
 
-	summary, _ := perm.SubjectOf(u.Name, u.Input)
+	summary, _ := perm.SubjectOf(name, input)
 	if summary == "" {
-		summary = summarizeArgs(u.Input)
+		summary = summarizeArgs(input)
 	}
 	r.send(Event{
-		Kind: EventApprovalAsk, ApprovalID: id, ToolName: u.Name,
+		Kind: EventApprovalAsk, ApprovalID: id, ToolName: name,
 		ApprovalSummary: summary, ApprovalOptions: options,
 		PermRuleID: dec.RuleID, PermReason: dec.Reason,
 	})

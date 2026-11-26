@@ -43,6 +43,20 @@ type ToolResult struct {
 	// 决策证据(eicode 权限引擎):仅持久化与展示,不参与协议编码。
 	PermRuleID string `json:"-"`
 	PermReason string `json:"-"`
+	// 嵌套调用记录(codemode 等复合工具内部调用其它工具):仅持久化与展示,不参与协议编码。
+	Calls []NestedCall `json:"-"`
+}
+
+// NestedCall 复合工具内部的一次工具调用(展示与持久化用)。
+type NestedCall struct {
+	Name       string `json:"name"`
+	Args       string `json:"args"`
+	Result     string `json:"result"`
+	IsError    bool   `json:"is_error,omitempty"`
+	Rejected   bool   `json:"rejected,omitempty"` // 被权限或用户拒绝
+	PermRuleID string `json:"perm_rule,omitempty"`
+	PermReason string `json:"perm_reason,omitempty"`
+	ElapsedMS  int64  `json:"elapsed_ms"`
 }
 
 // Block 顺序保留的内容块。

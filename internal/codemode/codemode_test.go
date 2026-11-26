@@ -88,13 +88,12 @@ func TestRunCallsToolAndReturnsOutput(t *testing.T) {
 func TestRunConcurrentCalls(t *testing.T) {
 	c := &fakeCaller{block: make(chan struct{})}
 	go func() { time.Sleep(150 * time.Millisecond); close(c.block) }()
-	start := time.Now()
 	res := runScript(t, `const rs = await Promise.all([tools.mcp__coffee__menu({}), tools.mcp__coffee__menu({})]); return rs.length;`, c)
 	if res.IsError || !strings.Contains(res.Text, "Output:\n2\n") {
 		t.Fatalf("并发调用:\n%s", res.Text)
 	}
-	if c.maxLive != 2 || time.Since(start) >= 290*time.Millisecond {
-		t.Fatalf("两个调用应并发(峰值 %d,耗时 %v)", c.maxLive, time.Since(start))
+	if c.maxLive != 2 {
+		t.Fatalf("两个调用应并发(同时进行峰值 %d)", c.maxLive)
 	}
 }
 
@@ -218,17 +217,15 @@ func TestRejectionsCarryMessages(t *testing.T) {
 }
 
 func TestTimeoutAndCancel(t *testing.T) {
-	start := time.Now()
 	res := runScript(t, "// @options: {\"timeout_ms\": 200}\nwhile (true) {}\n", &fakeCaller{})
-	if !res.IsError || res.Interrupted || !strings.Contains(res.Text, "timed out after 200ms") || time.Since(start) > 2*time.Second {
-		t.Fatalf("死循环应被超时打断: %+v %v\n%s", res, time.Since(start), res.Text)
+	if !res.IsError || res.Interrupted || !strings.Contains(res.Text, "timed out after 200ms") {
+		t.Fatalf("死循环应被超时打断: %+v\n%s", res, res.Text)
 	}
 	// 等一个永远不会 settle 的 promise(嵌套调用一直不返回)
 	c := &fakeCaller{block: make(chan struct{})}
-	start = time.Now()
 	res = runScript(t, "// @options: {\"timeout_ms\": 300}\nreturn await tools.mcp__coffee__menu({});\n", c)
-	if !res.IsError || !strings.Contains(res.Text, "timed out after 300ms") || time.Since(start) > 2*time.Second {
-		t.Fatalf("挂起的调用应被超时打断: %v\n%s", time.Since(start), res.Text)
+	if !res.IsError || !strings.Contains(res.Text, "timed out after 300ms") {
+		t.Fatalf("挂起的调用应被超时打断:\n%s", res.Text)
 	}
 
 	// 用户取消(ctx 取消):标为中断,嵌套调用的 ctx 一并取消

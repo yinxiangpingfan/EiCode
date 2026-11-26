@@ -63,11 +63,12 @@ type blockJSON struct {
 	ToolName  string          `json:"tool_name,omitempty"`
 	ToolInput json.RawMessage `json:"tool_input,omitempty"`
 	// tool_result
-	Content    string `json:"content,omitempty"`
-	IsError    bool   `json:"is_error,omitempty"`
-	Diff       string `json:"diff,omitempty"`
-	PermRuleID string `json:"perm_rule,omitempty"`   // 决策证据:生效判定 id
-	PermReason string `json:"perm_reason,omitempty"` // 决策证据:判定原因(仅拒绝/询问时有)
+	Content    string           `json:"content,omitempty"`
+	IsError    bool             `json:"is_error,omitempty"`
+	Diff       string           `json:"diff,omitempty"`
+	PermRuleID string           `json:"perm_rule,omitempty"`   // 决策证据:生效判定 id
+	PermReason string           `json:"perm_reason,omitempty"` // 决策证据:判定原因(仅拒绝/询问时有)
+	Calls      []llm.NestedCall `json:"calls,omitempty"`       // 复合工具内部的嵌套调用(codemode)
 }
 
 func toMsgJSON(m llm.Message) msgJSON {
@@ -110,6 +111,7 @@ func toBlockJSON(b llm.Block) blockJSON {
 			j.Diff = b.ToolResult.Diff
 			j.PermRuleID = b.ToolResult.PermRuleID
 			j.PermReason = b.ToolResult.PermReason
+			j.Calls = b.ToolResult.Calls
 		}
 	}
 	return j
@@ -125,7 +127,7 @@ func fromBlockJSON(j blockJSON) llm.Block {
 		b.ToolUse = &llm.ToolUse{ID: j.ToolID, Name: j.ToolName, Input: j.ToolInput}
 	case "tool_result":
 		b.Kind = llm.BlockToolResult
-		b.ToolResult = &llm.ToolResult{ToolID: j.ToolID, Name: j.ToolName, Content: j.Content, IsError: j.IsError, Diff: j.Diff, PermRuleID: j.PermRuleID, PermReason: j.PermReason}
+		b.ToolResult = &llm.ToolResult{ToolID: j.ToolID, Name: j.ToolName, Content: j.Content, IsError: j.IsError, Diff: j.Diff, PermRuleID: j.PermRuleID, PermReason: j.PermReason, Calls: j.Calls}
 	default:
 		b.Kind = llm.BlockText
 	}

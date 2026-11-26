@@ -288,6 +288,16 @@ func (tr *transcript) renderEntry(v msgView, width int) []chatRow {
 				}
 				rows = appendPlain(rows, args, "  ", width, dim)
 			}
+			if t.Script != "" {
+				line("  脚本", dim.Bold(), noAction)
+				rows = appendPlain(rows, limitDetail(t.Script, 16<<10), "  ", width, dim)
+			}
+			if len(t.Calls) > 0 {
+				line("  调用", dim.Bold(), noAction)
+				for _, c := range t.Calls {
+					rows = appendNestedCall(rows, c, width)
+				}
+			}
 			if t.Done {
 				line("  结果", style.Bold(), noAction)
 				output := t.Result
@@ -326,6 +336,44 @@ func (tr *transcript) renderEntry(v msgView, width int) []chatRow {
 		}
 	}
 	return append(rows, chatRow{})
+}
+
+// appendNestedCall 一行嵌套调用:状态、工具名、耗时、判定证据,下一行是参数与结果首行。
+func appendNestedCall(rows []chatRow, c llm.NestedCall, width int) []chatRow {
+	dim := tui.NewStyle().Dim()
+	red := tui.NewStyle().Foreground(tui.Red)
+	status, style := "✓", dim
+	switch {
+	case c.Rejected:
+		status, style = "⊘", red
+	case c.IsError:
+		status, style = "✗", red
+	}
+	line := fmt.Sprintf("    %s %s", status, c.Name)
+	if c.ElapsedMS > 0 {
+		line += fmt.Sprintf(" %.1fs", float64(c.ElapsedMS)/1000)
+	}
+	if c.PermRuleID != "" {
+		line += "  ‹" + c.PermRuleID + "›"
+	}
+	rows = append(rows, chatRow{text: clipLine(line, width), style: style})
+	detail := strings.ReplaceAll(strings.TrimSpace(c.Args), "\n", " ")
+	if len(detail) > 80 {
+		detail = detail[:80] + "…"
+	}
+	if res := strings.TrimSpace(c.Result); res != "" {
+		if i := strings.IndexByte(res, '\n'); i >= 0 {
+			res = res[:i]
+		}
+		if len(res) > 120 {
+			res = res[:120] + "…"
+		}
+		detail += "  →  " + res
+	}
+	if detail != "" {
+		rows = appendPlain(rows, detail, "      ", width, dim)
+	}
+	return rows
 }
 
 func displayText(s string) string {

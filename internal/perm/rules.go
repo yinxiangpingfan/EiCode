@@ -229,19 +229,26 @@ func matchIn(rules []Rule, effect Effect, toolName string, args json.RawMessage)
 	if toolName == "bash" && hasSubj {
 		return matchBash(rules, effect, subj)
 	}
-	if !hasSubj {
-		return nil, false
-	}
 	for i := len(rules) - 1; i >= 0; i-- { // 层内后写覆盖先写
 		r := rules[i]
-		if r.Effect != effect || r.Tool != toolName && r.Tool != "*" {
+		if r.Effect != effect || !toolMatches(r.Tool, toolName) {
 			continue
 		}
-		if patternMatch(r.Pattern, subj, toolName) {
-			return &r, true
+		// 没有判定主体(MCP 工具的参数里没有 command/path/pattern)时只认通配 pattern:
+		// 按 server 或按工具名写的规则不依赖参数。
+		if (!hasSubj && r.Pattern != "*") || !patternMatch(r.Pattern, subj, toolName) {
+			continue
 		}
+		return &r, true
 	}
 	return nil, false
+}
+
+// toolMatches 规则的工具字段是否覆盖本次工具:精确名、"*" 全部,或尾部 * 的前缀通配
+// (如 mcp__grafana__* 覆盖该 server 的全部工具)。
+func toolMatches(ruleTool, toolName string) bool {
+	return ruleTool == "*" || ruleTool == toolName ||
+		(strings.HasSuffix(ruleTool, "*") && strings.HasPrefix(toolName, strings.TrimSuffix(ruleTool, "*")))
 }
 
 // matchBash bash 规则:deny/ask 命中任一子命令即中;allow 须覆盖每个
@@ -256,7 +263,7 @@ func matchBash(rules []Rule, effect Effect, cmd string) (*Rule, bool) {
 		}
 		for i := len(rules) - 1; i >= 0; i-- {
 			r := rules[i]
-			if r.Effect != effect || r.Tool != "bash" && r.Tool != "*" {
+			if r.Effect != effect || !toolMatches(r.Tool, "bash") {
 				continue
 			}
 			if patternMatch(r.Pattern, cmd, "bash") {
@@ -273,7 +280,7 @@ func matchBash(rules []Rule, effect Effect, cmd string) (*Rule, bool) {
 			var hit *Rule
 			for i := len(rules) - 1; i >= 0; i-- {
 				r := rules[i]
-				if r.Effect != effect || r.Tool != "bash" && r.Tool != "*" {
+				if r.Effect != effect || !toolMatches(r.Tool, "bash") {
 					continue
 				}
 				if patternMatch(r.Pattern, segCmd, "bash") {
@@ -293,7 +300,7 @@ func matchBash(rules []Rule, effect Effect, cmd string) (*Rule, bool) {
 	for _, seg := range segs {
 		for i := len(rules) - 1; i >= 0; i-- {
 			r := rules[i]
-			if r.Effect != effect || r.Tool != "bash" && r.Tool != "*" {
+			if r.Effect != effect || !toolMatches(r.Tool, "bash") {
 				continue
 			}
 			if patternMatch(r.Pattern, strings.Join(seg, " "), "bash") {

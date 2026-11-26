@@ -82,6 +82,10 @@ func (r *runner) injectTurnNotices(hist []llm.Message) []llm.Message {
 	if n := r.a.git.notice(r.a.tools.Cwd()); n != "" {
 		texts = append(texts, prompts.Reminder(n))
 	}
+	// MCP server 集合变化(晚连上、被移除):只告知变化的 server,工具名靠脚本里的查找函数。
+	if n := r.a.mcpNotice(); n != "" {
+		texts = append(texts, prompts.Reminder(n))
+	}
 	for _, t := range texts {
 		hist = append(hist, reminderMessage(t))
 	}

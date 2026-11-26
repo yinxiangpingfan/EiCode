@@ -251,3 +251,36 @@ func TestMCPValidateErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadMCPServersAndMerge(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mcp.yaml")
+	if m, err := LoadMCPServers(path); err != nil || m != nil {
+		t.Fatalf("文件不存在应返回 (nil, nil): %v %v", m, err)
+	}
+	t.Setenv("EICODE_TEST_PROJ", "tok")
+	if err := os.WriteFile(path, []byte("mcp:\n  servers:\n    docs:\n      type: http\n      url: https://docs.example.com/mcp\n      headers: { Authorization: \"Bearer ${EICODE_TEST_PROJ}\" }\n    bad:\n      type: stdio\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadMCPServers(path); err == nil || !contains(err.Error(), path) || !contains(err.Error(), "mcp.servers.bad: stdio 类型必须配置 command") {
+		t.Fatalf("校验错误应带文件路径与字段: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("mcp:\n  servers:\n    docs:\n      type: http\n      url: https://docs.example.com/mcp\n      headers: { Authorization: \"Bearer ${EICODE_TEST_PROJ}\" }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	proj, err := LoadMCPServers(path)
+	if err != nil || len(proj.Servers) != 1 || proj.Servers["docs"].Headers["Authorization"] != "Bearer tok" {
+		t.Fatalf("读取项目级声明: %+v %v", proj, err)
+	}
+	user := &MCP{Servers: map[string]*MCPServer{
+		"docs":  {Type: MCPStdio, Command: "user-docs"},
+		"other": {Type: MCPStdio, Command: "x"},
+	}}
+	merged := MergeMCP(user, proj)
+	if len(merged.Servers) != 2 || merged.Servers["docs"].Type != MCPHTTP || merged.Servers["other"].Command != "x" {
+		t.Fatalf("项目级应整项覆盖同名项: %+v", merged.Servers)
+	}
+	if user.Servers["docs"].Type != MCPStdio {
+		t.Fatal("合并不应修改原声明")
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -82,6 +83,18 @@ func (r *Registry) Register(t Tool) error {
 	r.tools[t.Name] = t
 	r.order = append(r.order, t.Name)
 	return nil
+}
+
+// Unregister 按名注销工具(目录变化时移除已消失的远端工具);不存在返回 false。
+func (r *Registry) Unregister(name string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.tools[name]; !ok {
+		return false
+	}
+	delete(r.tools, name)
+	r.order = slices.DeleteFunc(r.order, func(n string) bool { return n == name })
+	return true
 }
 
 // Get 按名查工具。

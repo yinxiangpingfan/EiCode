@@ -685,3 +685,39 @@ func TestShortErrAndSummary(t *testing.T) {
 		t.Fatal("配置 description 优先")
 	}
 }
+
+func TestUpsertAddsAndReplaces(t *testing.T) {
+	f := newMemFactory()
+	m := New([]Spec{spec("alpha", "stdio")}, Options{Transport: f.transport})
+	m.Start()
+	defer m.Close()
+	m.WaitReady(context.Background(), 5*time.Second)
+	before := f.connectCount("alpha")
+
+	gamma := spec("gamma", "stdio")
+	gamma.Description = "added later"
+	if n := m.Upsert([]Spec{gamma}); n != 1 {
+		t.Fatalf("Upsert 返回: %d", n)
+	}
+	m.WaitReady(context.Background(), 5*time.Second)
+	if st := statusOf(m, "gamma"); st.State != StateReady || len(m.Statuses()) != 2 {
+		t.Fatalf("新 server 应连接并出现在状态里: %+v", m.Statuses())
+	}
+
+	// 同名替换:关闭旧会话,按新声明重连
+	replaced := spec("alpha", "stdio")
+	replaced.Description = "project override"
+	m.Upsert([]Spec{replaced})
+	m.WaitReady(context.Background(), 5*time.Second)
+	if st := statusOf(m, "alpha"); st.State != StateReady {
+		t.Fatalf("替换后应重新就绪: %+v", st)
+	}
+	if f.connectCount("alpha") != before+1 || len(m.Statuses()) != 2 {
+		t.Fatalf("替换应恰好重连一次且不重复登记: connects=%d statuses=%d", f.connectCount("alpha"), len(m.Statuses()))
+	}
+	for _, s := range m.Servers() {
+		if s.Name == "alpha" && s.Description != "project override" {
+			t.Fatalf("应使用新声明: %+v", s)
+		}
+	}
+}

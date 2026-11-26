@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 
 	"eicode/internal/agent"
 	"eicode/internal/llm"
+	"eicode/internal/perm"
 	"eicode/internal/store"
 	"eicode/internal/tool"
 )
@@ -23,6 +25,10 @@ type fakeMCP struct {
 	readyCalls int
 	login      func(name string, showURL func(string)) error
 	logouts    []string
+	pending    bool // 存在未信任的项目级声明
+	trusted    bool // TrustProject 被调用
+	trustN     int
+	trustErr   error
 }
 
 func (f *fakeMCP) Statuses() []MCPStatus    { return f.statuses }
@@ -42,6 +48,11 @@ func (f *fakeMCP) Login(_ context.Context, name string, showURL func(string)) er
 func (f *fakeMCP) Logout(name string) error {
 	f.logouts = append(f.logouts, name)
 	return nil
+}
+func (f *fakeMCP) ProjectPending() bool { return f.pending }
+func (f *fakeMCP) TrustProject(context.Context) (int, error) {
+	f.trusted = true
+	return f.trustN, f.trustErr
 }
 
 func lastNotice(c *ChatApp) string {
@@ -277,5 +288,44 @@ func TestMcpLoginAndLogoutFlow(t *testing.T) {
 	c.command("/mcp logout ctx7")
 	if len(f.logouts) != 1 || f.logouts[0] != "ctx7" || !strings.Contains(statusText(c), "已退出登录:ctx7") {
 		t.Fatalf("退出登录: %v %q", f.logouts, statusText(c))
+	}
+}
+
+func TestTrustLoadsProjectMCP(t *testing.T) {
+	cwd := t.TempDir()
+	engine, err := perm.New(cwd, perm.Paths{
+		User: filepath.Join(t.TempDir(), "permissions.yaml"), Project: filepath.Join(cwd, ".eicode", "permissions.yaml"),
+		Local: filepath.Join(cwd, ".eicode", "permissions.local.yaml"), Trust: filepath.Join(t.TempDir(), "trusted"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := New(nil, &store.Session{}, engine, 0)
+	f := &fakeMCP{pending: true, trustN: 2}
+	c.SetMCP(f)
+	if h := c.startupHint(); !strings.Contains(h, "MCP server 声明") || !strings.Contains(h, "/trust") {
+		t.Fatalf("启动提示: %q", h)
+	}
+	c.command("/trust")
+	if !f.trusted || !strings.Contains(statusText(c), "项目内规则已生效") || !strings.Contains(statusText(c), "项目级 MCP server 2 个连接中") {
+		t.Fatalf("/trust 后应加载项目级声明: trusted=%v status=%q", f.trusted, statusText(c))
+	}
+
+	c2 := New(nil, &store.Session{}, engine, 0)
+	c2.SetMCP(&fakeMCP{pending: true, trustErr: errors.New("boom")})
+	c2.command("/trust")
+	if !strings.Contains(statusText(c2), "加载失败: boom") {
+		t.Fatalf("加载失败应报告: %q", statusText(c2))
+	}
+
+	f3 := &fakeMCP{}
+	c3 := New(nil, &store.Session{}, engine, 0)
+	c3.SetMCP(f3)
+	if c3.startupHint() != "" {
+		t.Fatalf("没有待处理声明时不应提示: %q", c3.startupHint())
+	}
+	c3.command("/trust")
+	if !f3.trusted || !strings.Contains(statusText(c3), "项目内规则已生效") || strings.Contains(statusText(c3), "项目级") {
+		t.Fatalf("没有项目级声明(返回 0)时状态行不应提到它: %q", statusText(c3))
 	}
 }

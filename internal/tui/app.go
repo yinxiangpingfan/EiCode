@@ -3,6 +3,7 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -177,6 +178,7 @@ func (c *ChatApp) LoadHistory() {
 					appendText()
 					args := string(u.Input)
 					t := newToolView(u.Name, args, args)
+					t.Script = codemodeScript(u.Name, args)
 					pending[u.ID] = t
 					c.chat.append(msgView{Tool: t})
 				}
@@ -187,8 +189,11 @@ func (c *ChatApp) LoadHistory() {
 						t = &toolView{Name: r.Name}
 						c.chat.append(msgView{Tool: t})
 					}
-					t.Result, t.Diff = r.Content, r.Diff
+					t.Result, t.Diff, t.Calls = r.Content, r.Diff, r.Calls
 					t.PermRuleID, t.PermReason = r.PermRuleID, r.PermReason
+					if len(t.Calls) > 0 {
+						t.Summary = fmt.Sprintf("调用 %d 个工具", len(t.Calls))
+					}
 					t.IsError, t.Done = r.IsError, true
 					delete(pending, r.ToolID)
 				}
@@ -360,7 +365,7 @@ func (c *ChatApp) command(cmd string) {
 			c.setStatus("信任失败: " + err.Error())
 			return
 		}
-		c.setStatus("已信任本项目的权限配置,项目内规则已生效")
+		c.trustProjectMCP()
 	case "/new":
 		if err := c.session.NewFile(); err != nil {
 			logx.Dev().Info("新建会话失败", "err", err.Error())
@@ -373,6 +378,9 @@ func (c *ChatApp) command(cmd string) {
 		c.totals = llm.Usage{}
 		c.mode = c.defaultMode()
 		c.planTurns = 0
+		if c.agent != nil {
+			c.agent.NewSession() // 系统提示词里的 server 段按当前状态重新生成
+		}
 		c.setStatus("已开启新会话")
 	case "/plan":
 		c.mode = perm.ModePlan
@@ -490,15 +498,21 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 		c.appendReplyText(ev.Text)
 	case agent.EventToolStart:
 		c.sealReply()
-		c.pending[ev.ToolID] = c.chat.append(msgView{
-			Tool: newToolView(ev.ToolName, ev.ArgsSummary, ev.ToolArgs),
-		})
+		t := newToolView(ev.ToolName, ev.ArgsSummary, ev.ToolArgs)
+		t.Script = codemodeScript(ev.ToolName, ev.ToolArgs) // 执行中即可展开看脚本
+		c.pending[ev.ToolID] = c.chat.append(msgView{Tool: t})
 		c.setStatus(fmt.Sprintf("执行 %s…", ev.ToolName))
 	case agent.EventToolEnd:
 		if i, ok := c.pending[ev.ToolID]; ok {
 			t := c.chat.entries[i].Tool
-			t.Result, t.Diff = ev.ToolOutput, ev.ToolDiff
+			t.Result, t.Diff, t.Calls = ev.ToolOutput, ev.ToolDiff, ev.ToolCalls
+			if ev.ToolScript != "" {
+				t.Script = ev.ToolScript
+			}
 			t.PermRuleID, t.PermReason = ev.PermRuleID, ev.PermReason
+			if len(t.Calls) > 0 {
+				t.Summary = fmt.Sprintf("调用 %d 个工具", len(t.Calls))
+			}
 			t.Done, t.IsError, t.ElapsedMS = true, ev.IsError, ev.ElapsedMS
 			c.chat.invalidate(i)
 			delete(c.pending, ev.ToolID)
@@ -572,6 +586,20 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 	}
 }
 
+// codemodeScript 从 codemode 的参数里取出脚本源码(工具行展开时显示);其它工具返回空。
+func codemodeScript(name, args string) string {
+	if name != "codemode" {
+		return ""
+	}
+	var a struct {
+		Code string `json:"code"`
+	}
+	if json.Unmarshal([]byte(args), &a) != nil {
+		return ""
+	}
+	return a.Code
+}
+
 // answerApproval accepts only the choices visible on the active card.
 func (c *ChatApp) answerApproval(r rune) {
 	if len(c.approvalQ) == 0 {
@@ -632,8 +660,8 @@ func (c *ChatApp) Run() error {
 	if err := app.Open(); err != nil {
 		return err
 	}
-	if c.engine != nil && c.engine.NeedTrust() {
-		c.setStatus("检测到项目内权限配置(未信任,已忽略);输入 /trust 信任后生效")
+	if hint := c.startupHint(); hint != "" {
+		c.setStatus(hint)
 	}
 
 	frames := time.NewTicker(time.Second / 60)

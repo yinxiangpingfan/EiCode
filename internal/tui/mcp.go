@@ -54,6 +54,10 @@ type MCPController interface {
 	// Login 对一个 http server 做 OAuth 登录;showURL 在拿到授权链接时被调用(可能在别的 goroutine)。
 	Login(ctx context.Context, name string, showURL func(string)) error
 	Logout(name string) error
+	// ProjectPending 是否存在尚未生效的项目级 MCP 声明(文件在,但项目未信任)。
+	ProjectPending() bool
+	// TrustProject 项目刚被 /trust 信任后加载项目级声明,返回处理的 server 数。
+	TrustProject(ctx context.Context) (int, error)
 }
 
 // mcpLoginTimeout 等待用户完成浏览器授权的上限(与 mcp 包一致,另加网络余量)。
@@ -203,4 +207,35 @@ func nonEmpty(parts ...string) []string {
 		}
 	}
 	return out
+}
+
+// trustProjectMCP /trust 成功后加载项目级 MCP 声明(存在才处理),状态行报告结果。
+func (c *ChatApp) trustProjectMCP() {
+	msg := "已信任本项目的权限配置,项目内规则已生效"
+	if c.mcp != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		n, err := c.mcp.TrustProject(ctx) // 没有项目级声明时返回 0
+		switch {
+		case err != nil:
+			msg += ";项目级 MCP 声明加载失败: " + err.Error()
+		case n > 0:
+			msg += fmt.Sprintf(";项目级 MCP server %d 个连接中(/mcp 查看)", n)
+		}
+	}
+	c.setStatus(msg)
+}
+
+// startupHint 启动时的状态行提示:项目内有未信任的权限配置或 MCP server 声明。
+func (c *ChatApp) startupHint() string {
+	permPending := c.engine != nil && c.engine.NeedTrust()
+	switch {
+	case permPending && c.mcp != nil && c.mcp.ProjectPending():
+		return "检测到项目内权限配置或 MCP server 声明(未信任,已忽略);输入 /trust 信任后生效"
+	case permPending:
+		return "检测到项目内权限配置(未信任,已忽略);输入 /trust 信任后生效"
+	case c.mcp != nil && c.mcp.ProjectPending():
+		return "检测到项目内 MCP server 声明(未信任,已忽略);输入 /trust 信任后生效"
+	}
+	return ""
 }

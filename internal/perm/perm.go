@@ -10,8 +10,10 @@
 //  2. 用户 deny 规则(local → project → user,任何层命中即拒)
 //  3. 内置危险单次确认集(bash)→ 询问(仅 [y]/[n])
 //  4. 档位闸门 → 基线(plan: write/edit 拒绝终局/只读放行;yolo 放行;
-//     strict 非只读询问;default 文件放行、bash 询问)
+//     strict 非只读询问;default 文件放行、bash 询问;MCP 工具按只读标注分类,
+//     codemode 通道工具不拦)
 //  5. ask 规则(local → project → user,首个命中层询问)
+//     5b. auto_approve 的 MCP server:default 档放行其工具(显式 deny/ask 规则已在前)
 //  6. allow 规则(local → project → user,首个命中层放行)
 //  7. 未命中 → 采用 4 的基线
 package perm
@@ -19,6 +21,7 @@ package perm
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 
@@ -77,9 +80,22 @@ var fileTools = map[string]bool{
 	"read": true, "write": true, "edit": true, "glob": true, "grep": true,
 }
 
-// readOnlyTools 只读工具(不改变任何状态)。
+// readOnlyTools 只读内置工具(不改变任何状态);MCP 工具的只读性来自服务端标注,见 ToolMeta。
 var readOnlyTools = map[string]bool{
 	"read": true, "glob": true, "grep": true,
+}
+
+// channelTools 通道工具:自身不产生副作用,实际动作在其内部调用处逐次判定;
+// plan 档放行,档位基线不询问。
+var channelTools = map[string]bool{
+	"codemode": true,
+}
+
+// ToolMeta 引擎外部登记的工具元信息(MCP 工具由 cmd 从客户端目录注入)。
+type ToolMeta struct {
+	ReadOnly    bool   // 服务端自报 annotations.readOnlyHint
+	Server      string // 所属 MCP server 的配置名
+	AutoApprove bool   // 该 server 配置了 auto_approve
 }
 
 // Paths 三层规则文件与信任标记的位置。
@@ -94,9 +110,10 @@ type Paths struct {
 type Engine struct {
 	cwd string
 
-	mu     sync.RWMutex
-	layers *Layers
-	sb     *Sandbox
+	mu       sync.RWMutex
+	layers   *Layers
+	sb       *Sandbox
+	toolMeta func(name string) (ToolMeta, bool) // 可注入的元信息查询;nil = 只有内置工具
 }
 
 // New 构造引擎:加载三层规则(项目内两层受信任门槛约束)并建立沙箱根。
@@ -135,6 +152,18 @@ func (e *Engine) Mode() Mode {
 	return e.layers.defaultMode
 }
 
+// Trusted 项目是否已信任(信任标记存在):项目内权限文件与 MCP server 声明据此生效。
+// 引擎缺失或未配置标记路径时视为未信任。
+func (e *Engine) Trusted() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.layers == nil || e.layers.paths.Trust == "" {
+		return false
+	}
+	_, err := os.Stat(e.layers.paths.Trust)
+	return err == nil
+}
+
 // NeedTrust 报告项目内存在权限文件但尚未信任(未信任前项目内两层被忽略)。
 func (e *Engine) NeedTrust() bool {
 	e.mu.RLock()
@@ -164,11 +193,41 @@ func (e *Engine) WriteAlways(r Rule) error {
 	return e.Reload()
 }
 
+// SetToolMeta 注入工具元信息查询(MCP 工具的只读标注、所属 server、auto_approve);
+// 传 nil 清除。变更后立即生效。
+func (e *Engine) SetToolMeta(lookup func(name string) (ToolMeta, bool)) {
+	e.mu.Lock()
+	e.toolMeta = lookup
+	e.mu.Unlock()
+}
+
+// metaOf 工具元信息;known=false 表示未登记(内置工具或未知工具)。
+func (e *Engine) metaOf(name string) (meta ToolMeta, known bool) {
+	e.mu.RLock()
+	lookup := e.toolMeta
+	e.mu.RUnlock()
+	if lookup == nil {
+		return ToolMeta{}, false
+	}
+	return lookup(name)
+}
+
+// isReadOnly 只读工具:内置只读工具,或服务端标注 readOnlyHint 的 MCP 工具。
+// 只读标注是服务端自报的提示,只用于 plan 档分类,不影响 default/strict 的询问基线。
+func (e *Engine) isReadOnly(name string) bool {
+	if readOnlyTools[name] {
+		return true
+	}
+	meta, known := e.metaOf(name)
+	return known && meta.ReadOnly
+}
+
 // Evaluate 判定一次工具调用。args 为原始 JSON 参数。
 func (e *Engine) Evaluate(mode Mode, toolName string, args json.RawMessage) Decision {
 	e.mu.RLock()
 	layers, sb := e.layers, e.sb
 	e.mu.RUnlock()
+	meta, mcpTool := e.metaOf(toolName)
 
 	subj, hasSubj := subject(toolName, args)
 
@@ -231,7 +290,7 @@ func (e *Engine) Evaluate(mode Mode, toolName string, args json.RawMessage) Deci
 	}
 
 	// 4. 档位闸门:终局拒绝或确定基线。
-	if mode == ModePlan && !readOnlyTools[toolName] {
+	if mode == ModePlan && !e.isReadOnly(toolName) && !channelTools[toolName] {
 		return Decision{
 			Kind:   KindDeny,
 			RuleID: "mode.plan.deny",
@@ -244,9 +303,11 @@ func (e *Engine) Evaluate(mode Mode, toolName string, args json.RawMessage) Deci
 	}
 	// default/strict 的基线:strict 非只读→询问;default 的 bash→询问;
 	// 未登记的未知工具→询问(保守);其余放行(仍可被 5 的 ask 规则升级)。
-	baselineAsk := (mode == ModeStrict && !readOnlyTools[toolName]) ||
-		toolName == "bash" ||
-		(!fileTools[toolName] && !readOnlyTools[toolName])
+	// MCP 工具在 default/strict 一律询问基线(服务端自报的只读标注不可信;plan 档已按
+	// 只读标注分类放行);auto_approve 在 5b 单独放行。
+	baselineAsk := (mode == ModeStrict && !e.isReadOnly(toolName) && !channelTools[toolName]) ||
+		toolName == "bash" || (mcpTool && mode != ModePlan) ||
+		(!fileTools[toolName] && !e.isReadOnly(toolName) && !channelTools[toolName])
 
 	// 5. ask 规则:local → project → user,首个命中层询问。
 	if layer, rule := layers.Match(EffectAsk, toolName, args); rule != nil {
@@ -256,6 +317,11 @@ func (e *Engine) Evaluate(mode Mode, toolName string, args json.RawMessage) Deci
 			Reason:  prompts.PermRuleAsk(layer, rule.Pattern),
 			Options: OptionsOnceOnly, // An allow rule cannot override an explicit ask.
 		}
+	}
+
+	// 5b. auto_approve 的 MCP server:default 档放行其全部工具(显式 deny/ask 规则已在前生效)。
+	if meta.AutoApprove && mode == ModeDefault {
+		return Decision{Kind: KindAllow, RuleID: "mcp.auto_approve." + meta.Server}
 	}
 
 	// 6. allow 规则:local → project → user,首个命中层放行。
@@ -281,11 +347,11 @@ func (e *Engine) Evaluate(mode Mode, toolName string, args json.RawMessage) Deci
 		}
 		return decision
 	}
-	return Decision{Kind: KindAllow, RuleID: allowRuleID(mode, toolName)}
+	return Decision{Kind: KindAllow, RuleID: allowRuleID(mode, toolName, e.isReadOnly(toolName))}
 }
 
-func allowRuleID(mode Mode, toolName string) string {
-	if mode == ModePlan || (mode == ModeStrict && readOnlyTools[toolName]) {
+func allowRuleID(mode Mode, toolName string, readOnly bool) string {
+	if mode == ModePlan || (mode == ModeStrict && readOnly) {
 		return "mode." + string(mode) + ".readOnly"
 	}
 	return "mode." + string(mode) + ".file"

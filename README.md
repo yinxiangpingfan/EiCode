@@ -50,6 +50,8 @@ mcp:
       type: http
       url: https://mcp.context7.com/mcp
       headers: { Authorization: "Bearer ${CTX7_TOKEN}" }   # 未写 Authorization 的 http server 遇 401 走 OAuth
+      exposure: direct            # 可选:工具直接声明给模型(像内置工具一样调用);缺省 codemode
+      auto_approve: true          # 可选:default 档免审批(deny 规则仍生效,strict 仍询问)
     slow:
       type: stdio
       command: java
@@ -63,6 +65,9 @@ mcp:
 ```
 
 - OAuth 登录的 token 存 `~/.eicode/mcp-auth.json`(0600),自动刷新;启动过程不会弹浏览器,`/mcp login <server>` 才开始登录。
+- 缺省(`exposure: codemode`)MCP 工具**不进入模型的工具列表**:模型通过 `codemode` 工具写一段 JavaScript 调用它们——`await tools.mcp__<server>__<tool>({ ...args })`,工具名与参数在脚本里用 `describeNamespace("mcp__<server>")`、`describeTool`、`searchTools` 现查;每次调用都过权限引擎(default 档询问,`auto_approve` 的 server 免问)。转录区里一次 `codemode` 调用显示为一行,展开可看脚本与每次内部调用。系统提示词末尾的 `<mcp_servers>` 段列出可用的 server,之后新增的会以提醒消息告知。
+- `exposure: direct` 的 server 把工具直接声明给模型(带完整参数 schema),适合只有一两个工具的 server。
+- 项目级声明:`<项目>/.eicode/mcp.yaml`(同样的 `mcp.servers`),与用户级合并、同名时项目级整项覆盖;只在 `/trust` 信任项目后生效(防止恶意仓库借 `command` 执行任意命令)。未信任时启动提示,`/trust` 后立即在后台连接。
 
 ### 界面操作
 
@@ -86,6 +91,6 @@ go test ./...
 
 内置提示词统一维护在 [`internal/prompts`](internal/prompts)：`system.go` 管理 Build、Plan 和收尾指令，`tools.go` 管理工具与参数说明，`feedback.go` 管理回传给模型的错误、状态及续读提示。修改后重新构建即可生效，不需要额外配置文件。
 
-MCP 客户端在 [`internal/mcp`](internal/mcp):每个 server 一个长生命周期客户端,断开后在下一次调用时惰性重连。
+MCP 客户端在 [`internal/mcp`](internal/mcp):每个 server 一个长生命周期客户端,断开后在下一次调用时惰性重连;脚本运行时在 [`internal/codemode`](internal/codemode)(goja 解释器,模型写的 JS 只能通过 `tools.*` 调用 MCP 工具)。
 
 架构与各模块契约见 `architecture.md` 与 `internal/*/SPEC.md`。

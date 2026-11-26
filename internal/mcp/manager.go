@@ -35,7 +35,8 @@ type Manager struct {
 	order   []string
 	tokens  *tokenStore
 	updates chan struct{}
-	cancel  context.CancelFunc // 取消启动连接
+	ctx     context.Context    // 启动与运行期加入的 server 的连接上下文
+	cancel  context.CancelFunc // Close 时取消上面的上下文
 	started bool
 
 	mu       sync.Mutex
@@ -72,7 +73,7 @@ func (m *Manager) Start() {
 	}
 	m.started = true
 	ctx, cancel := context.WithCancel(context.Background())
-	m.cancel = cancel
+	m.ctx, m.cancel = ctx, cancel
 	m.mu.Unlock()
 	for _, name := range m.order {
 		s := m.servers[name]
@@ -88,6 +89,40 @@ func (m *Manager) Start() {
 			}
 		}()
 	}
+}
+
+// Upsert 运行期加入或替换 server(项目级声明在 /trust 之后生效):同名替换会关闭旧会话,
+// 新 server 在后台连接。Manager 尚未 Start 时只登记不连接。返回处理的数量。
+func (m *Manager) Upsert(specs []Spec) int {
+	var replaced []*server
+	func() { // 关旧会话可能阻塞(等子进程退出),放在锁外做
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for _, spec := range specs {
+			if old, ok := m.servers[spec.Name]; ok {
+				replaced = append(replaced, old)
+			} else {
+				m.order = append(m.order, spec.Name)
+			}
+			s := newServer(m, spec)
+			m.servers[spec.Name] = s
+			if spec.Enabled && m.started {
+				s.mu.Lock()
+				s.starting, s.state = true, StateConnecting
+				s.mu.Unlock()
+				go func() {
+					if err := s.connect(m.ctx, nil); err != nil && !errors.Is(err, context.Canceled) {
+						logx.Dev().Debug("MCP 运行期连接未成功", "server", s.spec.Name, "err", err.Error())
+					}
+				}()
+			}
+		}
+	}()
+	for _, old := range replaced {
+		old.close()
+	}
+	m.changed()
+	return len(specs)
 }
 
 // Close 取消未完成的启动连接并关闭全部会话(stdio 子进程按关 stdin → SIGTERM → SIGKILL 退出)。

@@ -86,10 +86,13 @@ type Spec struct {
 }
 
 // SpecsFromConfig 取出全部 server(含未启用的,供 /mcp 展示),按名称排序(顺序确定)。
-func SpecsFromConfig(cfg *config.Config) []Spec {
-	out := make([]Spec, 0, len(cfg.MCP.Servers))
-	for _, name := range cfg.MCP.ServerNames() {
-		s := cfg.MCP.Servers[name]
+func SpecsFromConfig(cfg *config.Config) []Spec { return SpecsOf(&cfg.MCP) }
+
+// SpecsOf 把一组声明转成 Spec,按名称排序(顺序确定)。
+func SpecsOf(m *config.MCP) []Spec {
+	out := make([]Spec, 0, len(m.Servers))
+	for _, name := range m.ServerNames() {
+		s := m.Servers[name]
 		out = append(out, Spec{
 			Name: name, Enabled: s.IsEnabled(), Type: s.Type, Command: s.Command, Args: s.Args, Env: s.Env,
 			URL: s.URL, Headers: s.Headers, Description: s.Description,

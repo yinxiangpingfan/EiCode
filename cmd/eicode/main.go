@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"eicode/internal/agent"
+	"eicode/internal/codemode"
 	"eicode/internal/config"
 	"eicode/internal/envsnap"
 	"eicode/internal/llm"
@@ -61,14 +62,36 @@ func main() {
 	if err != nil {
 		die(err)
 	}
+	engine := buildPermEngine(cwd)
 	// MCP server 在后台异步连接;凭据存 ~/.eicode/mcp-auth.json。退出时先关子进程与会话。
-	mcpMgr := mcp.New(mcp.SpecsFromConfig(cfg), mcp.Options{
+	// 项目级 <项目>/.eicode/mcp.yaml 只在项目已信任时参与(同名整项覆盖用户级);
+	// 未信任时留待 /trust 后再加载。
+	mcpSpecs := mcp.SpecsFromConfig(cfg)
+	if projectTrusted(engine) {
+		if pm, err := config.LoadMCPServers(projectMCPPath(cwd)); err != nil {
+			fmt.Fprintf(os.Stderr, "警告: %v(已忽略项目级 MCP 声明)\n", err)
+		} else if pm != nil {
+			mcpSpecs = mcp.SpecsOf(config.MergeMCP(&cfg.MCP, pm))
+		}
+	}
+	mcpMgr := mcp.New(mcpSpecs, mcp.Options{
 		Cwd: cwd, ClientVersion: store.Version, TokenFile: filepath.Join(root, "mcp-auth.json"),
 	})
+	mcpMgr.OnChange(syncDirectTools(tools, mcpMgr)) // exposure: direct 的工具随目录就绪/变化注册
 	mcpMgr.Start()
 	defer mcpMgr.Close()
-	engine := buildPermEngine(cwd)
+	// codemode:配置了走脚本的 server 才注册,模型写 JS 调它们的工具;目录每次调用现取。
+	if hasCodemode(mcpSpecs) {
+		if err := tools.Register(codemode.NewTool(codemodeCatalog{mcpMgr})); err != nil {
+			die(err)
+		}
+	}
+	if engine != nil {
+		engine.SetToolMeta(permToolMeta(mcpMgr))
+	}
 	ag := agent.New(provider, tools, engine)
+	ag.EnableToolExecutor(mcpExecutor(mcpMgr)) // 脚本里的嵌套调用与直接调用走同一条权限路径
+	ag.SetMCPSource(codemodeSource{mcpMgr})    // 系统提示词 server 段与变化提醒
 	session, err := store.Open(cwd, provider.Name(), cfg.Model)
 	if err != nil {
 		// 降级为内存会话,提示一次
@@ -86,7 +109,7 @@ func main() {
 	}
 
 	app := tui.New(ag, session, engine, cfg.MaxModelCalls)
-	app.SetMCP(mcpAdapter{mcpMgr})
+	app.SetMCP(mcpAdapter{m: mcpMgr, project: projectMCPPath(cwd), engine: engine})
 	app.LoadHistory()
 	if err := app.Run(); err != nil {
 		die(err)
@@ -131,8 +154,13 @@ func buildProvider(cfg *config.Config) llm.Provider {
 	}
 }
 
-// mcpAdapter 把 mcp.Manager 适配成 TUI 的 MCPController(TUI 不依赖 mcp 包)。
-type mcpAdapter struct{ m *mcp.Manager }
+// mcpAdapter 把 mcp.Manager 适配成 TUI 的 MCPController(TUI 不依赖 mcp 包);
+// 同时负责项目级 MCP 声明的信任判定。
+type mcpAdapter struct {
+	m       *mcp.Manager
+	project string       // <项目>/.eicode/mcp.yaml
+	engine  *perm.Engine // 项目信任状态来源(可为 nil)
+}
 
 func (a mcpAdapter) Statuses() []tui.MCPStatus {
 	src := a.m.Statuses()
