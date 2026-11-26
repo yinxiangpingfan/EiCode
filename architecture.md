@@ -13,13 +13,17 @@ status: draft
 ## 模块图
 
 ```
-cmd/eicode ──> internal/config, internal/logx, internal/llm/<adapters>, internal/tool, internal/perm, internal/agent, internal/store, internal/tui
+cmd/eicode ──> internal/config, internal/logx, internal/llm/<adapters>, internal/tool, internal/perm, internal/agent, internal/mcp, internal/codemode, internal/store, internal/tui
 internal/tui ──> internal/agent(仅事件契约)、internal/perm(档位/信任)、internal/store、internal/llm(仅类型)
 internal/agent ──> internal/llm、internal/tool、internal/perm、internal/logx、internal/prompts
 internal/perm ──> internal/tool(仅受限校验导出)、internal/prompts
 internal/tool ──> internal/llm(仅 ToolDef 类型)、internal/prompts
+internal/mcp ──> go-sdk/mcp、internal/config(类型)、internal/tool(Tool 类型与参数预检)、internal/logx
+internal/codemode ──> goja、internal/tool(Tool/NestedCaller/参数预检)、internal/prompts
 internal/llm/<adapters> ──> internal/llm(接口与 SSE 解析)、internal/config(类型)、internal/logx
 ```
+
+MCP 与 codemode 的方向铁律:agent/tui/perm/store 不 import mcp/codemode。cmd 是唯一同时认识它们的地方——工具目录、server 摘要、嵌套调用执行入口、权限元信息都由 cmd 用适配器注入;TUI 只认 `MCPController` 接口,agent 只认 `MCPSource`/`ToolExecutor`,codemode 只认 `Catalog` 与 ctx 里的 `tool.NestedCaller`。
 
 依赖方向铁律:**TUI 不 import 具体适配器**,由 `cmd/eicode` 按 `config.provider` 装配——新增后端只动 `internal/llm/` 且不改 TUI。
 
@@ -73,12 +77,14 @@ max_model_calls: 100    # 每次用户请求的模型调用上限(正整数)
 
 - 位置 `~/.eicode/config.yaml`,`--config` 可覆盖;`EICODE_API_KEY` 环境变量覆盖 api_key。
 - 校验:provider 枚举合法、model/base_url/api_key 非空、max_model_calls 为正整数,否则带清晰报错退出。
+- MCP server 列表:`mcp.servers` 按名称映射,字段与校验见 `eicode-mcp`;另有项目级 `<项目>/.eicode/mcp.yaml`(同样的结构,同名整项覆盖用户级),只在 `/trust` 信任项目后参与(信任标记与 permissions 共用,见 `eicode-perm`)。
 
 ## 存储(internal/store)
 
 ```
 ~/.eicode/
   config.yaml
+  mcp-auth.json          # MCP 的 OAuth 令牌与动态注册结果(0600,按 server 分条,自动刷新)
   logs/eicode.log        # 使用日志(info,全局):启动/会话/每轮耗时与 tokens/错误摘要
   logs/dev.log           # 开发日志(全局):HTTP 摘要、SSE 原始事件;级别 log.dev 控制
   projects/<cwd编码>/<session-<hhmmss>-<rand>.jsonl   # 按项目分组,对齐 Claude Code 先例
@@ -97,15 +103,16 @@ GSX 描述全屏布局，go-tui 主线程处理键鼠、Agent 增量及视口渲
 - `internal/tool` 统一 Tool 接口与注册层:Registry.Execute 三步链(参数 JSON 对象 → Validate 无副作用预检 → Execute),错误文案即工具结果回灌;edit 唯一匹配语义;结果 50KB 截断;详见其 SPEC。
 - `internal/agent` ReAct 循环:流式 → 归一化结束信号判定 → 见 ToolUse 分批执行(连续 CanParallel 并发、不可并行独占,结果按原 tool_use 顺序回灌)→ 回灌再请求,直到无工具调用/触顶/取消/截止/请求或协议错误;对 TUI 只暴露事件 channel。每次用户请求有模型调用上限(默认 100,`max_model_calls` 可调),触顶最后一轮无工具文字收尾。派发前每工具过 `internal/perm` 权限引擎:拒绝回灌、询问挂起(ApprovalAsk/Done 事件 + ReplyApproval)、放行执行(plan 档受限 bash走专用入口);判定 ruleId+原因随工具记录落 JSONL。子 agent 委派为后续日程。
 - `internal/perm` 权限引擎:档位(plan/default/strict/yolo)、三层规则(含目录信任门槛)、危险命令两级集、工作区硬沙箱、审批判定链——契约见其 SPEC。
+- **MCP 与 codemode**:`internal/mcp` 为每个 server 持一个长生命周期客户端对象(配置、工具目录、凭据、会话句柄;stdio 是子进程,新版 HTTP 没有会话只是句柄),启动后台连接、断开惰性重连;`internal/codemode` 在 goja 里跑模型写的 JavaScript,`tools.<name>(args)` 经 ctx 里的 `tool.NestedCaller` 回到 agent 的判定与审批路径(与直接调用同一条),工具调用在脚本与宿主之间往返、不经过模型,只有脚本输出回灌。远端工具的参数按服务端 `inputSchema` 在发送前预检,错误附完整签名。
 - 工具命名对齐 Claude Code(read/write/edit/glob/grep/bash)。内置系统指令、工具说明与回灌文案由 `eicode-prompts` 统一维护；指令选择、工具权限和执行留在各自的模块。
 
 ## 提示词分层与缓存拓扑
 
 请求前缀按「越稳定越靠前」分两个通道:
 
-- **可缓存通道**(内容恒定):稳定系统提示词(六模块按优先级拼接,与模式无关)+ 工具表(六工具声明不随模式裁剪、描述字节级一致)。切协议/换会话才变。
-- **对话通道**(追加式增长):环境快照消息(会话首条,`internal/envsnap` 采集,`<env>` 块;会话内不变)→ 对话历史 → 运行时补充消息(agent 注入的 `<system-reminder>`,user 角色持久入历史:Plan 节奏提醒、git 变更补发、触顶收尾)。
-- **缓存落地**:anthropic 请求顶层 `cache_control`(自动模式);openai 两协议附 `prompt_cache_key`=会话 id;DeepSeek 端点另按 `prompt_cache_hit_tokens` 读缓存命中。模式切换不重建缓存;外部工具上线等未来通知复用补充消息通道。
+- **可缓存通道**:稳定系统提示词(六模块按优先级拼接,与模式无关)+ 会话级 `<mcp_servers>` 段(首个请求前按当时已就绪的 MCP server 生成一次,会话内恒定,`/new` 重建;排在稳定模块之后,跨会话只有相同的前缀部分复用缓存)+ 工具表(内置工具声明不随模式裁剪、描述字节级一致;配置了 MCP server 时多一个 `codemode` 工具,`exposure: direct` 的远端工具随目录就绪注册)。
+- **对话通道**(追加式增长):环境快照消息(会话首条,`internal/envsnap` 采集,`<env>` 块;会话内不变)→ 对话历史 → 运行时补充消息(agent 注入的 `<system-reminder>`,user 角色持久入历史:Plan 节奏提醒、git 变更补发、MCP server 新增/移除、触顶收尾)。
+- **缓存落地**:anthropic 请求顶层 `cache_control`(自动模式);openai 两协议附 `prompt_cache_key`=会话 id;DeepSeek 端点另按 `prompt_cache_hit_tokens` 读缓存命中。模式切换不重建缓存;MCP server 的新增/移除经补充消息告知(系统提示词段在会话内不变)。
 
 评估手段:usage 缓存字段(输入总量已含命中,另列缓存读/写)+ `docs/prompt-eval-scenarios.md` 人工场景手册。
 
@@ -123,3 +130,9 @@ GSX 描述全屏布局，go-tui 主线程处理键鼠、Agent 增量及视口渲
 - **取消保存而非丢弃**(推翻早期「中断不落盘」):取消后停止派发新工作,但已完成工具结果、已接收正文与终止原因照常落盘;未启动/无确定结果的调用不记为成功,调用与结果始终配对。依据:半段计划与已完成写入对用户有真实价值。
 - **Plan 受限 Bash 是命令白名单,不是沙箱**:校验整条命令(词法切分+逐段白名单)后才直接 exec 可信可执行文件,不再过 `bash -c`;拒绝重定向/替换/展开/脚本/测试。越权拒绝按原调用 ID 回灌错误,不终止循环、不弹审批。
 - go-tui 选型:声明式 GSX、响应式 State、channel Watcher 与 SSE 事件流天然契合。
+- **MCP 工具经 codemode 脚本调用,不走 ToolSearch 延迟加载**(2026-11,调研 pi / OpenCode / Codex / Claude Code 后定稿):模型只需被告知有哪些 server(系统提示词段 + 变化提醒),工具名与签名在脚本里现查(`describeNamespace`/`describeTool`/`searchTools`);一段脚本内的多次调用只有一次模型往返,大结果在脚本里过滤后才进上下文。放弃的方案:ToolSearch(名字进 reminder、`tool_search` 提升 schema)——多一次「先搜索」往返,大结果整份进上下文。保留 `exposure: direct` 作为按 server 的直连逃生口。
+- **脚本引擎选 goja**(纯 Go,无 cgo):实测 async/await、Promise 桥接、并发调用、`Interrupt` 超时都通;代价是二进制约 +11.5 MB、没有堆内存上限(用超时、64 次调用上限、输出截断兜底)与新语法覆盖不如 QuickJS。否决 buke/quickjs-go(自述 not ready for production、需 C 工具链)。
+- **MCP 客户端用官方 go-sdk v1.8.0,双代兼容**:2026-07-28 新版取消了 initialize 握手与 Mcp-Session-Id(每请求 `_meta` 自报版本,`server/discover` 可选),SDK 的 `Connect` 先 discover 再回退 initialize,旧版服务端在弃用期内仍兼容;eicode 不自己写 JSON-RPC。
+- **MCP 工具的权限基线**:default/strict 一律询问(服务端自报的 readOnlyHint 不可信,只用于 plan 档分类放行);`auto_approve` 是配置里按 server 的显式放行,排在显式 deny/ask 规则之后;`codemode` 是通道工具不单独询问,内部每次调用逐次判定;规则支持 `mcp__<server>__*` 工具名通配。
+- **启动过程永不弹浏览器**:SDK 传输层遇 401 会调用 OAuth 的 Authorize,eicode 包装成只在 `/mcp login` 发起的那次连接放行,其余归为「需要登录」。
+- **项目级 mcp.yaml 复用权限的信任门槛**:`command` 就是任意代码,只该由显式 `/trust` 或重启(已信任)触发;「始终允许」审批虽然也落信任标记,但不顺带加载它。

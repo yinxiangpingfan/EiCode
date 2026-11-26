@@ -20,8 +20,8 @@ depends-on: [eicode-tool, eicode-prompts]
   内置危险命令集(deny/confirm 两级)、工作区沙箱 validatePath、Engine.Evaluate。
 - 依赖:tool(仅受限校验导出 CheckPlanCommand/SplitPipeline)、prompts(模型面文案)。
   不依赖 agent/tui/store;agent 持引擎并在派发前判定。
-- 不做:OS 级沙箱(Seatbelt/landlock,Codex 路线,后续日程)、MCP/外部工具
-  (未知工具在 default/strict 按「询问基线」保守处理)、审批 UI(在 TUI)。
+- 不做:OS 级沙箱(Seatbelt/landlock,Codex 路线,后续日程)、MCP 连接与元信息的来源
+  (cmd 经 `SetToolMeta` 注入:只读标注、所属 server、auto_approve)、审批 UI(在 TUI)。
 
 ## 判定链(Engine.Evaluate 单次顺序执行)
 
@@ -35,8 +35,11 @@ depends-on: [eicode-tool, eicode-prompts]
 3. 内置危险单次确认集(仅 bash)→ 询问(OptionsOnceOnly,仅 [y]/[n],无「始终允许」)。
    yolo 下仍生效(唯一能穿透 yolo 的询问)。
 4. 档位闸门:plan 非只读拒绝终局;yolo 放行(覆盖 ask/allow 规则,deny 已在前);
-   strict 非只读→询问基线;default 工作区内文件放行、bash 询问;未知工具保守询问。基线缓存不返回。
+   strict 非只读→询问基线;default 工作区内文件放行、bash 询问;未知工具保守询问;
+   MCP 工具按注入的元信息分类——readOnlyHint 只用于 plan 档放行,default/strict 一律询问基线
+   (标注是服务端自报的,不可信);通道工具(codemode)plan 放行、基线不询问。基线缓存不返回。
 5. ask 规则:local → project → user 首个命中层询问,仅本次允许或拒绝。allow 规则不能覆盖显式 ask。
+5b. `auto_approve` 的 MCP server:default 档放行其全部工具(ruleID `mcp.auto_approve.<server>`);显式 deny/ask 规则已在前生效。
 6. allow 规则:local → project → user 首个命中层放行。
 7. 未命中 → 采用 ④ 基线。
 
@@ -62,9 +65,12 @@ depends-on: [eicode-tool, eicode-prompts]
 - 信任门槛:项目内两层首次生效前需目录信任(标记 `~/.eicode/projects/<cwd编码>/trusted`,
   TUI `/trust` 命令或状态提示);未信任前项目内两层整体忽略、用户级照常——防恶意 repo
   预置 local allow 提权。「始终允许」是显式信任动作,写入时无条件落标记(幂等)。
+  `Engine.Trusted()` 报告标记是否存在:项目级 `.eicode/mcp.yaml` 也以它为门槛(见 `eicode-mcp`)。
 - 层内后写覆盖先写;deny 三层都扫,ask/allow 按 local → project → user 首个命中层。
 - 模式匹配:前缀形 `git status *`(subject==prefix 或 startsWith(prefix+" "));
-  路径形含 `**`/`*`/`?` 分段通配;否则逐字相等;`tool: "*"` 通配所有工具。
+  路径形含 `**`/`*`/`?` 分段通配;否则逐字相等;`tool: "*"` 通配所有工具;工具字段的尾部 `*`
+  是工具名前缀通配(`mcp__grafana__*` 覆盖该 server 的全部工具)。没有判定主体的调用
+  (MCP 工具的参数里没有 command/path/pattern)只匹配 `pattern: "*"` 的规则。
 - bash 按子命令判定:deny/ask 命中任一子命令即中;**allow 须覆盖每个非只读子命令**
   (只读子命令免检但须至少一段命中规则)。
 
@@ -92,13 +98,15 @@ depends-on: [eicode-tool, eicode-prompts]
 - deny 不可越过:内置 deny 集与任何层显式 deny 排在档位、allow、记忆之前,且后三者
   无法触达已终局的拒绝。
 - plan 只读不可解除:plan 档 bash 白名单与非只读拒绝均为终局,先于危险分级与规则。
+- MCP 工具的询问基线不被服务端自报的标注解除;`auto_approve` 不会越过显式 deny/ask 规则。
 - 「始终允许」永不产生 deny 覆盖(写的是 allow 规则,排在第 6 步)。
 - Engine 无状态判定(档位随调用传入);WriteAlways/Trust 后必须 Reload。
 
 ## 测试
 
 - perm_test.go:判定链顺序(plan 终局/危险 deny 各档/确认级 user-once/沙箱边界与
-  symlink 逃逸/三层优先级/信任门槛/WriteAlways 生效/档位基线)。
+  symlink 逃逸/三层优先级/信任门槛/WriteAlways 生效/档位基线);mcp_test.go:MCP 基线、
+  auto_approve 与显式规则的关系、通道工具、server 通配与无主体匹配、Trusted 标记。
 - agent react_test.go:审批闭环(询问→应答→执行→证据)、拒绝回灌与级联。
 - store session_test.go:perm_rule 决策证据 JSONL 往返。
 - 已知测试陷阱:macOS 临时目录都在系统 temp 根内,沙箱越界用例须直构 Sandbox 并

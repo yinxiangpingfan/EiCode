@@ -13,7 +13,7 @@ depends-on: [eicode-prompts]
 
 ## 边界
 
-- 拥有:Tool 接口、Registry、六个内置工具、受限 Bash 白名单与受控执行、.gitignore 轻量匹配器、结果截断。
+- 拥有:Tool 接口、Registry、六个内置工具、受限 Bash 白名单与受控执行、.gitignore 轻量匹配器、结果截断、远端工具的参数预检与签名渲染、嵌套调用契约。
 - 依赖:llm(仅 `ToolDef` 类型，Specs 转换)、`eicode-prompts`(内置工具文案)。不依赖 agent/tui/store。
 - 不做:循环编排(在 agent)、权限判定与审批(在 perm 引擎,判定已前移至 agent 派发前)、操作系统级沙箱(受限 Bash 是命令白名单,不是沙箱)、.gitignore 全量语法(子集,见下)。
 
@@ -31,11 +31,14 @@ depends-on: [eicode-prompts]
 - **bash**：`bash -c` 在会话目录运行，合并 stdout/stderr。`timeout_ms` 为总时限（默认 120s，范围 1000–600000ms），与是否输出无关。超时或取消时，Unix 终止正在运行的命令进程组，其他平台终止直接进程；不追踪脱离进程组的子进程。清理时最多额外等待输出管道 250ms。保留已捕获输出及结束状态；非零退出码仍是正常工具结果。外部取消或截止中断执行时，结果同时标为非成功，不能由输出内容推断执行状态。
 - **Plan 门禁迁移**:原 Execute 入口的两个模式 if 已移除,语义原样移入 perm 引擎判定链第 0/4 步(见 `eicode-perm`);受限 Bash 校验与执行本体不变。受限 Bash 校验整条命令后才启动任何进程:词法切分(空白/单双引号字面串/单管道)+逐段白名单——pwd、ls(-lah1FdRtS 组合与路径)、head/tail(-N、-n N、-c N 与文件)、wc(-clwmL 与文件)、git log(-N、-n N、--oneline/--stat/-p/--follow/--all/--no-merges、-- 后版本/路径);重定向、替换、展开、通配、波浪号、脚本、测试及未识别语法/参数一律拒绝。校验后的 argv 直接 exec 可信可执行文件并串接管道，不再过 `bash -c`;受控环境(最小变量、PAGER/GIT_PAGER=cat、GIT_CONFIG_NOSYSTEM=1、GIT_TERMINAL_PROMPT=0),git log 强制 --no-textconv --no-ext-diff。拒绝按原调用 ID 回灌错误 Result,不终止循环。
 - **CanParallel 元数据**:read/glob/grep=true,write/edit/bash=false;Plan 不改变任何工具的并行性;执行调度归 agent。
+- **远端工具的参数预检**:MCP 工具没有 Go 结构体可解码,`CheckArgs` 按服务端 `inputSchema` 做顶层结构检查(对象、required 齐全、已声明属性的基本类型、enum、`additionalProperties: false` 下的多余字段);错误列出全部问题并附 `RenderSignature` 渲染的 TypeScript 签名与工具说明,模型一次即可自纠。仍不引入 JSON Schema 校验库;预检通过后以服务端的判定为准。直连远端工具与 codemode 脚本内调用共用。
+- **嵌套调用**:复合工具(如 `eicode-codemode`)在 Execute 期间经 ctx 里的 `tool.NestedCaller` 调用不在 Registry 里的工具,拿回 `NestedResult`(结果 + 权限证据 + 是否被拒)。调用器由 `eicode-agent` 实现,与模型直接调用走同一条判定与审批路径。
+- **运行期注册**:`exposure: direct` 的远端工具由 cmd 在目录就绪/变化时注册、消失时 `Unregister`;重名报错,追加在注册顺序末尾。
 
 ## 不变式
 
 - `Validate` 通过前不得执行会修改状态的操作。
-- 工具注册重名报错;SpecsFor 输出顺序=注册顺序且不随模式变化(声明层不裁剪,权限在 Execute 强制)。
+- 工具注册重名报错;Specs 输出顺序=注册顺序且不随模式变化(声明层不裁剪,权限在 Execute 强制);没配 MCP 时工具表与从前字节级一致(`codemode` 只在配置了走脚本的 server 时注册)。
 
 ## 测试
 

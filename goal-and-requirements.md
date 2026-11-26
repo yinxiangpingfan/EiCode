@@ -11,7 +11,7 @@ status: active
 
 ## Overview
 
-EiCode 是一个类 Claude Code 的终端 AI 编程助手,用 Go 开发。在多协议流式对话的基础上,已具备工具能力:统一工具接口与六个内置工具(读/写/改文件、搜文件、搜内容、执行命令),LLM 流式工具调用解析、执行与结果回灌,以及带护栏的 ReAct 循环(轮数预算、有序工具批次、终止与取消语义),并提供先探索后交计划的 Plan 模式。系统提示词按稳定模块优先级拼接,环境快照与运行时补充消息走对话通道,三协议接入前缀缓存策略(anthropic 顶层 cache_control、OpenAI 系 prompt_cache_key)。通过 YAML 配置在 Anthropic 协议、OpenAI 旧版(Chat Completions)与新版(Responses)协议之间切换,工具能力三家协议全支持,切协议不降级。
+EiCode 是一个类 Claude Code 的终端 AI 编程助手,用 Go 开发。在多协议流式对话的基础上,已具备工具能力:统一工具接口与六个内置工具(读/写/改文件、搜文件、搜内容、执行命令),LLM 流式工具调用解析、执行与结果回灌,以及带护栏的 ReAct 循环(轮数预算、有序工具批次、终止与取消语义),并提供先探索后交计划的 Plan 模式。系统提示词按稳定模块优先级拼接,环境快照与运行时补充消息走对话通道,三协议接入前缀缓存策略(anthropic 顶层 cache_control、OpenAI 系 prompt_cache_key)。通过 YAML 配置在 Anthropic 协议、OpenAI 旧版(Chat Completions)与新版(Responses)协议之间切换,工具能力三家协议全支持,切协议不降级。外部工具经 MCP 接入(stdio 与 Streamable HTTP,新旧协议、OAuth 登录):模型用一段 JavaScript(codemode)调用远端工具,每次调用照常过权限引擎。
 
 ## Problem
 
@@ -32,12 +32,14 @@ EiCode 是一个类 Claude Code 的终端 AI 编程助手,用 Go 开发。在多
    - 开发日志——详细调试信息(SSE 原始事件、HTTP 请求/响应摘要、协议适配细节),分级控制、默认低级别,写入独立日志文件;
    - 使用日志——常规运行记录(会话开始/结束、每轮请求耗时与用量、错误摘要),默认开启;
    - TUI 模式下均写文件,不污染终端界面。
+9. **MCP 接入与 codemode**:配置声明 MCP server 列表(用户级,项目级声明须先 `/trust`),启动后后台连接、断开惰性重连,需要 OAuth 的 http server 用 `/mcp login` 登录。远端工具默认不进模型工具列表:模型通过 `codemode` 工具写 JavaScript 调用它们(`await tools.mcp__<server>__<tool>({…})`),在脚本里现查工具名与参数;脚本里的每次调用与直接调用走同一条权限判定(可按 server 配 `auto_approve`);`exposure: direct` 的 server 把工具直接声明给模型。`/mcp` 查看状态;转录区一行展示一次脚本调用,展开可见脚本与内部每次调用。
 
 ## Non-Goals
 
-- 不做操作系统级沙箱(Seatbelt/landlock)与 MCP/外部工具的权限接入——归入后续日程(规则引擎已按 tool+pattern 泛化,未知工具按保守询问处理)。
-- 不做子 agent 委派与自动上下文压缩——归入后续日程。
-- 不做外部工具运行时热注册——补充消息通道已为其预留通知方式,注册与调用不在当前范围。
+- 不做操作系统级沙箱(Seatbelt/landlock)。
+- 不做 MCP 的 resources/prompts,也不响应服务端的反向请求(sampling、roots、elicitation):eicode 只消费 tools,依赖反向请求的工具以错误结果回灌。
+- 不在脚本里开放内置工具(read/write/bash 等仍只能直接调用),脚本输出只承载文本。
+- 不做子 agent 委派与自动上下文压缩。
 - 不做非流式(整体生成完再返回)的请求方式。
 
 ## Tech Notes
@@ -48,6 +50,7 @@ EiCode 是一个类 Claude Code 的终端 AI 编程助手,用 Go 开发。在多
 - 配置:YAML,单个配置文件,位置未确认(暂定 `~/.eicode/config.yaml`)。
 - 会话存储:本地 JSONL,每会话一个文件,按项目分目录,每轮带使用元数据;首条为环境快照记录(env);参照 Claude Code(`~/.claude/projects/…jsonl`)与 Codex(`~/.codex/sessions/…/rollout-*.jsonl`)的先例,会话文件即使用记录。
 - 日志:双通道均写文件;开发日志级别/开关由配置或环境变量控制(参照 Codex `~/.codex/log/codex-tui.log` 的分级方式)。
+- MCP:官方 `github.com/modelcontextprotocol/go-sdk`(握手/发现、传输、SSE 解析交给它);脚本运行时用纯 Go 的 goja 解释器。
 
 ## Success Conditions
 

@@ -21,6 +21,12 @@ parent: eicode-arch
 - `Reminder(text)` 统一包裹：`<system-reminder>` 标签 + 固定抬头（声明非用户输入、不直接回复）。
 - 注入时机与持久化归 `eicode-agent`；本包只维护文案：Plan 完整/精简指令（节奏见 agent SPEC）、git 变更补发文本、触顶收尾指令。
 
+## MCP 与 codemode
+
+- `codemode` 工具描述:怎么写脚本、怎么在脚本里发现工具、输出与失败语义、限制;字节级稳定,不含任何工具名单。
+- 系统提示词末尾的 `<mcp_servers>` 段只列 server(命名空间 + 一句话简介),工具名由模型在脚本里现查;server 新增/移除的补充消息只告知变化的 server。
+- 脚本结果(`Script completed/failed`、耗时、输出、`Script error:`)、参数预检说明、嵌套调用被拒的文案都由本包维护。
+
 ## 环境快照
 
 - `EnvBlock(...)` 渲染 `<env>` 块（cwd、git 分支/HEAD/脏状态、平台、日期），字段数据由 `internal/envsnap` 采集——本包只渲染不探测。
