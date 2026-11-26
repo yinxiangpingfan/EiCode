@@ -53,7 +53,7 @@ type functionCallItem struct {
 type functionCallOutputItem struct {
 	Type   string `json:"type"` // "function_call_output"
 	CallID string `json:"call_id"`
-	Output string `json:"output"`
+	Output any    `json:"output"` // 文本,或带图片时的内容片段数组
 }
 type wireTool struct {
 	Type        string          `json:"type"` // "function"
@@ -90,6 +90,22 @@ func effort(budget uint) string {
 	}
 }
 
+// toolResultContent 函数调用输出的内容:没有图片时是纯文本;带图片时是内容片段数组
+// (input_text 在前,input_image 的 data URL 在后)。
+func toolResultContent(tr *llm.ToolResult) any {
+	if len(tr.Images) == 0 {
+		return tr.Content
+	}
+	parts := []any{}
+	if tr.Content != "" {
+		parts = append(parts, map[string]any{"type": "input_text", "text": tr.Content})
+	}
+	for _, img := range tr.Images {
+		parts = append(parts, map[string]any{"type": "input_image", "image_url": img.DataURL()})
+	}
+	return parts
+}
+
 // toItems 内部消息 → input items(一条消息可展开多条)。
 // 政策:思考块仅当带 Signature(encrypted reasoning item)时回传(剥 id);
 // 明文思考文本不回传;tool_use → function_call;tool_result → function_call_output。
@@ -107,7 +123,7 @@ func toItems(m llm.Message) []json.RawMessage {
 				text += b.Text
 			case llm.BlockToolResult:
 				out = append(out, mustJSON(functionCallOutputItem{
-					Type: "function_call_output", CallID: b.ToolResult.ToolID, Output: b.ToolResult.Content,
+					Type: "function_call_output", CallID: b.ToolResult.ToolID, Output: toolResultContent(b.ToolResult),
 				}))
 			}
 		}

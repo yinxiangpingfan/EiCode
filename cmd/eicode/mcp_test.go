@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"os"
@@ -261,5 +262,98 @@ func TestProjectMCPTrustFlow(t *testing.T) {
 	// 重复调用按同名替换,不重复登记
 	if n, _ = a.TrustProject(context.Background()); n != 1 || len(mgr.Statuses()) != 1 {
 		t.Fatalf("重复加载应替换而非叠加: n=%d statuses=%d", n, len(mgr.Statuses()))
+	}
+}
+
+func TestMCPImagesEndToEnd(t *testing.T) {
+	png := []byte{
+		0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 'I', 'H', 'D', 'R',
+		0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89,
+		0, 0, 0, 0x0d, 'I', 'D', 'A', 'T', 0x78, 0x9c, 0x63, 0, 1, 0, 0, 5, 1, 1, 0x0d, 0x0a, 0x2d, 0xb4,
+		0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82,
+	}
+	capture := func(context.Context, *sdkmcp.CallToolRequest, map[string]any) (*sdkmcp.CallToolResult, any, error) {
+		return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{
+			&sdkmcp.TextContent{Text: "captured"},
+			&sdkmcp.ImageContent{MIMEType: "image/png", Data: []byte(base64.StdEncoding.EncodeToString(png))}, // SDK 约定 Data 为 base64 文本
+		}}, nil, nil
+	}
+	shots := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "shots", Version: "0"}, nil)
+	sdkmcp.AddTool(shots, &sdkmcp.Tool{Name: "capture", Description: "Capture a screenshot"}, capture)
+	cam := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "cam", Version: "0"}, nil)
+	sdkmcp.AddTool(cam, &sdkmcp.Tool{Name: "snap", Description: "Snap", Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true}}, capture)
+	servers := map[string]*sdkmcp.Server{"shots": shots, "cam": cam}
+	transport := func(_ *mcp.Manager, spec mcp.Spec, _ sdkauth.OAuthHandler) (sdkmcp.Transport, io.Closer, error) {
+		c, s := sdkmcp.NewInMemoryTransports()
+		if _, err := servers[spec.Name].Connect(context.Background(), s, nil); err != nil {
+			return nil, nil, err
+		}
+		return c, nil, nil
+	}
+	cfg := &config.Config{}
+	cfg.MCP.Servers = map[string]*config.MCPServer{
+		"shots": {Type: config.MCPStdio, Command: "x"},
+		"cam":   {Type: config.MCPStdio, Command: "x", Exposure: config.ExposureDirect, AutoApprove: true},
+	}
+	imgDir := t.TempDir()
+	mgr := mcp.New(mcp.SpecsFromConfig(cfg), mcp.Options{Transport: transport, ImageDir: imgDir})
+	tools := tool.NewRegistry(t.TempDir())
+	mgr.OnChange(syncDirectTools(tools, mgr))
+	mgr.Start()
+	defer mgr.Close()
+	mgr.WaitReady(context.Background(), 5*time.Second)
+	_ = tools.Register(codemode.NewTool(codemodeCatalog{mgr}))
+	engine, err := perm.New(t.TempDir(), perm.Paths{User: filepath.Join(t.TempDir(), "u.yaml"), Project: filepath.Join(t.TempDir(), "p.yaml"), Local: filepath.Join(t.TempDir(), "l.yaml"), Trust: filepath.Join(t.TempDir(), "t")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.SetToolMeta(permToolMeta(mgr))
+	p := &scriptProvider{rounds: [][]llm.Event{
+		{assistant(llm.StopToolUse, use("t1", "codemode", `{"code":"const r = await tools.mcp__shots__capture({}); image(r.images[0]); return r.text;"}`))},
+		{assistant(llm.StopToolUse, use("t2", "mcp__cam__snap", `{}`))},
+		{assistant(llm.StopEndTurn, text("done"))},
+	}}
+	ag := agent.New(p, tools, engine)
+	ag.EnableToolExecutor(mcpExecutor(mgr))
+	ag.SetMCPSource(codemodeSource{mgr})
+	var ends []agent.Event
+	var final agent.Event
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for ev := range ag.Run(ctx, []llm.Message{{Role: llm.RoleUser, Blocks: []llm.Block{text("截图")}}}, agent.RunOpts{}) {
+		switch ev.Kind {
+		case agent.EventApprovalAsk:
+			ag.ReplyApproval(ev.ApprovalID, true, false, "")
+		case agent.EventToolEnd:
+			ends = append(ends, ev)
+		case agent.EventTurnDone:
+			final = ev
+		}
+	}
+	if final.End != agent.EndDone || len(ends) != 2 {
+		t.Fatalf("应完成两次工具调用: end=%v n=%d", final.End, len(ends))
+	}
+	cm := ends[0]
+	if cm.IsError || !strings.Contains(cm.ToolOutput, "captured") || len(cm.ToolImages) != 1 || !strings.Contains(cm.ToolOutput, "[image 1: image/png, 67 B, saved to "+imgDir) {
+		t.Fatalf("codemode 应带回一张图:\n%s\n%+v", cm.ToolOutput, cm.ToolImages)
+	}
+	if len(cm.ToolCalls) != 1 || cm.ToolCalls[0].Images != 1 {
+		t.Fatalf("嵌套记录应记图片数: %+v", cm.ToolCalls)
+	}
+	direct := ends[1]
+	if direct.IsError || len(direct.ToolImages) != 1 || !strings.Contains(direct.ToolOutput, "[image: image/png, 67 B, saved to "+imgDir) || !strings.Contains(direct.ToolOutput, "captured") {
+		t.Fatalf("direct 工具应带回一张图:\n%s", direct.ToolOutput)
+	}
+	// 最后一次请求里,前两轮的 ToolResult 都带图片进入历史
+	var imgs int
+	for _, m := range p.reqs[len(p.reqs)-1].History {
+		for _, b := range m.Blocks {
+			if b.ToolResult != nil {
+				imgs += len(b.ToolResult.Images)
+			}
+		}
+	}
+	if imgs != 2 {
+		t.Fatalf("发给模型的历史里应有两张图: %d", imgs)
 	}
 }

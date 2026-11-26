@@ -617,23 +617,59 @@ func TestToolNameAndIdentifier(t *testing.T) {
 }
 
 func TestCallResultMapping(t *testing.T) {
+	imgDir := t.TempDir()
+	png := base64.StdEncoding.EncodeToString([]byte("png-bytes"))
 	res := &sdkmcp.CallToolResult{Content: []sdkmcp.Content{
 		&sdkmcp.TextContent{Text: "line1"},
-		&sdkmcp.ImageContent{MIMEType: "image/png", Data: make([]byte, 2048)},
+		&sdkmcp.ImageContent{MIMEType: "image/png", Data: []byte(png)},
 		&sdkmcp.EmbeddedResource{Resource: &sdkmcp.ResourceContents{URI: "file:///a", Text: "embedded text"}},
 		&sdkmcp.EmbeddedResource{Resource: &sdkmcp.ResourceContents{URI: "file:///b", Blob: []byte("xy")}},
 		&sdkmcp.ResourceLink{URI: "https://x", Name: "x"},
 	}}
-	got := callResult(res)
-	want := "line1\n[image: image/png, 2.0 KB 未展示]\nembedded text\n[resource: file:///b (binary, 2 B) 未展示]\n[resource link: https://x · x]"
-	if got.Text != want || got.IsError {
-		t.Fatalf("映射不符:\n%s", got.Text)
+	got := callResult(res, imgDir)
+	want := "line1\n[image: image/png, 9 B, saved to " + imgDir + "/"
+	if got.IsError || len(got.Images) != 1 || got.Images[0].MIMEType != "image/png" || string(got.Images[0].Data) != "png-bytes" ||
+		!strings.HasPrefix(got.Images[0].Path, filepath.Join(imgDir)) || !strings.Contains(got.Text, want) ||
+		!strings.HasSuffix(got.Text, "\nembedded text\n[resource: file:///b (binary, 2 B) 未展示]\n[resource link: https://x · x]") {
+		t.Fatalf("映射不符:\n%s\n%+v", got.Text, got.Images)
 	}
-	if got := callResult(&sdkmcp.CallToolResult{StructuredContent: map[string]any{"a": 1}}); got.Text != "{\n  \"a\": 1\n}" {
+	if saved, err := os.ReadFile(got.Images[0].Path); err != nil || string(saved) != "png-bytes" {
+		t.Fatalf("临时副本不符: %v %q", err, saved)
+	}
+	if got := callResult(&sdkmcp.CallToolResult{StructuredContent: map[string]any{"a": 1}}, imgDir); got.Text != "{\n  \"a\": 1\n}" {
 		t.Fatalf("无文本时应输出 structuredContent: %q", got.Text)
 	}
-	if got := callResult(&sdkmcp.CallToolResult{IsError: true}); !got.IsError || got.Text != "" {
+	if got := callResult(&sdkmcp.CallToolResult{IsError: true}, imgDir); !got.IsError || got.Text != "" {
 		t.Fatalf("isError 透传: %+v", got)
+	}
+}
+
+func TestCallResultImageLimits(t *testing.T) {
+	imgDir := t.TempDir()
+	big := base64.StdEncoding.EncodeToString(make([]byte, MaxImageBytes+1))
+	var content []sdkmcp.Content
+	for i := 0; i < MaxImagesPerResult+2; i++ {
+		content = append(content, &sdkmcp.ImageContent{MIMEType: "image/png", Data: []byte(base64.StdEncoding.EncodeToString([]byte("ok")))})
+	}
+	content = append(content, &sdkmcp.ImageContent{MIMEType: "image/png", Data: []byte(big)}, &sdkmcp.ImageContent{MIMEType: "image/png", Data: []byte("!!!not base64")})
+	got := callResult(&sdkmcp.CallToolResult{Content: content}, imgDir)
+	if len(got.Images) != MaxImagesPerResult {
+		t.Fatalf("应恰好保留 %d 张: %d", MaxImagesPerResult, len(got.Images))
+	}
+	for _, want := range []string{"more than 20 images in one result", "exceeds the 5.0 MB limit", "invalid base64"} {
+		if !strings.Contains(got.Text, want) {
+			t.Fatalf("占位符应含 %q:\n%s", want, got.Text)
+		}
+	}
+	// 总量上限:4 张 4.5 MB 的图,前三张 13.5 MB 放行,第四张超出 16 MB 总量
+	mid := base64.StdEncoding.EncodeToString(make([]byte, 9<<19))
+	content = nil
+	for i := 0; i < 4; i++ {
+		content = append(content, &sdkmcp.ImageContent{MIMEType: "image/png", Data: []byte(mid)})
+	}
+	got = callResult(&sdkmcp.CallToolResult{Content: content}, imgDir)
+	if len(got.Images) != 3 || !strings.Contains(got.Text, "exceed the 16.0 MB total limit") {
+		t.Fatalf("总量上限: %d 张\n%s", len(got.Images), got.Text)
 	}
 }
 

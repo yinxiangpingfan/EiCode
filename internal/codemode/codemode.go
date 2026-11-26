@@ -48,6 +48,8 @@ const (
 	DefaultTimeout = 120 * time.Second
 	MaxTimeout     = 600 * time.Second
 	MaxCalls       = 64
+	MaxImages      = 20       // 每段脚本最多交给模型的图片数
+	MaxImageBytes  = 16 << 20 // 每段脚本图片总量上限(解码后)
 )
 
 var codemodeSchema = json.RawMessage(`{"type":"object","properties":{"code":{"type":"string","description":` +
@@ -74,7 +76,7 @@ func NewTool(cat Catalog) tool.Tool {
 				return tool.Output{Content: err.Error()}, nil
 			}
 			res := Run(ctx, cat, tool.NestedCallerFrom(ctx), code)
-			return tool.Output{Content: res.Text, Interrupted: res.Interrupted}, nil
+			return tool.Output{Content: res.Text, Images: res.Images, Interrupted: res.Interrupted}, nil
 		},
 	}
 }
@@ -91,7 +93,8 @@ func codeFromArgs(args json.RawMessage) (string, error) {
 
 // Result 一次脚本执行的结局。
 type Result struct {
-	Text        string // 回灌给模型的完整文本
+	Text        string       // 回灌给模型的完整文本(图片以带路径的占位行表示)
+	Images      []tool.Image // 脚本用 image() 交给模型的图片(进 ToolResult.Images)
 	IsError     bool
 	Interrupted bool // 因 ctx 取消(用户中断)而止
 }
@@ -164,6 +167,7 @@ func interrupt(vm *goja.Runtime, cause error) {
 func (o outcome) format(elapsed time.Duration, out *outputCollector) Result {
 	return Result{
 		Text:    prompts.CodemodeResult(o.ok, fmt.Sprintf("%.1f", elapsed.Seconds()), out.render(o.retText), o.errText),
+		Images:  out.imageList(),
 		IsError: !o.ok,
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -22,6 +24,7 @@ type Options struct {
 	Transport     transportFactory  // nil = defaultTransport(测试可注入)
 	BaseTransport http.RoundTripper // http 传输层的底层 RoundTripper(测试可注入)
 	OAuthClient   *http.Client      // OAuth 元数据与令牌请求用的 HTTP 客户端
+	ImageDir      string            // 工具结果里图片的临时副本目录;空 = os.TempDir()/eicode/images
 }
 
 // firstTurnWait 首个用户请求前等待 server 连接的上限。
@@ -276,6 +279,14 @@ func (m *Manager) Logout(name string) error {
 	s.drop()
 	s.setState(StateNeedLogin, "已退出登录")
 	return nil
+}
+
+// imageDir 图片临时副本目录(缺省系统临时目录下)。
+func (m *Manager) imageDir() string {
+	if m.opts.ImageDir != "" {
+		return m.opts.ImageDir
+	}
+	return filepath.Join(os.TempDir(), "eicode", "images")
 }
 
 // newAuth 按声明决定是否挂 OAuth 处理器:只有未配置 Authorization 头的 http server 且配置了

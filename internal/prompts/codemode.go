@@ -30,6 +30,7 @@ const (
 	CodemodeScriptFailed    = "Script failed"
 	CodemodeOutputHeader    = "Output:"
 	CodemodeTextDivider     = "==> text %d/%d <=="
+	CodemodeImageLine       = "[image %d: %s, %s, saved to %s]"
 	CodemodeConsoleOpen     = "<console_output>"
 	CodemodeConsoleClose    = "</console_output>"
 )

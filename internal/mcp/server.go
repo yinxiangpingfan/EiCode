@@ -302,7 +302,7 @@ func (s *server) callOnce(ctx context.Context, session *sdkmcp.ClientSession, to
 	if len(res.InputRequests) > 0 || res.RequestState != "" {
 		return Result{}, fmt.Errorf("server 要求客户端补充输入(elicitation/sampling 等),eicode 暂不支持")
 	}
-	return callResult(res), nil
+	return callResult(res, s.m.imageDir()), nil
 }
 
 // arguments 空参数补成空对象;否则原样透传 JSON。

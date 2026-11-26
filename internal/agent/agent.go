@@ -83,6 +83,7 @@ type Event struct {
 	ToolScript    string           // ToolEnd:codemode 的脚本源码
 	ToolCalls     []llm.NestedCall // ToolEnd:codemode 内部的嵌套调用(按发生顺序)
 	Spill         string           // ToolEnd:超限结果的完整输出落盘路径
+	ToolImages    []llm.Image      // ToolEnd:工具结果里的图片(进模型;文本里有占位行)
 	IsError       bool             // ToolEnd:是否工具错误
 	ElapsedMS     int64            // ToolEnd
 	PermRuleID    string           // ToolEnd/ApprovalAsk:生效判定(决策证据)
@@ -550,7 +551,7 @@ func (r *runner) execOne(ctx context.Context, u llm.ToolUse) llm.Block {
 		Kind: EventToolEnd, ToolID: u.ID, ToolName: u.Name,
 		ResultSummary: summarizeResult(res.Content), ToolOutput: res.Content, ToolDiff: res.Diff,
 		IsError: res.IsError, ElapsedMS: elapsed,
-		PermRuleID: evRuleID, PermReason: evReason, ToolScript: script, ToolCalls: calls, Spill: res.Spill,
+		PermRuleID: evRuleID, PermReason: evReason, ToolScript: script, ToolCalls: calls, Spill: res.Spill, ToolImages: res.Images,
 	})
 	b := resultBlock(u, res.Content, res.IsError)
 	b.ToolResult.Diff = res.Diff
@@ -558,6 +559,7 @@ func (r *runner) execOne(ctx context.Context, u llm.ToolUse) llm.Block {
 	b.ToolResult.PermReason = evReason
 	b.ToolResult.Calls = calls
 	b.ToolResult.Spill = res.Spill
+	b.ToolResult.Images = res.Images
 	return b
 }
 

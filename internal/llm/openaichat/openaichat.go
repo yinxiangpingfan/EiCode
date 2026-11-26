@@ -116,7 +116,7 @@ func toWire(m llm.Message, deepseek bool) []wireMsg {
 			case llm.BlockText:
 				text += b.Text
 			case llm.BlockToolResult:
-				out = append(out, wireMsg{Role: "tool", ToolCallID: b.ToolResult.ToolID, Content: b.ToolResult.Content})
+				out = append(out, wireMsg{Role: "tool", ToolCallID: b.ToolResult.ToolID, Content: toolResultContent(b.ToolResult)})
 			}
 		}
 		if text != "" {
@@ -124,6 +124,22 @@ func toWire(m llm.Message, deepseek bool) []wireMsg {
 		}
 	}
 	return out
+}
+
+// toolResultContent 工具消息的内容:没有图片时是纯文本;带图片时是内容片段数组
+// (text 在前,image_url 的 data URL 在后)。
+func toolResultContent(tr *llm.ToolResult) any {
+	if len(tr.Images) == 0 {
+		return tr.Content
+	}
+	parts := []any{}
+	if tr.Content != "" {
+		parts = append(parts, map[string]any{"type": "text", "text": tr.Content})
+	}
+	for _, img := range tr.Images {
+		parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": img.DataURL()}})
+	}
+	return parts
 }
 
 type chunk struct {

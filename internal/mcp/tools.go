@@ -35,9 +35,9 @@ func (m *Manager) Tools(info *ServerInfo) []tool.Tool {
 					return tool.Output{}, err // 未能执行(传输/协议错误):错误文案即回灌
 				}
 				if res.IsError {
-					return tool.Output{}, errors.New(res.Text) // 工具自报错误:原文回灌并标为错误
+					return tool.Output{Content: res.Text, Images: res.Images}, errors.New(res.Text) // 工具自报错误:原文与图片回灌并标为错误
 				}
-				return tool.Output{Content: res.Text}, nil
+				return tool.Output{Content: res.Text, Images: res.Images}, nil
 			},
 		})
 	}

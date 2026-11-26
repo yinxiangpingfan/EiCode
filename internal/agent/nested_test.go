@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -294,5 +295,57 @@ func TestMCPPromptSectionAndChangeReminder(t *testing.T) {
 	req6 := run()
 	if strings.Contains(req6.System, "mcp__coffee") || !strings.Contains(req6.System, "- mcp__grafana: 查指标") || !strings.Contains(req6.System, "mcp__docs: 文档检索") {
 		t.Fatalf("新会话应重建 server 段:\n%s", req6.System)
+	}
+}
+
+// fakeCodemodeImages 收集嵌套调用带回的图片并放进自己的输出(模拟 codemode 的 image())。
+func registerFakeCodemodeImages(t *testing.T, r *tool.Registry) {
+	t.Helper()
+	err := r.Register(tool.Tool{
+		Name: "codemode", Description: "fake codemode with images", Schema: json.RawMessage(`{"type":"object"}`),
+		Validate: func(json.RawMessage) error { return nil },
+		Execute: func(ctx context.Context, args json.RawMessage) (tool.Output, error) {
+			var a struct {
+				Targets []string `json:"targets"`
+			}
+			_ = json.Unmarshal(args, &a)
+			caller := tool.NestedCallerFrom(ctx)
+			var out tool.Output
+			for _, name := range a.Targets {
+				res := caller.CallNested(ctx, name, json.RawMessage(`{}`))
+				out.Images = append(out.Images, res.Images...)
+			}
+			out.Content = fmt.Sprintf("got %d images", len(out.Images))
+			return out, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNestedImagesReachToolResult(t *testing.T) {
+	cwd := t.TempDir()
+	r := tool.NewRegistry(cwd)
+	registerFakeCodemodeImages(t, r)
+	png := []byte("png-bytes")
+	ex := ToolExecutor(func(_ context.Context, name string, _ json.RawMessage) (tool.Result, error) {
+		return tool.Result{Output: tool.Output{Content: "shot", Images: []llm.Image{{MIMEType: "image/png", Data: png, Path: "/tmp/x.png"}}}}, nil
+	})
+	code := `{"code":"x","targets":["mcp__grafana__query","mcp__grafana__query"]}`
+	a := New(&fakeProvider{rounds: [][]llm.Event{
+		{doneMsg(useBlock("c1", "codemode", code))},
+		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "done"})},
+	}}, r, mcpTestEngine(t, cwd))
+	a.EnableToolExecutor(ex)
+	end, result := runNested(t, a, code, nil)
+	if end.IsError || end.ToolOutput != "got 2 images" || len(end.ToolImages) != 2 || string(end.ToolImages[0].Data) != "png-bytes" {
+		t.Fatalf("图片应随事件带回: output=%q images=%+v", end.ToolOutput, end.ToolImages)
+	}
+	if len(end.ToolCalls) != 2 || end.ToolCalls[0].Images != 1 {
+		t.Fatalf("嵌套记录应记下图片数: %+v", end.ToolCalls)
+	}
+	if result.ToolResult == nil || len(result.ToolResult.Images) != 2 {
+		t.Fatalf("ToolResult 应带图片进入历史: %+v", result.ToolResult)
 	}
 }

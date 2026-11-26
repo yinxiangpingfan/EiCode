@@ -65,7 +65,7 @@ mcp:
 ```
 
 - OAuth 登录的 token 存 `~/.eicode/mcp-auth.json`(0600),自动刷新;启动过程不会弹浏览器,`/mcp login <server>` 才开始登录。
-- 缺省(`exposure: codemode`)MCP 工具**不进入模型的工具列表**:模型通过 `codemode` 工具写一段 JavaScript 调用它们——`await tools.mcp__<server>__<tool>({ ...args })`,工具名与参数在脚本里用 `describeNamespace("mcp__<server>")`、`describeTool`、`searchTools` 现查;每次调用都过权限引擎(default 档询问,`auto_approve` 的 server 免问)。转录区里一次 `codemode` 调用显示为一行,展开可看脚本与每次内部调用。系统提示词末尾的 `<mcp_servers>` 段列出可用的 server,之后新增的会以提醒消息告知。
+- 缺省(`exposure: codemode`)MCP 工具**不进入模型的工具列表**:模型通过 `codemode` 工具写一段 JavaScript 调用它们——`await tools.mcp__<server>__<tool>({ ...args })` 恒返回 `{ text, images }`,工具名与参数在脚本里用 `describeNamespace("mcp__<server>")`、`describeTool`、`searchTools` 现查;MCP 工具返回的截图、图表用 `image(img)` 交给模型(每张另存临时副本,结果里给路径;每张 ≤5 MB、每次结果 ≤20 张且 ≤16 MB),`exposure: direct` 的工具应答里的图片直接给模型;每次调用都过权限引擎(default 档询问,`auto_approve` 的 server 免问)。转录区里一次 `codemode` 调用显示为一行,展开可看脚本与每次内部调用。系统提示词末尾的 `<mcp_servers>` 段列出可用的 server,之后新增的会以提醒消息告知。
 - `exposure: direct` 的 server 把工具直接声明给模型(带完整参数 schema),适合只有一两个工具的 server。
 - 项目级声明:`<项目>/.eicode/mcp.yaml`(同样的 `mcp.servers`),与用户级合并、同名时项目级整项覆盖;只在 `/trust` 信任项目后生效(防止恶意仓库借 `command` 执行任意命令)。未信任时启动提示,`/trust` 后立即在后台连接。
 

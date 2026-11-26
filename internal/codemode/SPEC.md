@@ -19,9 +19,9 @@ depends-on: [eicode-tool, eicode-prompts]
 
 ## 脚本环境
 
-- `tools` 是 Proxy:键为完整工具名与标识符变体(`-`→`_`);访问不存在的名字抛 `TypeError` 并附本地搜到的相近名字。`tools.<name>(args)` 返回 Promise:参数必须是对象 → `tool.CheckArgs` 按目录里的 schema 预检(错误附完整签名,模型一次即可自纠)→ 调用预算 → 在别的 goroutine 调 `NestedCaller` → 结果经事件循环 resolve 文本 / reject 带原文的错误(权限拒绝、工具自报错误、传输失败)。
+- `tools` 是 Proxy:键为完整工具名与标识符变体(`-`→`_`);访问不存在的名字抛 `TypeError` 并附本地搜到的相近名字。`tools.<name>(args)` 返回 Promise:参数必须是对象 → `tool.CheckArgs` 按目录里的 schema 预检(错误附完整签名,模型一次即可自纠)→ 调用预算 → 在别的 goroutine 调 `NestedCaller` → 结果经事件循环 resolve 为对象 `{ text, images }`(`images` 每项 `{ mimeType, data(base64), path }`,类型恒定,多数工具为空数组)/ reject 带原文的错误(权限拒绝、工具自报错误、传输失败)。
 - 查找函数:`ALL_TOOLS`(`{name, description}`)、`searchTools(query, {limit?, namespace?})`(名称命中优先于描述命中、多词全中、默认 8 条、可按 server 过滤)、`describeTool(name)`(描述 + `tool.RenderSignature` 的 TypeScript 签名)、`describeNamespace(name)`(接受 coffee、mcp__coffee、mcp-coffee;返回 server 的说明、instructions 与工具名)。查不到返回 `undefined`。
-- 输出:`text(v)`(字符串原样,其余 JSON)、`console.log/info/warn/error/debug`、顶层 `return`、`exit()`(立即按成功结束并忽略其后的输出与调用)。
+- 输出:`text(v)`(字符串原样,其余 JSON)、`console.log/info/warn/error/debug`、顶层 `return`、`exit()`(立即按成功结束并忽略其后的输出与调用)。`image(img)` 把一张图交给模型(接受 `images` 数组的元素,也接受 MCP 原始图片块):校验类型与 base64、每段脚本 ≤20 张且 ≤16 MB、没有临时副本就写一份;图片只在脚本显式 `image()` 时才回模型,只 `return` 带图的对象不会输出图片。图片随 `Result.Images` 交给工具层,文本里每张一行 `[image N: <类型>, <大小>, saved to <路径>]`,排在文本项之后、console 块之前。
 - 选项行:首行 `// @options: {"timeout_ms": N}`,缺省 120s、上限 600s;不是合法 JSON、未知字段、超出上限都在运行前报错;选项行替换为空行,堆栈行号与用户代码一致。
 - 限制:每段脚本最多 64 次调用;脚本结束时仍在进行的调用被取消;等待永不 settle 的 Promise 不做即时检测,靠超时结束。
 - 失败语义:单个调用失败只 reject 它自己的 Promise(脚本可捕获后继续);脚本抛错才使整段失败,已执行的调用不回滚。

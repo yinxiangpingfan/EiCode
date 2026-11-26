@@ -41,4 +41,4 @@ status: draft
 - 目录项:`Name`(server 侧原名)、`Title`、`Description`、`InputSchema`(原始 JSON)、`ReadOnly`(annotations.readOnlyHint,服务端自报、不可信)、`Destructive`(destructiveHint,缺省 true);server 级:`Instructions`、自报名称与版本、配置 `description`;`Summary()` 取配置 description 首行,否则 instructions 首行。
 - eicode 侧工具名 `mcp__<server>__<tool>`(server 名净化为标识符),超过 64 字符时截断工具部分并加稳定哈希后缀;`Resolve` 由 eicode 侧名反查 server 与原名。
 - `Tools(info)` 把 `exposure: direct` 的 server 打包成 `tool.Tool`:`Validate` 用 `tool.CheckArgs` 预检,`Execute` 走 `Call`;元数据取自标注(只有只读标注的可并发、可在 plan 档用)。
-- 结果映射:文本块拼接;图片、音频、二进制资源以占位符表示(工具结果只承载文本);没有文本块时输出 `structuredContent` 的 JSON;`isError` 透传为失败。之后走 Registry 的统一截断。
+- 结果映射:文本块拼接;图片解码后进入 `Result.Images` 并写一份临时副本(0600,缺省 `os.TempDir()/eicode/images/`),文本里对每张图有一行 `[image: <类型>, <大小>, saved to <路径>]`;上限:每张 ≤5 MB、每次结果 ≤20 张且总量 ≤16 MB,超出的换成 `[image omitted: <原因>]`;音频、二进制资源以占位符表示;没有文本块时输出 `structuredContent` 的 JSON;`isError` 透传为失败。之后文本走 Registry 的统一截断/落盘。直连工具的 `Tools()` 把 `Images` 一并放进 `Output`。

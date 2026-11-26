@@ -4,6 +4,7 @@ package llm
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 )
 
@@ -47,6 +48,22 @@ type ToolResult struct {
 	Calls []NestedCall `json:"-"`
 	// 超限结果的完整输出落盘路径:仅持久化与展示,不参与协议编码(路径已写在 Content 里)。
 	Spill string `json:"-"`
+	// 工具结果里的图片(MCP 工具返回的截图、图表):由各适配器编码成各家格式;
+	// 回灌文本里对每张图片有一行占位说明。
+	Images []Image `json:"-"`
+}
+
+// Image 工具结果里的一张图片(解码后的字节)。Path 是给用户打开的临时副本路径
+// (也写进回灌文本),不参与协议编码。
+type Image struct {
+	MIMEType string
+	Data     []byte
+	Path     string `json:"-"`
+}
+
+// DataURL 图片的 data URL(适配器编码用)。
+func (i Image) DataURL() string {
+	return "data:" + i.MIMEType + ";base64," + base64.StdEncoding.EncodeToString(i.Data)
 }
 
 // NestedCall 复合工具内部的一次工具调用(展示与持久化用)。
@@ -59,6 +76,7 @@ type NestedCall struct {
 	PermRuleID string `json:"perm_rule,omitempty"`
 	PermReason string `json:"perm_reason,omitempty"`
 	ElapsedMS  int64  `json:"elapsed_ms"`
+	Images     int    `json:"images,omitempty"` // 带回的图片数(本体在所属工具结果的 Images 里)
 }
 
 // Block 顺序保留的内容块。

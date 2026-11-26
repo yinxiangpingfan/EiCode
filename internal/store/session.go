@@ -5,6 +5,7 @@ package store
 import (
 	"bufio"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -70,6 +71,14 @@ type blockJSON struct {
 	PermReason string           `json:"perm_reason,omitempty"` // 决策证据:判定原因(仅拒绝/询问时有)
 	Calls      []llm.NestedCall `json:"calls,omitempty"`       // 复合工具内部的嵌套调用(codemode)
 	Spill      string           `json:"spill,omitempty"`       // 超限结果的完整输出落盘路径
+	Images     []imageJSON      `json:"images,omitempty"`      // 工具结果里的图片(base64 内联)
+}
+
+// imageJSON 会话文件里的一张图片:类型与 base64 数据内联,临时副本路径仅供展示。
+type imageJSON struct {
+	MIME string `json:"mime"`
+	Data string `json:"data"`
+	Path string `json:"path,omitempty"`
 }
 
 func toMsgJSON(m llm.Message) msgJSON {
@@ -114,6 +123,9 @@ func toBlockJSON(b llm.Block) blockJSON {
 			j.PermReason = b.ToolResult.PermReason
 			j.Calls = b.ToolResult.Calls
 			j.Spill = b.ToolResult.Spill
+			for _, img := range b.ToolResult.Images {
+				j.Images = append(j.Images, imageJSON{MIME: img.MIMEType, Data: base64.StdEncoding.EncodeToString(img.Data), Path: img.Path})
+			}
 		}
 	}
 	return j
@@ -129,11 +141,24 @@ func fromBlockJSON(j blockJSON) llm.Block {
 		b.ToolUse = &llm.ToolUse{ID: j.ToolID, Name: j.ToolName, Input: j.ToolInput}
 	case "tool_result":
 		b.Kind = llm.BlockToolResult
-		b.ToolResult = &llm.ToolResult{ToolID: j.ToolID, Name: j.ToolName, Content: j.Content, IsError: j.IsError, Diff: j.Diff, PermRuleID: j.PermRuleID, PermReason: j.PermReason, Calls: j.Calls, Spill: j.Spill}
+		b.ToolResult = &llm.ToolResult{ToolID: j.ToolID, Name: j.ToolName, Content: j.Content, IsError: j.IsError, Diff: j.Diff, PermRuleID: j.PermRuleID, PermReason: j.PermReason, Calls: j.Calls, Spill: j.Spill, Images: imagesFrom(j.Images)}
 	default:
 		b.Kind = llm.BlockText
 	}
 	return b
+}
+
+// imagesFrom 会话文件里的图片记录 → 内存形态(解码失败或类型为空的条目跳过)。
+func imagesFrom(js []imageJSON) []llm.Image {
+	var out []llm.Image
+	for _, j := range js {
+		data, err := base64.StdEncoding.DecodeString(j.Data)
+		if err != nil || j.MIME == "" {
+			continue
+		}
+		out = append(out, llm.Image{MIMEType: j.MIME, Data: data, Path: j.Path})
+	}
+	return out
 }
 
 type msgJSON struct {

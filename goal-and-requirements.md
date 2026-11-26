@@ -32,7 +32,7 @@ EiCode 是一个类 Claude Code 的终端 AI 编程助手,用 Go 开发。在多
    - 开发日志——详细调试信息(SSE 原始事件、HTTP 请求/响应摘要、协议适配细节),分级控制、默认低级别,写入独立日志文件;
    - 使用日志——常规运行记录(会话开始/结束、每轮请求耗时与用量、错误摘要),默认开启;
    - TUI 模式下均写文件,不污染终端界面。
-9. **MCP 接入与 codemode**:配置声明 MCP server 列表(用户级,项目级声明须先 `/trust`),启动后后台连接、断开惰性重连,需要 OAuth 的 http server 用 `/mcp login` 登录。远端工具默认不进模型工具列表:模型通过 `codemode` 工具写 JavaScript 调用它们(`await tools.mcp__<server>__<tool>({…})`),在脚本里现查工具名与参数;脚本里的每次调用与直接调用走同一条权限判定(可按 server 配 `auto_approve`);`exposure: direct` 的 server 把工具直接声明给模型。`/mcp` 查看状态;转录区一行展示一次脚本调用,展开可见脚本与内部每次调用。
+9. **MCP 接入与 codemode**:配置声明 MCP server 列表(用户级,项目级声明须先 `/trust`),启动后后台连接、断开惰性重连,需要 OAuth 的 http server 用 `/mcp login` 登录。远端工具默认不进模型工具列表:模型通过 `codemode` 工具写 JavaScript 调用它们(`await tools.mcp__<server>__<tool>({…})`),在脚本里现查工具名与参数;工具返回的截图、图表经脚本的 `image()` 进入模型;脚本里的每次调用与直接调用走同一条权限判定(可按 server 配 `auto_approve`);`exposure: direct` 的 server 把工具直接声明给模型。`/mcp` 查看状态;转录区一行展示一次脚本调用,展开可见脚本与内部每次调用。
 
 ## Non-Goals
 

@@ -33,6 +33,7 @@ depends-on: [eicode-prompts]
 - **CanParallel 元数据**:read/glob/grep=true,write/edit/bash=false;Plan 不改变任何工具的并行性;执行调度归 agent。
 - **远端工具的参数预检**:MCP 工具没有 Go 结构体可解码,`CheckArgs` 按服务端 `inputSchema` 做顶层结构检查(对象、required 齐全、已声明属性的基本类型、enum、`additionalProperties: false` 下的多余字段);错误列出全部问题并附 `RenderSignature` 渲染的 TypeScript 签名与工具说明,模型一次即可自纠。仍不引入 JSON Schema 校验库;预检通过后以服务端的判定为准。直连远端工具与 codemode 脚本内调用共用。
 - **嵌套调用**:复合工具(如 `eicode-codemode`)在 Execute 期间经 ctx 里的 `tool.NestedCaller` 调用不在 Registry 里的工具,拿回 `NestedResult`(结果 + 权限证据 + 是否被拒)。调用器由 `eicode-agent` 实现,与模型直接调用走同一条判定与审批路径。
+- **图片**:`Output.Images`(`llm.Image`:类型、解码后字节、临时副本路径)随 `Result` 透传,不参与文本的截断/落盘;文本里对每张图有一行带路径的占位说明。
 - **运行期注册**:`exposure: direct` 的远端工具由 cmd 在目录就绪/变化时注册、消失时 `Unregister`;重名报错,追加在注册顺序末尾。
 
 ## 不变式

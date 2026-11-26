@@ -1,18 +1,33 @@
 package mcp
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"time"
+
+	"eicode/internal/tool"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// callResult 把 tools/call 的应答映射为文本结果:文本块拼接;图片、音频与二进制资源
-// 以占位符表示(工具结果只承载文本);没有文本块时输出 structuredContent 的 JSON;
-// isError 透传为失败。直连工具与脚本内调用共用。
-func callResult(res *sdkmcp.CallToolResult) Result {
+// 图片上限:每张 ≤ 5 MB(解码后)、每次结果 ≤ 20 张且总量 ≤ 16 MB;超出的以文字占位符表示。
+const (
+	MaxImageBytes      = 5 << 20
+	MaxImagesPerResult = 20
+	MaxImageTotalBytes = 16 << 20
+)
+
+// callResult 把 tools/call 的应答映射为结果:文本块拼接;图片解码后进入 Images 并写一份
+// 临时副本,文本里对每张图有一行带路径的占位说明;音频与二进制资源以占位符表示;
+// 没有文本块时输出 structuredContent 的 JSON;isError 透传为失败。直连工具与脚本内调用共用。
+func callResult(res *sdkmcp.CallToolResult, imageDir string) Result {
 	var parts []string
+	var images []tool.Image
+	total := 0
 	for _, c := range res.Content {
 		switch v := c.(type) {
 		case *sdkmcp.TextContent:
@@ -20,7 +35,12 @@ func callResult(res *sdkmcp.CallToolResult) Result {
 				parts = append(parts, v.Text)
 			}
 		case *sdkmcp.ImageContent:
-			parts = append(parts, fmt.Sprintf("[image: %s, %s 未展示]", mimeOr(v.MIMEType, "image"), humanSize(len(v.Data))))
+			img, line, ok := decodeImage(v, imageDir, len(images), total)
+			if ok {
+				images = append(images, img)
+				total += len(img.Data)
+			}
+			parts = append(parts, line)
 		case *sdkmcp.AudioContent:
 			parts = append(parts, fmt.Sprintf("[audio: %s, %s 未展示]", mimeOr(v.MIMEType, "audio"), humanSize(len(v.Data))))
 		case *sdkmcp.EmbeddedResource:
@@ -52,7 +72,48 @@ func callResult(res *sdkmcp.CallToolResult) Result {
 			text = string(b)
 		}
 	}
-	return Result{Text: text, IsError: res.IsError}
+	return Result{Text: text, Images: images, IsError: res.IsError}
+}
+
+// decodeImage 解码一张图片并写临时副本;超限时返回占位行而不产出图片。
+func decodeImage(v *sdkmcp.ImageContent, imageDir string, index, totalSoFar int) (tool.Image, string, bool) {
+	mime := mimeOr(v.MIMEType, "image")
+	data, err := base64.StdEncoding.DecodeString(string(v.Data))
+	omit := ""
+	switch {
+	case err != nil:
+		omit = "invalid base64"
+	case len(data) > MaxImageBytes:
+		omit = fmt.Sprintf("%s exceeds the %s limit", humanSize(len(data)), humanSize(MaxImageBytes))
+	case index >= MaxImagesPerResult:
+		omit = fmt.Sprintf("more than %d images in one result", MaxImagesPerResult)
+	case totalSoFar+len(data) > MaxImageTotalBytes:
+		omit = fmt.Sprintf("images exceed the %s total limit", humanSize(MaxImageTotalBytes))
+	}
+	if omit != "" {
+		return tool.Image{}, fmt.Sprintf("[image omitted: %s]", omit), false
+	}
+	img := tool.Image{MIMEType: mime, Data: data}
+	if path, err := writeImage(imageDir, mime, index, data); err == nil {
+		img.Path = path
+	}
+	if img.Path != "" {
+		return img, fmt.Sprintf("[image: %s, %s, saved to %s]", mime, humanSize(len(data)), img.Path), true
+	}
+	return img, fmt.Sprintf("[image: %s, %s]", mime, humanSize(len(data))), true
+}
+
+// writeImage 把图片写到 <imageDir>/<纳秒时间戳>-<序号>.<ext>(0600);目录不存在则创建。
+func writeImage(dir, mime string, index int, data []byte) (string, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	ext := map[string]string{"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}[mime]
+	if ext == "" {
+		ext = "img"
+	}
+	path := filepath.Join(dir, fmt.Sprintf("%d-%d.%s", time.Now().UnixNano(), index, ext))
+	return path, os.WriteFile(path, data, 0o600)
 }
 
 func mimeOr(mime, fallback string) string {

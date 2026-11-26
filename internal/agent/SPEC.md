@@ -37,7 +37,7 @@ ReAct 循环与工具执行调度;对 TUI 只暴露事件 channel,不暴露 Prov
 
 ## 事件契约(对 TUI)
 
-八种:User(轮首用户消息,供非 TUI 消费者;TUI 已自行渲染,不重复)、ThinkingDelta/TextDelta(透传)、ToolStart/ToolEnd(带 ToolID:并行时各行独立更新;Start 带原始参数及摘要,End 带多行结果、结果摘要、是否错误、耗时及**权限证据 ruleId/原因**;End 另带 `ToolScript`(codemode 脚本)、`ToolCalls`(嵌套调用记录)与 `Spill`(超限结果的落盘路径))、ApprovalAsk/ApprovalDone(权限询问:agent 挂起该工具等应答;Done 带 once/always/reject/cancel/save_failed)、TurnDone(唯一终止事件:最终消息 + `Turn` 本轮新增消息切片 + 完整 History + 整轮累计 Usage + 终止原因 End,请求/协议错误附 Err)。channel 必关;消费者须消费到关闭,失联时事件被丢弃以避免 goroutine 泄漏。
+八种:User(轮首用户消息,供非 TUI 消费者;TUI 已自行渲染,不重复)、ThinkingDelta/TextDelta(透传)、ToolStart/ToolEnd(带 ToolID:并行时各行独立更新;Start 带原始参数及摘要,End 带多行结果、结果摘要、是否错误、耗时及**权限证据 ruleId/原因**;End 另带 `ToolScript`(codemode 脚本)、`ToolCalls`(嵌套调用记录,含每次带回的图片数)、`Spill`(超限结果的落盘路径)与 `ToolImages`(工具结果里的图片,随 ToolResult.Images 进模型))、ApprovalAsk/ApprovalDone(权限询问:agent 挂起该工具等应答;Done 带 once/always/reject/cancel/save_failed)、TurnDone(唯一终止事件:最终消息 + `Turn` 本轮新增消息切片 + 完整 History + 整轮累计 Usage + 终止原因 End,请求/协议错误附 Err)。channel 必关;消费者须消费到关闭,失联时事件被丢弃以避免 goroutine 泄漏。
 
 成功的 `edit` 差异随 `ToolEnd` 交给 TUI，并随对应的 `ToolResult` 保留以便回看。它与回灌给模型的结果文字分开，协议约束见 `eicode-llm`。
 

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"eicode/internal/config"
+	"eicode/internal/tool"
 )
 
 // State server 的连接状态。
@@ -52,9 +53,10 @@ type Status struct {
 	Err      string
 }
 
-// Result 一次工具调用的文本结果。
+// Result 一次工具调用的结果:文本(图片以带路径的占位行表示)与图片本体。
 type Result struct {
 	Text    string
+	Images  []tool.Image
 	IsError bool
 }
 

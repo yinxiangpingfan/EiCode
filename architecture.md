@@ -89,6 +89,7 @@ max_model_calls: 100    # 每次用户请求的模型调用上限(正整数)
   logs/dev.log           # 开发日志(全局):HTTP 摘要、SSE 原始事件;级别 log.dev 控制
   projects/<cwd编码>/<session-<hhmmss>-<rand>.jsonl   # 按项目分组,对齐 Claude Code 先例
   projects/<cwd编码>/tool-results/         # 超过 50KB 的工具结果完整落盘(对齐 Claude Code/Cursor),只读工具可读
+  (系统临时目录)/eicode/images/             # 工具结果里图片的临时副本(供用户打开;图片本体内联在会话文件里)
 ```
 
 - 会话文件首行 `meta`(session id、时间、cwd、provider、model、版本),之后每轮一行:`user 文本 + assistant blocks + usage + 耗时 + 错误(如有)`。会话文件即使用记录。

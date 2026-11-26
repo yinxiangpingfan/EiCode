@@ -1,8 +1,11 @@
 package codemode
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -72,15 +75,16 @@ func runScript(t *testing.T, code string, caller tool.NestedCaller) Result {
 func TestRunCallsToolAndReturnsOutput(t *testing.T) {
 	c := &fakeCaller{}
 	res := runScript(t, `const r = await tools.mcp__coffee__order_coffee({ drink: "latte", size: "large" }); return r;`, c)
-	if res.IsError || !strings.HasPrefix(res.Text, "Script completed\nWall time ") || !strings.Contains(res.Text, "Output:\nok:{\"drink\":\"latte\",\"size\":\"large\"}\n") {
-		t.Fatalf("结果不符:\n%s", res.Text)
+	if res.IsError || !strings.HasPrefix(res.Text, "Script completed\nWall time ") ||
+		!strings.Contains(res.Text, `"text": "ok:{\"drink\":\"latte\",\"size\":\"large\"}"`) || !strings.Contains(res.Text, `"images": []`) {
+		t.Fatalf("结果不符(调用应恒返回 {text, images}):\n%s", res.Text)
 	}
 	if c.callCount() != 1 {
 		t.Fatalf("应恰好调用一次: %d", c.callCount())
 	}
 	// 标识符形式与原始形式都能调;大小写敏感的精确名
-	res = runScript(t, `return await tools["mcp__coffee__menu"]({});`, c)
-	if res.IsError || !strings.Contains(res.Text, "ok:{}") {
+	res = runScript(t, `const r = await tools["mcp__coffee__menu"]({}); return [r.text, r.images.length];`, c)
+	if res.IsError || !strings.Contains(res.Text, "Output:\n[\n  \"ok:{}\",\n  0\n]\n") {
 		t.Fatalf("menu 调用:\n%s", res.Text)
 	}
 }
@@ -287,5 +291,81 @@ func TestToolValidatesAndUsesContextCaller(t *testing.T) {
 	out, _ = tl.Execute(context.Background(), json.RawMessage(`{"code":"return await tools.mcp__coffee__menu({});"}`))
 	if !strings.Contains(out.Content, "Script failed") || !strings.Contains(out.Content, "not available in this context") {
 		t.Fatalf("无调用器:\n%s", out.Content)
+	}
+}
+
+// imageCaller 返回文本加一张 1x1 PNG 的嵌套调用器。
+var testPNG = []byte{
+	0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 'I', 'H', 'D', 'R',
+	0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89,
+	0, 0, 0, 0x0d, 'I', 'D', 'A', 'T', 0x78, 0x9c, 0x63, 0, 1, 0, 0, 5, 1, 1, 0x0d, 0x0a, 0x2d, 0xb4,
+	0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82,
+}
+
+func TestImagesFromToolCalls(t *testing.T) {
+	oldDir := imageDir
+	imageDir = t.TempDir()
+	defer func() { imageDir = oldDir }()
+	c := &fakeCaller{res: func(name string, _ json.RawMessage) tool.NestedResult {
+		if name == "mcp__coffee__menu" {
+			return tool.NestedResult{Result: tool.Result{Output: tool.Output{Content: "shot", Images: []tool.Image{{MIMEType: "image/png", Data: testPNG}}}}}
+		}
+		return tool.NestedResult{Result: tool.Result{Output: tool.Output{Content: "none"}}}
+	}}
+	// 没调 image():图片不进结果,只返回对象
+	res := runScript(t, `const r = await tools.mcp__coffee__menu({}); return r.images.length;`, c)
+	if res.IsError || len(res.Images) != 0 || !strings.Contains(res.Text, "Output:\n1\n") {
+		t.Fatalf("未调用 image() 不应带回图片: %+v\n%s", res.Images, res.Text)
+	}
+	// 调 image():图片进结果,文本里有占位行,临时副本已写(mcp 没给路径时由 codemode 写)
+	res = runScript(t, `
+const r = await tools.mcp__coffee__menu({});
+text("took " + r.images.length);
+image(r.images[0]);
+image({ type: "image", mimeType: "image/png", data: r.images[0].data, path: r.images[0].path });
+return r.text;
+`, c)
+	if res.IsError || len(res.Images) != 2 || res.Images[0].MIMEType != "image/png" || len(res.Images[0].Data) != len(testPNG) {
+		t.Fatalf("image() 应带回图片: %+v err=%s", res.Images, res.Text)
+	}
+	if res.Images[0].Path == "" || !strings.HasPrefix(res.Images[0].Path, imageDir) {
+		t.Fatalf("应写临时副本: %q", res.Images[0].Path)
+	}
+	if saved, err := os.ReadFile(res.Images[0].Path); err != nil || !bytes.Equal(saved, testPNG) {
+		t.Fatalf("临时副本内容不符: %v", err)
+	}
+	want := "==> text 1/2 <==\ntook 1\n==> text 2/2 <==\nshot\n[image 1: image/png, 67 B, saved to " + res.Images[0].Path + "]\n[image 2: image/png, 67 B, saved to "
+	if !strings.Contains(res.Text, want) {
+		t.Fatalf("输出格式不符:\n%s", res.Text)
+	}
+	// 原始 MCP 图片块也可直接传给 image()
+	res = runScript(t, `image({ type: "image", mimeType: "image/png", data: "`+base64.StdEncoding.EncodeToString(testPNG)+`" }); return "ok";`, c)
+	if res.IsError || len(res.Images) != 1 {
+		t.Fatalf("MCP 图片块:\n%s", res.Text)
+	}
+
+	// 非法输入与上限
+	for _, code := range []string{
+		`image("x")`,
+		`image({ mimeType: "text/plain", data: "AAAA" })`,
+		`image({ mimeType: "image/png", data: "not base64!" })`,
+	} {
+		if res := runScript(t, code, c); !res.IsError || !strings.Contains(res.Text, "image():") {
+			t.Fatalf("%s 应报错:\n%s", code, res.Text)
+		}
+	}
+	res = runScript(t, `const r = await tools.mcp__coffee__menu({}); for (let i = 0; i < 30; i++) image(r.images[0]); return "ok";`, c)
+	if !res.IsError || !strings.Contains(res.Text, "at most 20 images") || len(res.Images) != 20 {
+		t.Fatalf("图片数上限: %d\n%s", len(res.Images), res.Text)
+	}
+	res = runScript(t, `image({ mimeType: "image/png", data: "`+base64.StdEncoding.EncodeToString(make([]byte, MaxImageBytes+1))+`" });`, c)
+	if !res.IsError || !strings.Contains(res.Text, "total limit") {
+		t.Fatalf("图片总量上限:\n%s", res.Text)
+	}
+	// 工具层:Images 随 Output 交给 Registry
+	tl := NewTool(coffeeCatalog())
+	out, err := tl.Execute(tool.WithNestedCaller(context.Background(), c), json.RawMessage(`{"code":"const r = await tools.mcp__coffee__menu({}); image(r.images[0]); return r.text;"}`))
+	if err != nil || len(out.Images) != 1 || !strings.Contains(out.Content, "[image 1:") {
+		t.Fatalf("工具输出: %+v %v", out, err)
 	}
 }

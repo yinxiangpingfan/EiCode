@@ -66,7 +66,7 @@ func (n nestedCaller) CallNested(ctx context.Context, name string, args json.Raw
 	n.log.add(llm.NestedCall{
 		Name: name, Args: clipNested(string(args)), Result: clipNested(res.Content),
 		IsError: res.IsError, Rejected: rejected, PermRuleID: ruleID, PermReason: reason,
-		ElapsedMS: time.Since(start).Milliseconds(),
+		ElapsedMS: time.Since(start).Milliseconds(), Images: len(res.Images),
 	})
 	return tool.NestedResult{Result: res, RuleID: ruleID, Reason: reason, Rejected: rejected}
 }

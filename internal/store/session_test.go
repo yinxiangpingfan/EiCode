@@ -311,3 +311,37 @@ func TestToolResultSpillRoundTrip(t *testing.T) {
 		t.Fatalf("落盘路径应随会话往返: %q", got)
 	}
 }
+
+func TestToolResultImagesRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	s, err := create(dir, dir, "p", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	imgs := []llm.Image{{MIMEType: "image/png", Data: []byte("png-bytes"), Path: "/tmp/eicode/images/1.png"}}
+	if err := s.AppendTurn(Turn{TS: time.Now(), User: "u", Messages: []llm.Message{
+		{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockToolUse, ToolUse: &llm.ToolUse{ID: "1", Name: "codemode", Input: json.RawMessage(`{"code":"image(x)"}`)}}}},
+		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockToolResult, ToolResult: &llm.ToolResult{ToolID: "1", Name: "codemode", Content: "[image 1: image/png, saved to /tmp/eicode/images/1.png]", Images: imgs}}}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	loaded := loadLatest(dir, dir, "p", "m")
+	var got []llm.Image
+	for _, m := range loaded.History {
+		for _, b := range m.Blocks {
+			if b.ToolResult != nil {
+				got = b.ToolResult.Images
+			}
+		}
+	}
+	if len(got) != 1 || got[0].MIMEType != "image/png" || string(got[0].Data) != "png-bytes" || got[0].Path != imgs[0].Path {
+		t.Fatalf("图片应随会话往返: %+v", got)
+	}
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"images":[{"mime":"image/png","data":"cG5nLWJ5dGVz","path":"/tmp/eicode/images/1.png"}]`) {
+		t.Fatalf("会话文件应内联 base64: %s", raw)
+	}
+}

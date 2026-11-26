@@ -4,6 +4,7 @@ package anthropic
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"sync"
@@ -54,7 +55,7 @@ type contentBlock struct {
 	Name      string          `json:"name,omitempty"` // tool_use
 	Input     json.RawMessage `json:"input,omitempty"`
 	ToolUseID string          `json:"tool_use_id,omitempty"` // tool_result
-	Content   string          `json:"content,omitempty"`     // tool_result 文本
+	Content   any             `json:"content,omitempty"`     // tool_result:文本,或带图片时的内容块数组
 	IsError   bool            `json:"is_error,omitempty"`
 }
 
@@ -105,10 +106,28 @@ func toWire(m llm.Message) (wireMsg, bool) {
 			}
 			wm.Content = append(wm.Content, contentBlock{Type: "tool_use", ID: b.ToolUse.ID, Name: b.ToolUse.Name, Input: in})
 		case llm.BlockToolResult:
-			wm.Content = append(wm.Content, contentBlock{Type: "tool_result", ToolUseID: b.ToolResult.ToolID, Content: b.ToolResult.Content, IsError: b.ToolResult.IsError})
+			wm.Content = append(wm.Content, contentBlock{Type: "tool_result", ToolUseID: b.ToolResult.ToolID,
+				Content: toolResultContent(b.ToolResult), IsError: b.ToolResult.IsError})
 		}
 	}
 	return wm, len(wm.Content) > 0
+}
+
+// toolResultContent 工具结果的内容:没有图片时是纯文本(字节级不变,保缓存);
+// 带图片时是内容块数组(文本块在前,base64 图片块在后)。
+func toolResultContent(tr *llm.ToolResult) any {
+	if len(tr.Images) == 0 {
+		return tr.Content
+	}
+	parts := []any{}
+	if tr.Content != "" {
+		parts = append(parts, map[string]any{"type": "text", "text": tr.Content})
+	}
+	for _, img := range tr.Images {
+		parts = append(parts, map[string]any{"type": "image", "source": map[string]any{
+			"type": "base64", "media_type": img.MIMEType, "data": base64.StdEncoding.EncodeToString(img.Data)}})
+	}
+	return parts
 }
 
 type sseEvent struct {

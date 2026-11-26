@@ -29,6 +29,7 @@ status: draft
 - **上下文重建按思考块三段式政策**(架构决策,源码级对齐 pi):anthropic 带签名 thinking 全量回传、无签名降级文本块、redacted_thinking 原样(Signature 载 data);openaichat 剔除思考文本,DeepSeek 端点(base_url 含 deepseek)工具轮 assistant 消息补 `reasoning_content:""`;openairesponses 剔除明文思考,thinking 块 Signature 存 encrypted reasoning item JSON,回传剥 `rs_` id、无 encrypted_content 且 summary 无文本的跳过。
 - ToolResult 以 user 消息块表示;openaichat 转为 role:"tool" 消息(紧跟 assistant tool_calls),openairesponses 转 function_call_output item。
 - `ToolResult.Diff` 仅供本地展示，协议适配器不发送此字段；模型收到的仍是 `Content`。
+- **工具结果里的图片**(`ToolResult.Images`):没有图片时三家都发纯文本(字节级不变,保缓存);带图片时 anthropic 的 `tool_result.content` 变成内容块数组(text + base64 image),openaichat 的 tool 消息 content 变成片段数组(text + `image_url` data URL),openairesponses 的 `function_call_output.output` 变成片段数组(`input_text` + `input_image` data URL)。图片上限由上游(`eicode-mcp`/`eicode-codemode`)执行;`Image.Path` 是给用户的临时副本,不进协议。DeepSeek 等兼容端点是否接受 tool 消息里的图片片段未核实。
 - 请求带 60s 空闲超时与 ctx 取消;用户中断(TUI 退出)必须能中止底层 HTTP。
 
 ## 适配器映射(实现时的权威参照)

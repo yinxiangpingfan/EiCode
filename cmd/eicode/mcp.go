@@ -63,7 +63,7 @@ func mcpExecutor(m *mcp.Manager) agent.ToolExecutor {
 		if err != nil {
 			return tool.Result{}, err
 		}
-		return tool.Result{Output: tool.Output{Content: res.Text}, IsError: res.IsError}, nil
+		return tool.Result{Output: tool.Output{Content: res.Text, Images: res.Images}, IsError: res.IsError}, nil
 	}
 }
 

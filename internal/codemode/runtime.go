@@ -2,13 +2,17 @@ package codemode
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/dop251/goja"
 	"github.com/dop251/goja_nodejs/eventloop"
@@ -69,6 +73,11 @@ globalThis.searchTools = async (query, opts) => __searchTools(String(query === u
 globalThis.describeTool = async (name) => __describeTool(String(name));
 globalThis.describeNamespace = async (name) => __describeNamespace(String(name));
 globalThis.text = (v) => __text(__fmt(v));
+globalThis.image = (v) => {
+	if (!v || typeof v !== "object") throw new TypeError("image(): expected an image object { mimeType, data } (base64) or an MCP image block");
+	const o = v.type === "image" ? { mimeType: v.mimeType, data: v.data, path: v.path } : v;
+	return __image(String(o.mimeType || ""), String(o.data || ""), String(o.path || ""));
+};
 const __EXIT = new Error("exit");
 globalThis.exit = () => { __exit(); throw __EXIT; };
 const __log = (...a) => __console(a.map(__fmt).join(" "));
@@ -110,6 +119,11 @@ func (r *run) setup(vm *goja.Runtime, out chan<- outcome) {
 		}
 	})
 	_ = vm.Set("__exit", func() { r.finish(out, outcome{ok: true}) })
+	_ = vm.Set("__image", func(mimeType, data, path string) {
+		if err := r.addImage(mimeType, data, path); err != nil {
+			panic(newError(vm, err.Error()))
+		}
+	})
 	_ = vm.Set("__done", func(ok bool, ret string, hasValue bool, errText string) {
 		if !ok {
 			r.finish(out, outcome{errText: strings.TrimSpace(errText)})
@@ -171,11 +185,77 @@ func (r *run) call(vm *goja.Runtime, name, argsJSON string) *goja.Promise {
 			case res.IsError:
 				_ = reject(newError(vm, name+": "+res.Content))
 			default:
-				_ = resolve(vm.ToValue(res.Content))
+				_ = resolve(vm.ToValue(callValue(res)))
 			}
 		})
 	}()
 	return p
+}
+
+// callValue 嵌套调用交给脚本的对象:{ text, images: [{ mimeType, data(base64), path }] }。
+// 类型恒定,脚本不会因为偶尔出现图片而出错。
+func callValue(res tool.NestedResult) map[string]any {
+	images := make([]any, 0, len(res.Images))
+	for _, img := range res.Images {
+		images = append(images, map[string]any{"mimeType": img.MIMEType, "data": base64.StdEncoding.EncodeToString(img.Data), "path": img.Path})
+	}
+	return map[string]any{"text": res.Content, "images": images}
+}
+
+// imageDir 图片临时副本目录(测试可改)。
+var imageDir = filepath.Join(os.TempDir(), "eicode", "images")
+
+// addImage 脚本用 image() 交给模型的一张图片:校验、执行上限、没有临时副本就写一份。
+func (r *run) addImage(mimeType, dataB64, path string) error {
+	if !strings.HasPrefix(mimeType, "image/") {
+		return fmt.Errorf("image(): mimeType must be an image type, got %q", mimeType)
+	}
+	data, err := base64.StdEncoding.DecodeString(dataB64)
+	if err != nil {
+		return errors.New("image(): data must be base64")
+	}
+	have := r.output.imageList()
+	if len(have) >= MaxImages {
+		return fmt.Errorf("image(): at most %d images per script", MaxImages)
+	}
+	total := 0
+	for _, img := range have {
+		total += len(img.Data)
+	}
+	if total+len(data) > MaxImageBytes {
+		return fmt.Errorf("image(): images exceed the %s total limit per script", humanSize(MaxImageBytes))
+	}
+	img := tool.Image{MIMEType: mimeType, Data: data, Path: path}
+	if img.Path == "" {
+		if p, err := writeImage(img.MIMEType, data); err == nil {
+			img.Path = p
+		}
+	}
+	r.output.addImage(img)
+	return nil
+}
+
+// writeImage 把图片写到临时副本目录(<纳秒时间戳>.<ext>,0600)。
+func writeImage(mime string, data []byte) (string, error) {
+	if err := os.MkdirAll(imageDir, 0o700); err != nil {
+		return "", err
+	}
+	ext := map[string]string{"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}[mime]
+	if ext == "" {
+		ext = "img"
+	}
+	path := filepath.Join(imageDir, fmt.Sprintf("%d.%s", time.Now().UnixNano(), ext))
+	return path, os.WriteFile(path, data, 0o600)
+}
+
+func humanSize(n int) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
+	}
+	return fmt.Sprintf("%d B", n)
 }
 
 // suggest 给写错的工具名找相近名字(最多 5 个,包含匹配,大小写不敏感)。
@@ -334,10 +414,11 @@ type outputItem struct {
 	console bool
 }
 
-// outputCollector 收集 text()/return 与 console 输出;事件循环线程写,调用方读,需加锁。
+// outputCollector 收集 text()/return、console 输出与 image() 图片;事件循环线程写,调用方读,需加锁。
 type outputCollector struct {
-	mu    sync.Mutex
-	items []outputItem
+	mu     sync.Mutex
+	items  []outputItem
+	images []tool.Image
 }
 
 func (c *outputCollector) add(text string, console bool) {
@@ -346,8 +427,20 @@ func (c *outputCollector) add(text string, console bool) {
 	c.items = append(c.items, outputItem{text: text, console: console})
 }
 
-// render 按固定格式拼出回灌文本:多个文本项各带 ==> text N/M <== 分隔,console 输出集中在
-// <console_output> 块;没有输出返回空串。
+func (c *outputCollector) addImage(img tool.Image) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.images = append(c.images, img)
+}
+
+func (c *outputCollector) imageList() []tool.Image {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]tool.Image(nil), c.images...)
+}
+
+// render 按固定格式拼出回灌文本:多个文本项各带 ==> text N/M <== 分隔,图片各一行占位
+// (类型、大小、临时副本路径),console 输出集中在 <console_output> 块;没有输出返回空串。
 func (c *outputCollector) render(ret string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -371,6 +464,9 @@ func (c *outputCollector) render(ret string) string {
 		if !strings.HasSuffix(t, "\n") {
 			b.WriteString("\n")
 		}
+	}
+	for i, img := range c.images {
+		b.WriteString(fmt.Sprintf(prompts.CodemodeImageLine, i+1, img.MIMEType, humanSize(len(img.Data)), img.Path) + "\n")
 	}
 	if len(console) > 0 {
 		fmt.Fprintf(&b, "%s\n%s\n%s\n", prompts.CodemodeConsoleOpen, strings.Join(console, "\n"), prompts.CodemodeConsoleClose)

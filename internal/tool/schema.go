@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"eicode/internal/llm"
 )
 
 // ---- 参数预检与签名渲染(远端工具的 inputSchema 来自服务端,没有 Go 结构体可解码)----
@@ -262,6 +264,9 @@ func tsLiteral(v any) string {
 }
 
 // ---- 嵌套调用:复合工具(如 codemode 脚本)内部调用其它工具 ----
+
+// Image 工具结果里的一张图片(类型别名,便于 mcp/codemode 只依赖 tool)。
+type Image = llm.Image
 
 // NestedResult 一次嵌套调用的结局。
 type NestedResult struct {

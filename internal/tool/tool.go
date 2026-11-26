@@ -39,9 +39,10 @@ type Tool struct {
 	Execute  func(ctx context.Context, args json.RawMessage) (Output, error)
 }
 
-// Output carries the tool text, optional local diff and execution state.
+// Output carries the tool text, optional local diff, images and execution state.
 type Output struct {
 	Content     string
+	Images      []llm.Image // 工具结果里的图片(直接进模型;文本里对每张有一行占位说明)
 	Diff        string
 	Interrupted bool // The parent request interrupted this operation.
 }
