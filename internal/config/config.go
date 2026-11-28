@@ -124,6 +124,10 @@ type Config struct {
 	// MaxModelCalls 每次用户请求的模型调用上限(正整数;缺省 100)。
 	MaxModelCalls int `yaml:"max_model_calls"`
 
+	// ContextWindow / MaxOutputTokens 覆写模型的上下文窗口与最大输出(0 = 查内置表,未知默认 200k/32k)。
+	ContextWindow   int `yaml:"context_window"`
+	MaxOutputTokens int `yaml:"max_output_tokens"`
+
 	// MCP 外部 MCP server 列表(可为空)。
 	MCP MCP `yaml:"mcp"`
 }
@@ -190,6 +194,12 @@ func (c *Config) validate() error {
 	}
 	if c.MaxModelCalls < 0 {
 		return fmt.Errorf("max_model_calls 必须是正整数,当前为 %d", c.MaxModelCalls)
+	}
+	if c.ContextWindow < 0 {
+		return fmt.Errorf("context_window 必须是正整数(0 = 自动),当前为 %d", c.ContextWindow)
+	}
+	if c.MaxOutputTokens < 0 {
+		return fmt.Errorf("max_output_tokens 必须是正整数(0 = 自动),当前为 %d", c.MaxOutputTokens)
 	}
 	for _, name := range c.MCP.ServerNames() {
 		if err := c.MCP.Servers[name].validate(name); err != nil {

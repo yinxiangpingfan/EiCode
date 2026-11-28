@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"eicode/internal/compact"
 	"eicode/internal/envsnap"
 	"eicode/internal/llm"
 	"eicode/internal/logx"
@@ -30,14 +31,17 @@ const DefaultMaxModelCalls = 100
 type EventKind int
 
 const (
-	EventUser          EventKind = iota // 轮首用户消息(供非 TUI 消费者;TUI 已自行渲染)
-	EventThinkingDelta                  // 思考增量(透传)
-	EventTextDelta                      // 正文增量(透传)
-	EventToolStart                      // 工具开始执行
-	EventToolEnd                        // 工具执行结束
-	EventApprovalAsk                    // 权限询问:等待用户应答(工具已挂起)
-	EventApprovalDone                   // 权限询问已处理(once/always/reject/cancel/save_failed)
-	EventTurnDone                       // 唯一终止事件:携带终止原因,此后 channel 关闭
+	EventUser           EventKind = iota // 轮首用户消息(供非 TUI 消费者;TUI 已自行渲染)
+	EventThinkingDelta                   // 思考增量(透传)
+	EventTextDelta                       // 正文增量(透传)
+	EventToolStart                       // 工具开始执行
+	EventToolEnd                         // 工具执行结束
+	EventApprovalAsk                     // 权限询问:等待用户应答(工具已挂起)
+	EventApprovalDone                    // 权限询问已处理(once/always/reject/cancel/save_failed)
+	EventCompactPending                  // 即将执行一次响应式紧急压缩(状态提示)
+	EventCompact                         // 一次压缩完成(自动/响应式,随本轮事件流交付;上层持久化并画分割线)
+	EventCompactDone                     // 手动压缩(/compact)的终止事件:此后 channel 关闭
+	EventTurnDone                        // 唯一终止事件:携带终止原因,此后 channel 关闭
 )
 
 // EndReason 终止原因。
@@ -94,9 +98,11 @@ type Event struct {
 	ApprovalOptions perm.Options // ApprovalAsk:卡片选项集
 	ApprovalChoice  string       // ApprovalDone:once/always/reject/cancel/save_failed
 
+	Compact *compact.Result // Compact/CompactDone:压缩结果(Trigger/Summary/Dropped 等)
+
 	Message *llm.Message  // User/TurnDone:消息
 	Turn    []llm.Message // TurnDone:本轮新增的消息(含首轮用户输入,供落盘)
-	History []llm.Message // TurnDone:完整会话历史
+	History []llm.Message // TurnDone:有效模型历史(不应用 L1);Turn 才是新增的完整原文
 	Usage   llm.Usage     // TurnDone:整轮累计
 	End     EndReason     // TurnDone:终止原因
 	Err     error         // TurnDone(请求/协议错误):错误详情
@@ -104,11 +110,12 @@ type Event struct {
 
 // RunOpts 一次 Run 的档位与预算;Run 开始时固定,期间不变。
 type RunOpts struct {
-	Mode          perm.Mode // 默认 ModeDefault(perm.Engine 记录的用户级缺省由 TUI 传入)
-	MaxModelCalls int       // <=0 用 DefaultMaxModelCalls
-	PlanTurns     int       // plan 档内(含本轮)的第几个用户轮,1 起;<=0 按 1 处理
-	CacheKey      string    // 会话 id:anthropic 顶层 cache_control 自动缓存;OpenAI 系 prompt_cache_key
-	GitWatch      bool      // 开启 git 变更探测与补发
+	Mode                       perm.Mode // 默认 ModeDefault(perm.Engine 记录的用户级缺省由 TUI 传入)
+	MaxModelCalls              int       // <=0 用 DefaultMaxModelCalls
+	PlanTurns                  int       // plan 档内(含本轮)的第几个用户轮,1 起;<=0 按 1 处理
+	CacheKey                   string    // 会话 id:anthropic 顶层 cache_control 自动缓存;OpenAI 系 prompt_cache_key
+	GitWatch                   bool      // 开启 git 变更探测与补发
+	RawOffset, SyntheticPrefix int       // 模型下标到原始历史的偏移，以及替换前缀长度
 }
 
 // approvalReply 一次审批询问的用户应答。
@@ -154,6 +161,7 @@ type Agent struct {
 	approvalSeq atomic.Int64
 	logsMu      sync.Mutex
 	logs        map[string]*nestedLog // 工具调用 ID → 嵌套调用记录
+	cmp         *compactState         // 上下文压缩状态(nil = 未启用)
 }
 
 // EnableToolExecutor 注入嵌套调用执行入口(codemode 脚本里的 tools.<name>())。
@@ -168,11 +176,16 @@ func (a *Agent) SetMCPSource(src MCPSource) {
 	a.mcpMu.Unlock()
 }
 
-// NewSession 新会话:系统提示词里的 server 段在下一个请求前按当前状态重新生成。
+// NewSession 新会话:系统提示词里的 server 段在下一个请求前按当前状态重新生成;
+// 压缩熔断状态一并重置。
 func (a *Agent) NewSession() {
 	a.mcpMu.Lock()
 	a.mcpBuilt, a.mcpSection, a.mcpKnown = false, "", nil
 	a.mcpMu.Unlock()
+	if a.cmp != nil {
+		a.cmp.co.NewSession()
+		a.cmp.reset()
+	}
 }
 
 // systemPrompt 稳定系统提示词 + 会话级 <mcp_servers> 段(首个请求前生成一次,会话内恒定)。
@@ -301,7 +314,7 @@ func (a *Agent) Run(ctx context.Context, history []llm.Message, opts RunOpts) <-
 	a.git.setEnabled(opts.GitWatch)
 	ch := make(chan Event, 64)
 	r := &runner{a: a, ch: ch, mode: opts.Mode, budget: opts.MaxModelCalls,
-		planTurns: opts.PlanTurns, cacheKey: opts.CacheKey, sys: a.systemPrompt()}
+		planTurns: opts.PlanTurns, cacheKey: opts.CacheKey, sys: a.systemPrompt(), rawOffset: opts.RawOffset, prefixLen: opts.SyntheticPrefix}
 	go func() {
 		defer close(ch)
 		r.loop(ctx, append([]llm.Message(nil), history...))
@@ -319,7 +332,9 @@ type runner struct {
 	cacheKey  string // 会话 id,随每个请求发送
 	sys       string // 稳定系统提示词(与档位无关)
 
-	total llm.Usage
+	total                llm.Usage
+	rawOffset, prefixLen int
+	archivedTurn         []llm.Message
 
 	orphan atomic.Bool // 消费者失联:丢弃后续事件,避免 goroutine 泄漏
 }
@@ -355,12 +370,37 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 		if final && sawTools { // 触顶收尾:补充消息注入收尾指令 + 不提供工具
 			hist = append(hist, reminderMessage(prompts.Reminder(prompts.NoticeWrapUp)))
 		}
-		req := llm.Request{History: hist, System: r.sys, CacheKey: r.cacheKey}
+		view := hist
+		if cs := r.a.cmp; cs != nil {
+			view = cs.co.ApplyL1At(hist, r.rawOffset)
+			if cs.co.ShouldCompact(cs.estimate(view)) {
+				if res := cs.co.Compact(ctx, hist, compact.TriggerAuto, r.prefixLen); res.OK {
+					hist = r.applyCompact(hist, &base, res)
+					view = cs.co.ApplyL1At(hist, r.rawOffset)
+				}
+			}
+		}
+		req := llm.Request{History: view, System: r.sys, CacheKey: r.cacheKey}
 		if !final {
 			req.Tools = r.a.tools.Specs()
 		}
 
 		done, streamErr, err := r.streamOnce(ctx, req)
+		// 响应式兜底:API 报上下文超限 → 紧急压缩一次并重试本请求(单次请求最多重试一次)。
+		if (err != nil || streamErr != nil) && r.a.cmp != nil {
+			e := err
+			if e == nil {
+				e = streamErr
+			}
+			if compact.IsOverflowErr(e) && ctx.Err() == nil {
+				r.send(Event{Kind: EventCompactPending})
+				if res := r.a.cmp.co.Compact(ctx, hist, compact.TriggerOverflow, r.prefixLen); res.OK {
+					hist = r.applyCompact(hist, &base, res)
+					req.History = r.a.cmp.co.ApplyL1At(hist, r.rawOffset)
+					done, streamErr, err = r.streamOnce(ctx, req)
+				}
+			}
+		}
 		if err != nil || streamErr != nil {
 			e := err
 			if e == nil {
@@ -387,6 +427,9 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 		r.total.CachedTokens += done.Usage.CachedTokens
 		r.total.CacheWriteTokens += done.Usage.CacheWriteTokens
 		r.total.ElapsedMS += done.Usage.ElapsedMS
+		if r.a.cmp != nil {
+			r.a.cmp.observe(done.Usage, len(hist)) // 真实 InputTokens 作为后续估算基线
+		}
 
 		if done.Partial || (done.Stop == llm.StopTruncated && ctx.Err() != nil) {
 			if reason, canceled := endReasonForContext(ctx, nil); canceled {
@@ -695,7 +738,7 @@ func (r *runner) finish(end EndReason, err error, hist []llm.Message, base int) 
 		msg = &hist[n-1]
 	}
 	ev := Event{
-		Kind: EventTurnDone, Message: msg, Turn: hist[max(base, 0):], History: hist,
+		Kind: EventTurnDone, Message: msg, Turn: append(r.archivedTurn, hist[max(base, 0):]...), History: hist,
 		Usage: r.total, End: end, Err: err,
 	}
 	r.send(ev)

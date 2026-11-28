@@ -208,10 +208,11 @@ func isJSONObject(args json.RawMessage) bool {
 	return args != nil && json.Unmarshal(args, &m) == nil
 }
 
-// limitResult 工具结果超长时处理:配置了落盘目录就把完整输出写进文件,头尾保留并在中间
-// 给出路径与续读提示(模型按需用 read 分页读);否则只保留头尾。写盘失败退回纯截断。
+// limitResult 工具结果超长时处理:配置了落盘目录就把完整输出写进文件,只保留短预览
+// (头 2KB + 尾 1KB,中间给出路径与续读提示,模型按需用 read 分页读);否则只保留头尾。
+// 写盘失败退回纯截断。预览长度常量与 eicode-compact 的 L1 预算保持一致。
 func (r *Registry) limitResult(toolName, s string) (content, spill string) {
-	const head, tail = 32 << 10, 16 << 10
+	const head, tail = 2 << 10, 1 << 10
 	if len(s) <= MaxResultBytes {
 		return s, ""
 	}
@@ -245,9 +246,9 @@ func IdentifierOf(name string) string {
 	}, name)
 }
 
-// truncateResult 兜底截断:头尾保留,中间省略标记(不落盘的调用点使用)。
+// truncateResult 兜底截断:保留短预览(头 2KB + 尾 1KB),中间省略标记(不落盘的调用点使用)。
 func truncateResult(s string) string {
-	const head, tail = 32 << 10, 16 << 10
+	const head, tail = 2 << 10, 1 << 10
 	if len(s) <= MaxResultBytes {
 		return s
 	}

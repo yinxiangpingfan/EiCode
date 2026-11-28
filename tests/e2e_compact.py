@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""CLI acceptance tests: real PTY, local scripted SSE, isolated EiCode home.
+
+Run with python3 tests/e2e_compact.py -v (macOS/Linux, Python 3.11+, Go required).
+"""
+
+import errno
+import fcntl
+import http.server
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import struct
+import subprocess
+import tempfile
+import termios
+import threading
+import time
+import unittest
+from contextlib import contextmanager
+
+ROOT = Path(__file__).resolve().parents[1]
+OLD = "E2E_OLD_USER_MESSAGE"
+RECENT = "E2E_RECENT_USER_MESSAGE"
+SUMMARY = "E2E_COMPACT_SUMMARY"
+SECOND_SUMMARY = "E2E_SECOND_COMPACT_SUMMARY"
+DRAFT = "E2E_DISCARDED_DRAFT"
+USAGE_PRIMER = "raise measured usage"
+AUTO_TRIGGER = "trigger auto compact"
+OVERFLOW_TRIGGER = "recover overflow"
+AUTO_REPLY = "E2E_AUTO_COMPACT_REPLY"
+OVERFLOW_REPLY = "E2E_OVERFLOW_COMPACT_REPLY"
+MID_TURN = "E2E_MID_TURN_READS"
+MID_REPLY = "E2E_MID_TURN_REPLY"
+MID_FILES = tuple(f"mid_{i}.txt" for i in range(1, 5))
+MAX_AGGREGATE_BYTES = 100 * 1024
+
+
+def message(prompt):
+    return {"role": "user", "content": prompt}
+
+
+def output(text):
+    return {"content": text}, "stop"
+
+
+def reads(*names):
+    return {"tool_calls": [
+        {"id": f"read_{name}", "index": i, "type": "function", "function": {
+            "name": "read", "arguments": json.dumps({"path": name}),
+        }} for i, name in enumerate(names)
+    ]}, "tool_calls"
+
+
+class Model:
+    def __init__(self):
+        self.requests = []
+        self.overflows = 0
+
+    def reply(self, body):
+        self.requests.append(body)
+        if body["messages"][0]["content"].startswith("You are performing a CONTEXT COMPACTION"):
+            transcript = body["messages"][-1]["content"]
+            summary = SECOND_SUMMARY if SUMMARY in transcript else SUMMARY
+            return output(f"<analysis>{DRAFT}</analysis><summary>{summary}</summary>")
+        last = body["messages"][-1]
+        if last == message("parallel reads"):
+            return reads("a.txt", "b.txt", "c.txt")
+        if last == message(OLD):
+            return reads("old.txt")
+        if last == message(OVERFLOW_TRIGGER):
+            if self.overflows == 0:
+                self.overflows += 1
+                return None
+            return output(OVERFLOW_REPLY)
+        if last == message(AUTO_TRIGGER):
+            return output(AUTO_REPLY)
+        if last == message(MID_TURN):
+            return reads(MID_FILES[0])
+        if last["role"] == "tool":
+            tool_id = last.get("tool_call_id")
+            for finished, following in zip(MID_FILES, MID_FILES[1:]):
+                if tool_id == f"read_{finished}":
+                    return reads(following)
+            if tool_id == f"read_{MID_FILES[-1]}":
+                return output(MID_REPLY)
+        if last == message(RECENT) or last == message("large response"):
+            return output(("retained line with synthetic test content\n" * 600) + "RETAINED_ASSISTANT")
+        return output("E2E_REPLY")
+
+
+@contextmanager
+def fake_provider(model):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path != "/v1/chat/completions":
+                self.send_error(404)
+                return
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            reply = model.reply(req)
+            if reply is None:
+                data = b'{"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}'
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+            else:
+                delta, finish = reply
+                last = req["messages"][-1]
+                prime_usage = (last == message(USAGE_PRIMER)
+                               or last.get("tool_call_id") == f"read_{MID_FILES[-2]}")
+                prompt_tokens = 160_000 if prime_usage else 300
+                data = ("data: " + json.dumps({"choices": [{"delta": delta, "finish_reason": finish}],
+                    "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 10}})
+                    + "\n\ndata: [DONE]\n\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+class Terminal:
+    def __init__(self, binary, home, cwd, config):
+        self.screen = b""
+        env = {**os.environ, "HOME": str(home), "TERM": "xterm-256color",
+               "EICODE_API_KEY": "local-test-key"}
+        self.fd, slave = pty.openpty()
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 112, 0, 0))
+            self.process = subprocess.Popen([binary, "--config", config], cwd=cwd, env=env,
+                                            stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        except BaseException:
+            os.close(self.fd)
+            raise
+        finally:
+            os.close(slave)
+
+    def wait_for(self, predicate, description):
+        end = time.monotonic() + 12
+        while time.monotonic() < end:
+            value = predicate()
+            if value:
+                return value
+            if select.select([self.fd], [], [], 0.05)[0]:
+                try:
+                    data = os.read(self.fd, 65536)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    data = b""
+                if not data:
+                    value = predicate()
+                    if value:
+                        return value
+                    break
+                self.screen = (self.screen + data)[-65536:]
+        raise AssertionError(f"Timed out waiting for {description}; terminal tail: {self.screen[-1500:]!r}")
+
+    def send(self, text):
+        os.write(self.fd, text.encode() + b"\r")
+
+    def close(self):
+        try:
+            if self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=2)
+        finally:
+            os.close(self.fd)
+
+
+def contents(body):
+    return [m["content"] for m in body["messages"] if m["role"] == "tool"]
+
+
+class CompactE2E(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        build = tempfile.TemporaryDirectory(prefix="eicode-e2e-build-")
+        cls.addClassCleanup(build.cleanup)
+        cls.binary = Path(build.name) / "eicode"
+        subprocess.run(["go", "build", "-o", cls.binary, "./cmd/eicode"], cwd=ROOT, check=True)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="eicode-e2e-")
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.project = self.home / "project"
+        self.project.mkdir()
+        self.config = self.home / "config.yaml"
+        self.model = Model()
+        base = self.enterContext(fake_provider(self.model))
+        self.config.write_text(f"provider: openai\nmodel: e2e-fixture\nbase_url: {base}\nlog:\n  dev: off\n")
+
+    @contextmanager
+    def launch(self, restored=False):
+        term = Terminal(self.binary, self.home, self.project, self.config)
+        try:
+            ready = ("已恢复会话" if restored else "就绪").encode()
+            term.wait_for(lambda: ready in term.screen, "startup status")
+            yield term
+        finally:
+            term.close()
+
+    def records(self):
+        files = list((self.home / ".eicode" / "projects").glob("*/session-*.jsonl"))
+        if not files:
+            return []
+        # Ignore only an incomplete record while the process is writing it.
+        return [json.loads(line) for line in files[0].read_bytes().split(b"\n")[:-1]]
+
+    def turn(self, term, prompt):
+        count = len(self.records())
+        term.send(prompt)
+        def completed():
+            return next((r for r in self.records()[count:]
+                         if r["type"] == "turn" and r["user"] == prompt), None)
+        record = term.wait_for(completed, f"saved turn: {prompt}")
+        self.assertEqual(record["end"], "done", record.get("error"))
+        return record
+
+    def parallel_fixture(self):
+        for name in ("a", "b", "c"):
+            (self.project / f"{name}.txt").write_text((name * 199 + "\n") * 200)
+
+    def test_l1_request_view_and_original_jsonl(self):
+        self.parallel_fixture()
+        with self.launch() as term:
+            record = self.turn(term, "parallel reads")
+            prefix = self.model.requests[-1]["messages"]
+            first = contents(self.model.requests[-1])
+            self.assertEqual(len(first), 3)
+            self.assertLessEqual(sum(len(s.encode()) for s in first), MAX_AGGREGATE_BYTES)
+            self.assertEqual(sum("is saved to" in s for s in first), 1)
+            originals = [b["content"] for m in record["messages"] for b in m["blocks"]
+                         if b["kind"] == "tool_result"]
+            self.assertEqual(len(originals), 3)
+            self.assertTrue(all(len(s) >= 40_000 and "is saved to" not in s for s in originals))
+            spills = list((self.home / ".eicode" / "projects").glob("*/tool-results/*.txt"))
+            self.assertEqual(len(spills), 1)
+            self.assertIn(spills[0].read_text(), originals)
+            self.turn(term, "another turn")
+            self.assertEqual(self.model.requests[-1]["messages"][:len(prefix)], prefix)
+
+    def test_l1_frozen_preview_after_restart(self):
+        self.parallel_fixture()
+        with self.launch() as term:
+            self.turn(term, "parallel reads")
+            first = contents(self.model.requests[-1])
+        with self.launch(restored=True) as term:
+            self.turn(term, "after restart")
+            resumed = contents(self.model.requests[-1])
+        self.assertTrue(any("is saved to" in c for c in first))
+        self.assertTrue(first == resumed, "restored request changed the frozen preview (including its spill path)")
+
+    def seed_compactable_history(self, term):
+        (self.project / "old.txt").write_text("E2E_FILE_SNIPPET\n")
+        for prompt in (OLD, "middle one", "middle two", "large response", RECENT):
+            self.turn(term, prompt)
+
+    def compact_manually(self, term, summary=SUMMARY):
+        before = len(self.records())
+        term.send("/compact")
+        record = term.wait_for(lambda: next((r for r in self.records()[before:]
+                                             if r["type"] == "compact"), None),
+                               "new manual compaction record")
+        self.assertEqual(record["trigger"], "manual")
+        self.assertEqual(record["summary"], summary)
+        self.assertNotIn(DRAFT, json.dumps(record))
+        req = self.model.requests[-1]
+        self.assertFalse(req.get("tools"))
+        if summary == SUMMARY:
+            term.wait_for(lambda: "手动压缩".encode() in term.screen, "visible compaction divider")
+            self.assertIn("E2E_FILE_SNIPPET", json.dumps(record))
+            self.assertIn(OLD, json.dumps(req))
+        self.assertTrue(any(r.get("user") == OLD for r in self.records()))
+        return req
+
+    def assert_compact_context(self, summary=SUMMARY):
+        body = self.model.requests[-1]
+        text = json.dumps(body["messages"])
+        self.assertIn(RECENT, text)
+        self.assertIn("RETAINED_ASSISTANT", text)
+        self.assertTrue(summary in text and OLD not in text,
+                        f"summary in API request: {summary in text}; raw old user message in API request: {OLD in text}")
+
+    def assert_compact_followup(self, term, previous, reply, trigger):
+        before = len(self.model.requests)
+        self.turn(term, f"follow up after {trigger}")
+        self.assertEqual(len(self.model.requests) - before, 1, "follow-up should not summarize again")
+        self.assertEqual([r["trigger"] for r in self.records() if r["type"] == "compact"], [trigger])
+        self.assert_compact_context()
+        messages = self.model.requests[-1]["messages"]
+        self.assertTrue(message(previous) in messages, f"follow-up lost the {trigger} trigger prompt")
+        self.assertTrue({"role": "assistant", "content": reply} in messages,
+                        f"follow-up lost the assistant reply after {trigger} compaction")
+
+    def test_manual_compact_next_turn(self):
+        with self.launch() as term:
+            self.seed_compactable_history(term)
+            self.compact_manually(term)
+            self.turn(term, "after compact")
+            self.assert_compact_context()
+
+    def test_manual_compact_after_restart(self):
+        with self.launch() as term:
+            self.seed_compactable_history(term)
+            self.compact_manually(term)
+        with self.launch(restored=True) as term:
+            self.turn(term, "resume compacted chat")
+            self.assert_compact_context()
+
+    def test_repeated_manual_compact_uses_latest_summary(self):
+        fresh = "E2E_FRESH_USER_MESSAGE"
+        def assert_second_context():
+            text = json.dumps(self.model.requests[-1]["messages"])
+            self.assertIn(SECOND_SUMMARY, text)
+            self.assertIn(fresh, text)
+            self.assertIn("RETAINED_ASSISTANT", text)
+            for archived in (SUMMARY, OLD, RECENT):
+                self.assertTrue(archived not in text, f"request still contains {archived}")
+
+        with self.launch() as term:
+            self.seed_compactable_history(term)
+            self.compact_manually(term)
+            # Move the recent raw turns beyond the next retention window.
+            for prompt in ("new intervening turn", "large response", fresh):
+                self.turn(term, prompt)
+            req = self.compact_manually(term, summary=SECOND_SUMMARY)
+            text = json.dumps(req["messages"])
+            self.assertIn(SUMMARY, text)
+            self.assertIn(RECENT, text)
+            self.assertNotIn(OLD, text)
+            self.assertEqual([r["summary"] for r in self.records() if r["type"] == "compact"],
+                             [SUMMARY, SECOND_SUMMARY])
+            self.turn(term, "continue after second compact")
+            assert_second_context()
+        with self.launch(restored=True) as term:
+            self.turn(term, "resume after second compact")
+            assert_second_context()
+
+    def test_overflow_compacts_and_retries(self):
+        with self.launch() as term:
+            self.seed_compactable_history(term)
+            before = len(self.model.requests)
+            self.turn(term, OVERFLOW_TRIGGER)
+            self.assertEqual(len(self.model.requests) - before, 3, "main request, summary, retry")
+            self.assertEqual([r["trigger"] for r in self.records() if r["type"] == "compact"], ["overflow"])
+            self.assert_compact_context()
+            self.assert_compact_followup(term, OVERFLOW_TRIGGER, OVERFLOW_REPLY, "overflow")
+
+    def test_auto_compacts_before_request(self):
+        with self.launch() as term:
+            self.seed_compactable_history(term)
+            self.turn(term, USAGE_PRIMER)
+            before = len(self.model.requests)
+            self.turn(term, AUTO_TRIGGER)
+            self.assertEqual(len(self.model.requests) - before, 2, "summary, then main request")
+            self.assertEqual([r["trigger"] for r in self.records() if r["type"] == "compact"], ["auto"])
+            self.assert_compact_context()
+            self.assert_compact_followup(term, AUTO_TRIGGER, AUTO_REPLY, "auto")
+
+    def test_auto_compacts_mid_turn_but_archives_full_turn(self):
+        for filename in MID_FILES:
+            (self.project / filename).write_text("synthetic mid-turn material\n" * 700)
+        ids = [f"read_{name}" for name in MID_FILES]
+        with self.launch() as term:
+            record = self.turn(term, MID_TURN)
+            blocks = [b for m in record["messages"] for b in m["blocks"]]
+            self.assertEqual([b["text"] for b in blocks if b["kind"] == "text"], [MID_TURN, MID_REPLY])
+            for kind in ("tool_use", "tool_result"):
+                self.assertEqual([b["tool_id"] for b in blocks if b["kind"] == kind], ids)
+            self.assertEqual([r["trigger"] for r in self.records() if r["type"] == "compact"], ["auto"])
+            self.assert_mid_turn_context(ids[1:])
+        with self.launch(restored=True) as term:
+            self.turn(term, "resume after compaction during reads")
+            self.assert_mid_turn_context(ids[1:])
+            self.assertIn({"role": "assistant", "content": MID_REPLY}, self.model.requests[-1]["messages"])
+
+    def assert_mid_turn_context(self, kept_ids):
+        messages = self.model.requests[-1]["messages"]
+        self.assertEqual([m["tool_call_id"] for m in messages if m["role"] == "tool"], kept_ids)
+        self.assertNotIn(message(MID_TURN), messages)
+        self.assertIn(SUMMARY, json.dumps(messages))
+
+    def test_l1_failed_spill_stays_frozen(self):
+        self.parallel_fixture()
+        with self.launch() as term:
+            session_file, = (self.home / ".eicode" / "projects").glob("*/session-*.jsonl")
+            spill_dir = session_file.parent / "tool-results"
+            # Ordinary file in place of the spill directory simulates a write failure.
+            spill_dir.write_text("fixture")
+            self.turn(term, "parallel reads")
+            first = contents(self.model.requests[-1])
+            self.assertEqual(len(first), 3)
+            self.assertEqual(sum("[truncated " in c for c in first), 1)
+            self.assertFalse(any("is saved to" in c for c in first))
+            spill_dir.unlink()
+            spill_dir.mkdir()
+            self.turn(term, "after spill storage recovers")
+            self.assertEqual(contents(self.model.requests[-1]), first)
+            self.assertFalse(list(spill_dir.iterdir()), "frozen truncation must not retry the spill")
+        with self.launch(restored=True) as term:
+            self.turn(term, "after restart with writable spill storage")
+            self.assertTrue(contents(self.model.requests[-1]) == first,
+                            "restart changed the frozen tool results after a failed spill")
+            self.assertFalse(list(spill_dir.iterdir()), "restarting must not retry the failed spill")
+
+
+if __name__ == "__main__":
+    unittest.main()

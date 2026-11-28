@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"eicode/internal/compact"
 	"eicode/internal/llm"
 	"eicode/internal/logx"
 )
@@ -30,13 +32,15 @@ var rootOverride string
 // Turn 一轮对话的完整记录。Messages 为本轮全部消息交换(含工具轮);
 // 旧字段 User/Blocks 保留向后兼容(旧调用/旧文件),有 Messages 时优先。
 type Turn struct {
-	TS       time.Time
-	User     string
-	Blocks   []llm.Block // 兼容旧调用
-	Messages []llm.Message
-	Usage    llm.Usage
-	Err      string // 本轮失败时的错误摘要
-	End      string // 终止原因:done|capped|canceled|deadline|request_error|protocol_error;空 = 旧记录
+	TS          time.Time
+	User        string
+	Blocks      []llm.Block // 兼容旧调用
+	Messages    []llm.Message
+	Compactions []Compact
+	L1Decisions []compact.L1Decision
+	Usage       llm.Usage
+	Err         string // 本轮失败时的错误摘要
+	End         string // 终止原因:done|capped|canceled|deadline|request_error|protocol_error;空 = 旧记录
 }
 
 // Session 一个会话:文件句柄 + 已恢复的历史。
@@ -48,9 +52,12 @@ type Session struct {
 	Provider  string
 	Model     string
 
-	path    string
-	file    *os.File // nil = 内存降级模式
-	History []llm.Message
+	path        string
+	file        *os.File // nil = 内存降级模式
+	writeErr    error    // failed append ends disk recording for this session
+	History     []llm.Message
+	decisions   []compact.L1Decision
+	compactions []Compact // 压缩记录(回放后按时间序;完整 History 不受影响)
 }
 
 // wire 类型(JSONL 行)
@@ -183,20 +190,121 @@ type metaJSON struct {
 	Version   string `json:"version"`
 }
 type turnJSON struct {
-	Type     string      `json:"type"`
-	TS       string      `json:"ts"`
-	User     string      `json:"user"`
-	Messages []msgJSON   `json:"messages,omitempty"` // 新格式:本轮全部交换
-	Blocks   []blockJSON `json:"blocks,omitempty"`   // 旧格式字段(仅读兼容)
-	Usage    usageJSON   `json:"usage"`
-	Error    string      `json:"error,omitempty"`
-	End      string      `json:"end,omitempty"` // 终止原因(旧记录为空)
+	L1Decisions []compact.L1Decision `json:"l1_decisions,omitempty"`
+	Type        string               `json:"type"`
+	TS          string               `json:"ts"`
+	User        string               `json:"user"`
+	Messages    []msgJSON            `json:"messages,omitempty"` // 新格式:本轮全部交换
+	Blocks      []blockJSON          `json:"blocks,omitempty"`   // 旧格式字段(仅读兼容)
+	Usage       usageJSON            `json:"usage"`
+	Error       string               `json:"error,omitempty"`
+	End         string               `json:"end,omitempty"` // 终止原因(旧记录为空)
 }
 
 // envJSON 环境快照记录:会话首条系统级补充消息(独立于 turn,不计数轮次)。
 type envJSON struct {
 	Type    string  `json:"type"` // "env"
 	Message msgJSON `json:"message"`
+}
+
+// compactJSON 上下文压缩记录(append-only):不删除旧 turn,标记压缩边界。
+// 回放时完整历史照常重建;发给 LLM 的有效上下文由 agent 从最新 compact 记录起拼装。
+type compactJSON struct {
+	Type     string    `json:"type"` // "compact"
+	TS       string    `json:"ts"`
+	Trigger  string    `json:"trigger"`          // auto | manual | overflow
+	Summary  string    `json:"summary"`          // 正式摘要正文(不含 <analysis> 草稿)
+	Before   int       `json:"before,omitempty"` // 压缩前估算 token
+	After    int       `json:"after,omitempty"`  // 压缩后估算 token
+	KeptFrom int       `json:"kept_from"`        // 保留近期原文在会话历史中的起始下标
+	Messages []msgJSON `json:"messages"`         // 压缩后替换旧段的消息(摘要 + 边界 + 重注入)
+}
+
+// Compact 一次上下文压缩的持久化记录。
+type Compact struct {
+	TS       time.Time
+	Trigger  string
+	Summary  string
+	Before   int
+	After    int
+	KeptFrom int
+	Messages []llm.Message
+}
+
+// Compactions 本次会话已发生的压缩记录(回放后按时间序)。
+func (s *Session) Compactions() []Compact {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Compact(nil), s.compactions...)
+}
+
+// ModelHistory projects the complete transcript through its latest valid checkpoint.
+// rawOffset translates a projected suffix index back to a raw transcript index.
+func (s *Session) ModelHistory() (messages []llm.Message, rawOffset, syntheticPrefix int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	head := 0
+	if len(s.History) > 0 && s.History[0].Origin == llm.OriginEnv {
+		head = 1
+	}
+	for i := len(s.compactions) - 1; i >= 0; i-- {
+		c := s.compactions[i]
+		if c.KeptFrom < head || c.KeptFrom > len(s.History) || len(c.Messages) == 0 {
+			continue
+		}
+		if c.KeptFrom < len(s.History) && beginsToolResult(s.History[c.KeptFrom]) {
+			continue
+		}
+		prefix := head + len(c.Messages)
+		out := make([]llm.Message, 0, prefix+len(s.History)-c.KeptFrom)
+		out = append(out, s.History[:head]...)
+		out = append(out, c.Messages...)
+		out = append(out, s.History[c.KeptFrom:]...)
+		return out, c.KeptFrom - prefix, prefix
+	}
+	return append([]llm.Message(nil), s.History...), 0, 0
+}
+
+func beginsToolResult(m llm.Message) bool {
+	for _, b := range m.Blocks {
+		if b.Kind == llm.BlockToolResult {
+			return true
+		}
+	}
+	return false
+}
+
+// L1Decisions returns the frozen request previews saved alongside completed turns.
+func (s *Session) L1Decisions() []compact.L1Decision {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]compact.L1Decision(nil), s.decisions...)
+}
+
+func encodeCompact(c Compact) ([]byte, error) {
+	cj := compactJSON{
+		Type: "compact", TS: c.TS.Format(time.RFC3339), Trigger: c.Trigger, Summary: c.Summary,
+		Before: c.Before, After: c.After, KeptFrom: c.KeptFrom,
+	}
+	for _, m := range c.Messages {
+		cj.Messages = append(cj.Messages, toMsgJSON(m))
+	}
+	return json.Marshal(cj)
+}
+
+// AppendCompact saves an idle/manual checkpoint without changing the raw transcript.
+func (s *Session) AppendCompact(c Compact) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.compactions = append(s.compactions, c)
+	if s.file == nil {
+		return s.writeErr
+	}
+	line, err := encodeCompact(c)
+	if err != nil {
+		return s.stopWriting(fmt.Errorf("序列化 compact 失败: %w", err))
+	}
+	return s.appendRecords(append(line, '\n'))
 }
 
 // Root 返回 EiCode 数据根目录 ~/.eicode。
@@ -304,6 +412,9 @@ func (s *Session) NewFile() error {
 		return err
 	}
 	s.ID, s.StartedAt, s.path, s.file, s.History = n.ID, n.StartedAt, n.path, n.file, nil
+	s.compactions = nil
+	s.decisions = nil
+	s.writeErr = nil
 	return nil
 }
 
@@ -324,8 +435,9 @@ func (s *Session) AppendTurn(t Turn) error {
 			CacheWriteTokens: t.Usage.CacheWriteTokens,
 			ElapsedMS:        t.Usage.ElapsedMS,
 		},
-		Error: t.Err,
-		End:   t.End,
+		Error:       t.Err,
+		End:         t.End,
+		L1Decisions: t.L1Decisions,
 	}
 	for _, m := range t.Messages {
 		mj := toMsgJSON(m)
@@ -335,7 +447,9 @@ func (s *Session) AppendTurn(t Turn) error {
 		tj.Blocks = append(tj.Blocks, toBlockJSON(b))
 	}
 
-	// 历史更新(供下轮上下文)
+	// 历史更新：原文和检查点分别保留
+	s.compactions = append(s.compactions, t.Compactions...)
+	s.decisions = append(s.decisions, t.L1Decisions...)
 	if len(t.Messages) > 0 {
 		s.History = append(s.History, t.Messages...)
 	} else {
@@ -366,16 +480,21 @@ func (s *Session) AppendTurn(t Turn) error {
 	)
 
 	if s.file == nil {
-		return nil // 内存降级:只更新历史
+		return s.writeErr
 	}
 	line, err := json.Marshal(tj)
 	if err != nil {
-		return fmt.Errorf("序列化 turn 失败: %w", err)
+		return s.stopWriting(fmt.Errorf("序列化 turn 失败: %w", err))
 	}
-	if _, err := s.file.Write(append(line, '\n')); err != nil {
-		return fmt.Errorf("写入会话文件失败: %w", err)
+	data := append(line, '\n')
+	for _, c := range t.Compactions {
+		line, err := encodeCompact(c)
+		if err != nil {
+			return s.stopWriting(fmt.Errorf("序列化 compact 失败: %w", err))
+		}
+		data = append(append(data, line...), '\n')
 	}
-	return nil
+	return s.appendRecords(data)
 }
 
 // AppendEnv 追加环境快照记录并置入历史(应在任何 turn 之前调用;会话首条)。
@@ -385,16 +504,33 @@ func (s *Session) AppendEnv(msg llm.Message) error {
 	defer s.mu.Unlock()
 	s.History = append(s.History, msg)
 	if s.file == nil {
-		return nil // 内存降级:只更新历史
+		return s.writeErr
 	}
 	line, err := json.Marshal(envJSON{Type: "env", Message: toMsgJSON(msg)})
 	if err != nil {
-		return fmt.Errorf("序列化 env 失败: %w", err)
+		return s.stopWriting(fmt.Errorf("序列化 env 失败: %w", err))
 	}
-	if _, err := s.file.Write(append(line, '\n')); err != nil {
-		return fmt.Errorf("写入会话文件失败: %w", err)
+	return s.appendRecords(append(line, '\n'))
+}
+
+// appendRecords is called with the session lock held. Once a write fails,
+// stop appending: later turns have indices that refer to the in-memory transcript.
+func (s *Session) appendRecords(data []byte) error {
+	if _, err := s.file.Write(data); err != nil {
+		return s.stopWriting(fmt.Errorf("写入会话文件失败，后续记录仅保存在内存: %w", err))
 	}
 	return nil
+}
+
+// stopWriting prevents later raw indexes from being written past a missing record.
+// The running session retains its complete history in memory.
+func (s *Session) stopWriting(err error) error {
+	s.writeErr = err
+	if closeErr := s.file.Close(); closeErr != nil {
+		logx.Dev().Info("关闭会话文件失败", "err", closeErr.Error())
+	}
+	s.file = nil
+	return err
 }
 
 // Close 关闭文件句柄。
@@ -414,6 +550,9 @@ func (s *Session) resetMemory() {
 	s.StartedAt = time.Now()
 	s.path = ""
 	s.History = nil
+	s.compactions = nil
+	s.decisions = nil
+	s.writeErr = nil
 }
 
 // loadLatest 读取目录里最新的会话文件;不可解析则返回 nil(交给 create)。
@@ -463,10 +602,16 @@ func (s *Session) replay() bool {
 		return false
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64<<10), 8<<20)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	lines := bufio.NewReader(f)
+	for {
+		raw, err := lines.ReadString('\n')
+		if err == io.EOF && len(raw) == 0 {
+			return true
+		}
+		if err != nil && err != io.EOF {
+			return false
+		}
+		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
 		}
@@ -495,11 +640,26 @@ func (s *Session) replay() bool {
 				return false
 			}
 			s.History = append(s.History, fromMsgJSON(ej.Message))
+		case "compact":
+			// 检查点独立于完整历史，在构建请求时应用。
+			var cj compactJSON
+			if err := json.Unmarshal([]byte(line), &cj); err != nil {
+				return false
+			}
+			c := Compact{Trigger: cj.Trigger, Summary: cj.Summary, Before: cj.Before, After: cj.After, KeptFrom: cj.KeptFrom}
+			if t, err := time.Parse(time.RFC3339, cj.TS); err == nil {
+				c.TS = t
+			}
+			for _, mj := range cj.Messages {
+				c.Messages = append(c.Messages, fromMsgJSON(mj))
+			}
+			s.compactions = append(s.compactions, c)
 		case "turn":
 			var tj turnJSON
 			if err := json.Unmarshal([]byte(line), &tj); err != nil {
 				return false
 			}
+			s.decisions = append(s.decisions, tj.L1Decisions...)
 			if len(tj.Messages) > 0 {
 				// 新格式:本轮全部消息交换照原序重建
 				for _, mj := range tj.Messages {
@@ -527,5 +687,4 @@ func (s *Session) replay() bool {
 			return false // 未知记录类型:格式不认识,不盲目覆盖
 		}
 	}
-	return sc.Err() == nil
 }

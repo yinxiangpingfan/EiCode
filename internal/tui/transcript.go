@@ -210,6 +210,14 @@ func (tr *transcript) renderEntry(v msgView, width int) []chatRow {
 		rows = appendPlain(rows, v.Notice, "", width, dim)
 		return append(rows, chatRow{})
 	}
+	if v.Compact != "" {
+		// 压缩分割线:一条居中的 dim 分隔,前后各空一行
+		rows = append(rows, chatRow{})
+		label := "── " + v.Compact + " ──"
+		pad := max(0, (width-tui.StringWidth(label))/2)
+		rows = append(rows, chatRow{text: strings.Repeat(" ", pad) + clipLine(label, width), style: tui.NewStyle().Foreground(tui.Yellow).Dim()})
+		return append(rows, chatRow{})
+	}
 	if a := v.Approval; a != nil {
 		yellow := tui.NewStyle().Foreground(tui.Yellow).Bold()
 		green := tui.NewStyle().Foreground(tui.Green)

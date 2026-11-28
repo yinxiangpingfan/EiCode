@@ -99,6 +99,11 @@ func main() {
 	ag := agent.New(provider, tools, engine)
 	ag.EnableToolExecutor(mcpExecutor(mcpMgr)) // 脚本里的嵌套调用与直接调用走同一条权限路径
 	ag.SetMCPSource(codemodeSource{mcpMgr})    // 系统提示词 server 段与变化提醒
+	// 上下文压缩与工具层共用落盘目录。
+	ag.EnableCompaction(agent.CompactConfig{
+		Model: cfg.Model, ContextWindow: cfg.ContextWindow, MaxOutput: cfg.MaxOutputTokens,
+		SpillDir: tools.SpillDir(),
+	})
 	session, err := store.Open(cwd, provider.Name(), cfg.Model)
 	if err != nil {
 		// 降级为内存会话,提示一次

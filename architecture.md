@@ -13,9 +13,11 @@ status: draft
 ## 模块图
 
 ```
-cmd/eicode ──> internal/config, internal/logx, internal/llm/<adapters>, internal/tool, internal/perm, internal/agent, internal/mcp, internal/codemode, internal/store, internal/tui
-internal/tui ──> internal/agent(仅事件契约)、internal/perm(档位/信任)、internal/store、internal/llm(仅类型)
-internal/agent ──> internal/llm、internal/tool、internal/perm、internal/logx、internal/prompts
+cmd/eicode ──> internal/config, internal/logx, internal/llm/<adapters>, internal/tool, internal/perm, internal/compact, internal/agent, internal/mcp, internal/codemode, internal/store, internal/tui
+internal/tui ──> internal/agent(事件与会话入口)、internal/compact(仅 token 估算)、internal/perm(档位/信任)、internal/store、internal/llm(仅类型)
+internal/agent ──> internal/llm、internal/tool、internal/perm、internal/compact、internal/logx、internal/prompts
+internal/store ──> internal/llm、internal/logx、internal/compact(仅决策记录类型)
+internal/compact ──> internal/llm、internal/prompts、internal/logx
 internal/perm ──> internal/tool(仅受限校验导出)、internal/prompts
 internal/tool ──> internal/llm(仅 ToolDef 类型)、internal/prompts
 internal/mcp ──> go-sdk/mcp、internal/config(类型)、internal/tool(Tool 类型与参数预检)、internal/logx
@@ -73,6 +75,8 @@ thinking:
 log:
   dev: info              # off | info | debug
 max_model_calls: 100    # 每次用户请求的模型调用上限(正整数)
+context_window: 0       # 可选:覆写模型上下文窗口(0 = 查内置表,未知默认 200k)
+max_output_tokens: 0    # 可选:覆写模型最大输出上限(0 = 查内置表,未知默认 32k)
 ```
 
 - 位置 `~/.eicode/config.yaml`,`--config` 可覆盖;`EICODE_API_KEY` 环境变量覆盖 api_key。
@@ -115,6 +119,7 @@ GSX 描述全屏布局，go-tui 主线程处理键鼠、Agent 增量及视口渲
 - **可缓存通道**:稳定系统提示词(六模块按优先级拼接,与模式无关)+ 会话级 `<mcp_servers>` 段(首个请求前按当时已就绪的 MCP server 生成一次,会话内恒定,`/new` 重建;排在稳定模块之后,跨会话只有相同的前缀部分复用缓存)+ 工具表(内置工具声明不随模式裁剪、描述字节级一致;配置了 MCP server 时多一个 `codemode` 工具,`exposure: direct` 的远端工具随目录就绪注册)。
 - **对话通道**(追加式增长):环境快照消息(会话首条,`internal/envsnap` 采集,`<env>` 块;会话内不变)→ 对话历史 → 运行时补充消息(agent 注入的 `<system-reminder>`,user 角色持久入历史:Plan 节奏提醒、git 变更补发、MCP server 新增/移除、触顶收尾)。
 - **缓存落地**:anthropic 请求顶层 `cache_control`(自动模式);openai 两协议附 `prompt_cache_key`=会话 id;DeepSeek 端点另按 `prompt_cache_hit_tokens` 读缓存命中。模式切换不重建缓存;MCP server 的新增/移除经补充消息告知(系统提示词段在会话内不变)。
+- **上下文管理与压缩**(`internal/compact`,详见 `eicode-compact`):每次 API 请求前按序执行两层——**L1 预防层**(单条工具结果 >50KB 由工具层写盘仅留头 2KB+尾 1KB 短预览与路径;单条消息内全部 `tool_result` 合计 >100KB 时按体积降序依次写盘——**决策冻结模式**:原始历史永不修改,按原始消息和块位置冻结替换决策,随轮次落盘并在恢复会话时复用,已冻结结果的请求内容保持字节一致,有利于复用 Prompt Cache)→ **L2 兜底层**(按上次真实 `InputTokens` + 新增消息估算,达 `contextWindow - min(maxOutput, 32k) - 20k` 或遇 API 超限错误时触发;关闭 Tools 与 Thinking 调主模型生成 `<analysis>` 草稿 + 9 段 `<summary>`,丢弃草稿)。压缩后上下文按 `<env>` → 9 段摘要 → 边界提示 → 最多 5 个成功读取的历史文件快照 → 保留近期原文(10k token 或至少 5 条消息,手动 `/compact` 与自动统一)→ 后续新消息拼装;会话 JSONL 追加式记录 `compact` 节点不删旧历史,TUI 渲染压缩分割线;自动压缩连续失败 3 次熔断。
 
 评估手段:usage 缓存字段(输入总量已含命中,另列缓存读/写)+ `docs/prompt-eval-scenarios.md` 人工场景手册。
 
@@ -138,3 +143,5 @@ GSX 描述全屏布局，go-tui 主线程处理键鼠、Agent 增量及视口渲
 - **MCP 工具的权限基线**:default/strict 一律询问(服务端自报的 readOnlyHint 不可信,只用于 plan 档分类放行);`auto_approve` 是配置里按 server 的显式放行,排在显式 deny/ask 规则之后;`codemode` 是通道工具不单独询问,内部每次调用逐次判定;规则支持 `mcp__<server>__*` 工具名通配。
 - **启动过程永不弹浏览器**:SDK 传输层遇 401 会调用 OAuth 的 Authorize,eicode 包装成只在 `/mcp login` 发起的那次连接放行,其余归为「需要登录」。
 - **项目级 mcp.yaml 复用权限的信任门槛**:`command` 就是任意代码,只该由显式 `/trust` 或重启(已信任)触发;「始终允许」审批虽然也落信任标记,但不顺带加载它。
+- **两层上下文管理与压缩**(2026-11,调研 pi / OpenCode / Claude Code / ZCode 后定稿):先做 L1(工具结果落盘短预览 + 单消息 100KB 合计预算)与 L2(9 段结构化 LLM 摘要 + 边界提示 + 最多 5 个成功读取的历史文件快照 + 保留 10k/5 条近期原文),暂不引入 L1.5 Microcompact 以保前缀缓存稳定;触发水位采用固定预留 `contextWindow - min(maxOutput, 32k) - 20k`(未知模型默认 200k/32k),避免固定百分比在 1M 大窗口下浪费上下文;会话 JSONL 追加独立 `compact` 记录,以 `messages` 保存替换消息,以 `kept_from` 指向完整原始会话的 0 基绝对消息下标。续聊按 `<env>`、最新有效检查点的替换消息、原始历史的保留后缀拼装;没有有效检查点的旧会话沿用完整历史。TUI 始终读取完整转录。
+- **L1 采用决策冻结而非历史改写**:按原始会话的消息下标和块下标标识每次工具结果,重复 `tool_use_id` 不共用决策。替换预览(含写盘失败时的截断)和不替换决策均可冻结,以可选 `l1_decisions` 随 `turn` 追加,恢复后不因压缩移位或磁盘状态变化而重新决定。旧轮次没有该字段时照常读取,没有已保存决策的位置按当前规则首次判定。

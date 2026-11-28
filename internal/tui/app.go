@@ -31,6 +31,7 @@ type msgView struct {
 	Tool      *toolView
 	Approval  *approvalView
 	Notice    string // 界面通知(/mcp 输出、登录链接):仅显示,不进会话
+	Compact   string // 压缩分割线:非空时渲染为一条居中的分隔(触发方式 + 释放量)
 }
 
 // approvalView 权限询问卡片:工具 + 主体摘要 + 判定证据 + 选项;
@@ -70,7 +71,8 @@ type ChatApp struct {
 
 	turn      <-chan agent.Event
 	cancel    context.CancelFunc
-	canceling bool // 已请求取消,等待终止事件
+	detach    chan struct{} // stops the first-turn relay only when the UI detaches
+	canceling bool          // 已请求取消,等待终止事件
 	user      string
 	leading   strings.Builder
 	thinking  time.Time
@@ -83,13 +85,16 @@ type ChatApp struct {
 	approval  map[string]int // 审批 ID → transcript 条目下标
 	approvalQ []string       // 待应答审批队列(队首即当前卡片)
 
-	mcp         MCPController   // 可为 nil:未装配
-	mcpNotified map[string]bool // 已在状态行提示过的失败/需登录 server
-	mcpHint     string          // 生成期间收到的提示,本轮结束后补显示
-	loggingIn   string          // 正在登录的 server名(空 = 无)
-	firstTurn   bool            // 本次启动后的第一个用户请求尚未发出
-	notices     chan string     // 其他 goroutine 投递的界面通知
-	loginDone   chan loginResult
+	mcp             MCPController   // 可为 nil:未装配
+	mcpNotified     map[string]bool // 已在状态行提示过的失败/需登录 server
+	mcpHint         string          // 生成期间收到的提示,本轮结束后补显示
+	loggingIn       string          // 正在登录的 server名(空 = 无)
+	firstTurn       bool            // 本次启动后的第一个用户请求尚未发出
+	notices         chan string     // 其他 goroutine 投递的界面通知
+	loginDone       chan loginResult
+	compacting      bool // c.turn 当前承载的是手动压缩流(非模型轮)
+	compactOffset   int
+	turnCompactions []store.Compact // live checkpoints, saved after the raw turn
 }
 
 // loginResult 一次 /mcp login 的结局(经 loginDone 交回界面线程)。
@@ -112,6 +117,9 @@ func New(a *agent.Agent, session *store.Session, engine *perm.Engine, maxModelCa
 		engine: engine, mode: mode, maxCalls: maxModelCalls,
 		approval: make(map[string]int), mcpNotified: map[string]bool{}, firstTurn: true,
 		notices: make(chan string, 16), loginDone: make(chan loginResult, 1),
+	}
+	if a != nil && a.Compactor() != nil {
+		a.Compactor().RestoreL1Decisions(session.L1Decisions())
 	}
 	c.editor = &composer{
 		TextArea: tui.NewTextArea(
@@ -155,7 +163,15 @@ func (c *ChatApp) title() string {
 func (c *ChatApp) LoadHistory() {
 	c.chat = transcript{follow: true}
 	pending := make(map[string]*toolView)
-	for _, m := range c.session.History {
+	// 压缩分割线按会话历史位置插入:KeptFrom 之前的消息后画一条。
+	splits := map[int][]string{}
+	for _, cp := range c.session.Compactions() {
+		splits[cp.KeptFrom] = append(splits[cp.KeptFrom], compactDivider(cp.Trigger, cp.Before, cp.After))
+	}
+	for i, m := range c.session.History {
+		for _, d := range splits[i] {
+			c.chat.append(msgView{Compact: d})
+		}
 		if m.Origin != "" {
 			continue // 环境快照与运行时补充消息:不渲染为对话气泡
 		}
@@ -200,6 +216,9 @@ func (c *ChatApp) LoadHistory() {
 			}
 		}
 		appendText()
+	}
+	for _, d := range splits[len(c.session.History)] {
+		c.chat.append(msgView{Compact: d})
 	}
 	for _, t := range pending {
 		t.Interrupted = true
@@ -312,7 +331,8 @@ func (c *ChatApp) handleSubmit(text string) {
 	c.chat.append(msgView{Role: llm.RoleUser, Text: text})
 	c.chat.append(msgView{Role: llm.RoleAssistant, Streaming: true})
 	c.setStatus("请求中…")
-	history := append(append([]llm.Message(nil), c.session.History...), user)
+	history, offset, prefix := c.session.ModelHistory()
+	history = append(history, user)
 	ctx, cancel := context.WithCancel(context.Background())
 	c.user, c.cancel, c.canceling = text, cancel, false
 	mode := c.mode
@@ -322,6 +342,7 @@ func (c *ChatApp) handleSubmit(text string) {
 	c.startTurn(ctx, history, agent.RunOpts{
 		Mode: mode, MaxModelCalls: c.maxCalls,
 		PlanTurns: c.planTurns, CacheKey: c.session.ID, GitWatch: true,
+		RawOffset: offset, SyntheticPrefix: prefix,
 	})
 }
 
@@ -336,6 +357,8 @@ func (c *ChatApp) startTurn(ctx context.Context, history []llm.Message, opts age
 	c.setStatus("等待 MCP 连接…")
 	out := make(chan agent.Event, 64)
 	c.turn = out
+	detach := make(chan struct{})
+	c.detach = detach
 	ready := c.mcp.Ready()
 	go func() {
 		_ = ready(ctx)
@@ -343,7 +366,7 @@ func (c *ChatApp) startTurn(ctx context.Context, history []llm.Message, opts age
 		for ev := range ch {
 			select {
 			case out <- ev:
-			case <-ctx.Done(): // 界面已脱离:把 agent 的事件消费完,让它正常收尾
+			case <-detach: // 界面已脱离:把 agent 的事件消费完,让它正常收尾
 				for range ch {
 				}
 				close(out)
@@ -397,6 +420,8 @@ func (c *ChatApp) command(cmd string) {
 		}
 	case "/exit":
 		c.app.Stop()
+	case "/compact":
+		c.compactNow()
 	default:
 		fields := strings.Fields(cmd)
 		switch fields[0] {
@@ -425,7 +450,7 @@ func (c *ChatApp) command(cmd string) {
 				c.setStatus("用法: /mcp 查看;或 /mcp login|logout <server>")
 			}
 		default:
-			c.setStatus(fmt.Sprintf("未知命令 %s(可用:/new /plan /build /mode /trust /mcp /exit)", cmd))
+			c.setStatus(fmt.Sprintf("未知命令 %s(可用:/new /plan /build /mode /trust /mcp /compact /exit)", cmd))
 		}
 	}
 }
@@ -470,6 +495,12 @@ func (c *ChatApp) sealReply() {
 }
 
 func (c *ChatApp) finishStream() {
+	if c.detach != nil {
+		close(c.detach)
+		c.detach = nil
+	}
+	c.compacting = false
+	c.turnCompactions = nil
 	c.turn = nil
 	c.canceling = false
 	if c.cancel != nil {
@@ -552,9 +583,15 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 			c.setStatus("请求中…")
 		}
 		c.redraw()
+	case agent.EventCompactPending:
+		c.setStatus("上下文超限,正在紧急压缩…")
+	case agent.EventCompact:
+		c.onCompact(&ev)
+	case agent.EventCompactDone:
+		c.onCompactDone(ev)
 	case agent.EventTurnDone:
+		saveErr := c.saveTurn(ev)
 		c.finishStream()
-		c.saveTurn(ev)
 		c.totals.InputTokens += ev.Usage.InputTokens
 		c.totals.OutputTokens += ev.Usage.OutputTokens
 		c.totals.CachedTokens += ev.Usage.CachedTokens
@@ -562,6 +599,9 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 		// 口径:InputTokens 已含缓存命中与写入;缓存数不再叠加,单独展示
 		base := fmt.Sprintf("就绪 · 累计 ↑%d(缓存读 %d/写 %d) ↓%d token · 上轮 %dms",
 			c.totals.InputTokens, c.totals.CachedTokens, c.totals.CacheWriteTokens, c.totals.OutputTokens, ev.Usage.ElapsedMS)
+		if saveErr != nil {
+			base += " · 会话写入失败"
+		}
 		if c.mcpHint != "" {
 			base += " · " + c.mcpHint
 			c.mcpHint = ""
@@ -638,16 +678,24 @@ func (c *ChatApp) appendReplyText(text string) {
 	c.setStatus("回复中…")
 }
 
-func (c *ChatApp) saveTurn(ev agent.Event) {
+func (c *ChatApp) saveTurn(ev agent.Event) error {
 	errMsg := ""
 	if ev.Err != nil {
 		errMsg = ev.Err.Error()
 	}
-	if err := c.session.AppendTurn(store.Turn{
-		TS: time.Now(), User: c.user, Messages: ev.Turn, Usage: ev.Usage, Err: errMsg, End: ev.End.String(),
-	}); err != nil {
-		logx.Dev().Info("会话写入失败", "err", err.Error())
+	turn := store.Turn{TS: time.Now(), User: c.user, Messages: ev.Turn,
+		Usage: ev.Usage, Err: errMsg, End: ev.End.String(), Compactions: c.turnCompactions}
+	if c.agent != nil && c.agent.Compactor() != nil {
+		turn.L1Decisions = c.agent.Compactor().PendingL1Decisions()
 	}
+	if err := c.session.AppendTurn(turn); err != nil {
+		logx.Dev().Info("会话写入失败", "err", err.Error())
+		return err
+	}
+	if c.agent != nil && c.agent.Compactor() != nil {
+		c.agent.Compactor().MarkL1DecisionsPersisted(turn.L1Decisions)
+	}
+	return nil
 }
 
 func (c *ChatApp) Run() error {
@@ -734,6 +782,12 @@ func (c *ChatApp) Run() error {
 			}
 			flushDelta()
 			if !ok {
+				if c.compacting {
+					// 压缩流意外关闭:按失败收尾
+					c.compacting = false
+					c.onCompactDone(agent.Event{Err: fmt.Errorf("压缩流意外中断")})
+					continue
+				}
 				ev = agent.Event{Kind: agent.EventTurnDone, End: agent.EndRequestError, Err: fmt.Errorf("生成流意外中断")}
 			}
 			c.onEvent(ev)

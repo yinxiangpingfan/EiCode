@@ -19,7 +19,11 @@ parent: eicode-arch
 ## 运行时补充消息（system-reminder）
 
 - `Reminder(text)` 统一包裹：`<system-reminder>` 标签 + 固定抬头（声明非用户输入、不直接回复）。
-- 注入时机与持久化归 `eicode-agent`；本包只维护文案：Plan 完整/精简指令（节奏见 agent SPEC）、git 变更补发文本、触顶收尾指令。
+- 注入时机与持久化归 `eicode-agent`；本包只维护文案：Plan 完整/精简指令（节奏见 agent SPEC）、git 变更补发文本、触顶收尾指令、上下文压缩边界提示（提醒如需文件细节请先 `read` 重新读取，勿凭摘要脑补）。
+
+## 上下文压缩提示词
+
+- 维护 `eicode-compact` 使用的摘要 Prompt：首尾两次明确禁止调用工具、要求先输出 `<analysis>` 草稿再输出 9 段固定结构的 `<summary>`（含第 6 段「全部用户消息」原文保留指令），以及单条/单消息超限落盘的短预览提示文案。
 
 ## MCP 与 codemode
 
