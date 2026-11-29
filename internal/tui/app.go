@@ -95,6 +95,10 @@ type ChatApp struct {
 	compacting      bool // c.turn 当前承载的是手动压缩流(非模型轮)
 	compactOffset   int
 	turnCompactions []store.Compact // live checkpoints, saved after the raw turn
+
+	ctx          ContextController // 可为 nil:未装配(AGENTS.md 指令与记忆索引的来源)
+	pendingTrust bool              // 启动时发现项目级 AGENTS.md 但未信任:等待本次运行的 信任/跳过
+	trustSkipped bool              // 本次运行已跳过(不再重弹)
 }
 
 // loginResult 一次 /mcp login 的结局(经 loginDone 交回界面线程)。
@@ -102,6 +106,16 @@ type loginResult struct {
 	name string
 	err  error
 }
+
+// ContextController 会话级上下文来源(AGENTS.md 指令、记忆索引)的 TUI 侧视图;
+// 由 cmd 用 contextSource 适配,TUI 不依赖 instructions/memory 包。
+type ContextController interface {
+	// HasProjectInstructions 工作树根存在 AGENTS.md(不论是否信任)。
+	HasProjectInstructions() bool
+}
+
+// SetContext 注入会话级上下文来源。
+func (c *ChatApp) SetContext(src ContextController) { c.ctx = src }
 
 func New(a *agent.Agent, session *store.Session, engine *perm.Engine, maxModelCalls int) *ChatApp {
 	if maxModelCalls <= 0 {
@@ -388,7 +402,10 @@ func (c *ChatApp) command(cmd string) {
 			c.setStatus("信任失败: " + err.Error())
 			return
 		}
+		c.pendingTrust = false
 		c.trustProjectMCP()
+	case "/skip":
+		c.skipTrustPrompt()
 	case "/new":
 		if err := c.session.NewFile(); err != nil {
 			logx.Dev().Info("新建会话失败", "err", err.Error())
@@ -453,6 +470,44 @@ func (c *ChatApp) command(cmd string) {
 			c.setStatus(fmt.Sprintf("未知命令 %s(可用:/new /plan /build /mode /trust /mcp /compact /exit)", cmd))
 		}
 	}
+}
+
+// startupTrustPrompt 启动时发现项目级 AGENTS.md 但未信任:在转录区提示一次,
+// 状态行提示按键;本次跳过后不再重弹(仍可 /trust)。
+func (c *ChatApp) startupTrustPrompt() {
+	if c.trustSkipped {
+		return // 本次运行已跳过:不重弹(下次启动再问)
+	}
+	if c.ctx == nil || c.engine == nil || c.engine.Trusted() || !c.ctx.HasProjectInstructions() {
+		return
+	}
+	c.pendingTrust = true
+	c.notice("检测到项目级 AGENTS.md(未信任,已忽略)。信任后项目指令、权限配置与 MCP 声明都会生效;" +
+		"输入 t 信任,s 本次跳过(也可随时 /trust)。")
+	c.setStatus("项目级 AGENTS.md 未信任 — t 信任 / s 本次跳过")
+}
+
+// skipTrustPrompt 本次跳过信任提示;下次启动再问。
+func (c *ChatApp) skipTrustPrompt() {
+	c.pendingTrust = false
+	c.trustSkipped = true
+	c.setStatus("已跳过信任;项目级 AGENTS.md、权限配置与 MCP 声明继续忽略(/trust 可随时信任)")
+}
+
+// handleTrustKey 输入为空且有待处理信任提示时,把 t/s 作为信任/跳过的快捷键。
+func (c *ChatApp) handleTrustKey(r rune) bool {
+	if !c.pendingTrust || c.turn != nil || strings.TrimSpace(c.editor.Text()) != "" {
+		return false
+	}
+	switch r {
+	case 't':
+		c.command("/trust")
+	case 's':
+		c.skipTrustPrompt()
+	default:
+		return false
+	}
+	return true
 }
 
 // defaultMode 返回启动档位(用户级 permissions.yaml 的 mode;引擎缺失用 default)。
@@ -711,6 +766,7 @@ func (c *ChatApp) Run() error {
 	if hint := c.startupHint(); hint != "" {
 		c.setStatus(hint)
 	}
+	c.startupTrustPrompt()
 
 	frames := time.NewTicker(time.Second / 60)
 	defer frames.Stop()
@@ -752,6 +808,12 @@ func (c *ChatApp) Run() error {
 				if r, insert := inputRune(key); insert && (r == 'y' || r == 'a' || r == 'n') {
 					flushDelta()
 					c.answerApproval(r)
+					continue
+				}
+			}
+			if key, ok := ev.(tui.KeyEvent); ok && c.turn == nil && c.pendingTrust {
+				if r, insert := inputRune(key); insert && c.handleTrustKey(r) {
+					app.Render()
 					continue
 				}
 			}

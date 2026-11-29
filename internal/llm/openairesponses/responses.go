@@ -250,8 +250,8 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		think = p.think
 	}
 
-	items := make([]json.RawMessage, 0, len(req.History))
-	for _, m := range req.History {
+	items := make([]json.RawMessage, 0, len(req.History)+len(req.Prefix))
+	for _, m := range llm.WithPrefix(req.Prefix, req.History) {
 		items = append(items, toItems(m)...)
 	}
 	if len(items) == 0 {

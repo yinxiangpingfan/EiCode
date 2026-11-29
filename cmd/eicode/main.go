@@ -58,15 +58,17 @@ func main() {
 	if err != nil {
 		die(err)
 	}
+	// 项目标识取 Git 工作树根:从仓库内任意子目录启动,会话目录、信任、指令与项目记忆都一致。
+	projectKey := store.ProjectKey(cwd)
 	tools, err := tool.Builtin(cwd)
 	if err != nil {
 		die(err)
 	}
 	// 超限的工具结果落盘到项目数据目录,并让只读工具能读它(模型按需分页续读)。
-	if projDir, err := store.ProjectDir(cwd); err == nil {
+	if projDir, err := store.ProjectDir(projectKey); err == nil {
 		tools.SetSpillDir(filepath.Join(projDir, "tool-results"))
 	}
-	engine := buildPermEngine(cwd)
+	engine := buildPermEngine(cwd, projectKey)
 	if engine != nil && tools.SpillDir() != "" {
 		engine.AddReadOnlyRoot(tools.SpillDir())
 	}
@@ -99,6 +101,10 @@ func main() {
 	ag := agent.New(provider, tools, engine)
 	ag.EnableToolExecutor(mcpExecutor(mcpMgr)) // 脚本里的嵌套调用与直接调用走同一条权限路径
 	ag.SetMCPSource(codemodeSource{mcpMgr})    // 系统提示词 server 段与变化提醒
+	// 会话级上下文:AGENTS.md 指令(项目级受 /trust 门槛,用户级始终加载)与记忆索引,
+	// 每个请求前现取,紧跟 <env> 之后送入,不进历史、不参与压缩。
+	ctxSrc := newContextSource(projectKey, engine)
+	ag.SetContextSource(ctxSrc)
 	// 上下文压缩与工具层共用落盘目录。
 	ag.EnableCompaction(agent.CompactConfig{
 		Model: cfg.Model, ContextWindow: cfg.ContextWindow, MaxOutput: cfg.MaxOutputTokens,
@@ -122,6 +128,8 @@ func main() {
 
 	app := tui.New(ag, session, engine, cfg.MaxModelCalls)
 	app.SetMCP(mcpAdapter{m: mcpMgr, project: projectMCPPath(cwd), engine: engine})
+	// 未信任但工作树根有 AGENTS.md:启动时提示一次;项目级 MCP 声明的路径也按工作树根。
+	app.SetContext(ctxSrc)
 	app.LoadHistory()
 	if err := app.Run(); err != nil {
 		die(err)
@@ -131,19 +139,22 @@ func main() {
 
 // buildPermEngine 装配权限引擎(三层规则 + 信任门槛 + 沙箱);
 // 构造失败降级为无引擎(agent 直接执行),不阻断启动。
-func buildPermEngine(cwd string) *perm.Engine {
+// 信任标记按项目标识(工作树根)落盘,从子目录启动时与仓库根共用。
+func buildPermEngine(cwd, projectKey string) *perm.Engine {
 	root, err := store.Root()
 	if err != nil {
 		return nil
 	}
-	projDir, err := store.ProjectDir(cwd)
+	projDir, err := store.ProjectDir(projectKey)
 	if err != nil {
 		return nil
 	}
+	// 项目内权限文件也按工作树根找:从子目录启动时与仓库根共用同一套项目级规则。
+	projectDir := projectKey
 	paths := perm.Paths{
 		User:    filepath.Join(root, "permissions.yaml"),
-		Project: filepath.Join(cwd, ".eicode", "permissions.yaml"),
-		Local:   filepath.Join(cwd, ".eicode", "permissions.local.yaml"),
+		Project: filepath.Join(projectDir, ".eicode", "permissions.yaml"),
+		Local:   filepath.Join(projectDir, ".eicode", "permissions.local.yaml"),
 		Trust:   filepath.Join(projDir, "trusted"),
 	}
 	e, err := perm.New(cwd, paths)

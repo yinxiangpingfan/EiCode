@@ -4,6 +4,7 @@ package store
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -319,13 +321,30 @@ func Root() (string, error) {
 	return filepath.Join(home, ".eicode"), nil
 }
 
-// ProjectDir 返回项目数据目录 ~/.eicode/projects/<cwd编码>(供权限信任标记等使用)。
-func ProjectDir(cwd string) (string, error) {
+// ProjectKey 返回 cwd 对应的项目标识路径:Git 工作树根(仓库内任意子目录共用),
+// 非 Git 目录为 cwd 本身。会话目录、信任标记与项目级记忆都以它为准。
+func ProjectKey(cwd string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "git", "-C", cwd, "rev-parse", "--show-toplevel").Output()
+	if err != nil {
+		return cwd
+	}
+	root := strings.TrimSpace(string(out))
+	if root == "" || !filepath.IsAbs(root) {
+		return cwd
+	}
+	return root
+}
+
+// ProjectDir 返回项目数据目录 ~/.eicode/projects/<项目标识编码>(供权限信任标记等使用)。
+// 传入的应是 ProjectKey 的结果(工作树根),而不是任意子目录。
+func ProjectDir(projectKey string) (string, error) {
 	root, err := Root()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(root, "projects", encodeCwd(cwd)), nil
+	return filepath.Join(root, "projects", encodeCwd(projectKey)), nil
 }
 
 // encodeCwd 项目路径编码:非字母数字一律替换为 '-'(对齐 Claude Code 先例)。
@@ -341,14 +360,14 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
-// Open 打开 cwd 所属项目的最近会话;没有则新建。
+// Open 打开 cwd 所属项目的最近会话;没有则新建。项目标识取 ProjectKey(工作树根)。
 // 返回的 Session 始终可用;文件层失败时降级为内存会话,错误仅作摘要提示。
 func Open(cwd, provider, model string) (*Session, error) {
 	root, err := Root()
 	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Join(root, "projects", encodeCwd(cwd))
+	dir := filepath.Join(root, "projects", encodeCwd(ProjectKey(cwd)))
 	if s := loadLatest(dir, cwd, provider, model); s != nil {
 		logx.Usage().Info("会话恢复", "session", s.ID, "turns", len(s.History)/2)
 		return s, nil

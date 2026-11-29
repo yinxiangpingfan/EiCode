@@ -104,6 +104,7 @@ type Message struct {
 const (
 	OriginEnv      = "env"      // 会话首条环境快照
 	OriginReminder = "reminder" // system-reminder 运行时补充
+	OriginContext  = "context"  // 会话级上下文(AGENTS.md 指令、记忆索引):仅请求可见,不入历史
 )
 
 // Text 块文本拼接(展示用)。
@@ -139,6 +140,23 @@ func HistoryTextOnly(h []Message) []Message {
 	return out
 }
 
+// WithPrefix 返回请求用的消息序列:历史首条若是 <env> 环境快照,会话级前缀紧跟其后;
+// 否则前缀在最前。不修改入参切片,前缀消息不进入原始历史下标。
+func WithPrefix(prefix, history []Message) []Message {
+	if len(prefix) == 0 {
+		return history
+	}
+	out := make([]Message, 0, len(prefix)+len(history))
+	head := 0
+	if len(history) > 0 && history[0].Origin == OriginEnv {
+		head = 1
+		out = append(out, history[0])
+	}
+	out = append(out, prefix...)
+	out = append(out, history[head:]...)
+	return out
+}
+
 // ThinkingOpts 思考模式请求参数。
 type ThinkingOpts struct {
 	BudgetTokens uint
@@ -154,6 +172,7 @@ type ToolDef struct {
 // Request 一次流式请求。
 type Request struct {
 	Model    string    // 空则用 Provider 构造时的默认模型
+	Prefix   []Message // 会话级上下文(指令、记忆索引):排在 History 之前,不占原始历史下标、不参与压缩与持久化
 	History  []Message // 完整多轮历史,末条通常为本轮用户输入
 	Thinking *ThinkingOpts
 	Tools    []ToolDef // 空 = 不启用工具(纯对话)

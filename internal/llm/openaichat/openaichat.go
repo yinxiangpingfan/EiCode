@@ -178,11 +178,11 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 	if model == "" {
 		model = p.model
 	}
-	msgs := make([]wireMsg, 0, len(req.History)+1)
+	msgs := make([]wireMsg, 0, len(req.History)+len(req.Prefix)+1)
 	if req.System != "" {
 		msgs = append(msgs, wireMsg{Role: "system", Content: req.System})
 	}
-	for _, m := range req.History {
+	for _, m := range llm.WithPrefix(req.Prefix, req.History) {
 		msgs = append(msgs, toWire(m, p.deepseek)...)
 	}
 	if len(msgs) == 0 {

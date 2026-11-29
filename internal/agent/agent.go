@@ -143,6 +143,13 @@ type MCPSource interface {
 	Servers() []MCPServer
 }
 
+// ContextSource 会话级上下文来源(AGENTS.md 指令、记忆索引):每个模型请求前现取,
+// 内容作为 Request.Prefix 紧跟 <env> 之后送入,不进入原始历史、不参与压缩与持久化。
+// 返回的切片可复用底层缓冲,agent 只读。空切片 = 没有上下文。
+type ContextSource interface {
+	Context() []llm.Message
+}
+
 // Agent ReAct 循环执行器。
 type Agent struct {
 	provider llm.Provider
@@ -156,12 +163,36 @@ type Agent struct {
 	mcpBuilt    bool              // 本次会话的系统提示词段已生成
 	mcpSection  string            // <mcp_servers> 段(会话内恒定)
 	mcpKnown    map[string]string // 已告知模型的 server → 简介
+	mu          sync.Mutex        // 保护 ctxSrc
+	ctxSrc      ContextSource     // 会话级上下文来源(nil = 无)
 	approvalsMu sync.Mutex
 	approvals   map[string]*approvalEnquiry
 	approvalSeq atomic.Int64
 	logsMu      sync.Mutex
 	logs        map[string]*nestedLog // 工具调用 ID → 嵌套调用记录
 	cmp         *compactState         // 上下文压缩状态(nil = 未启用)
+}
+
+// SetContextSource 注入会话级上下文来源(AGENTS.md 指令、记忆索引)。
+func (a *Agent) SetContextSource(src ContextSource) {
+	a.mu.Lock()
+	a.ctxSrc = src
+	a.mu.Unlock()
+}
+
+// contextPrefix 当前请求的会话级前缀;来源缺失时为空。
+func (a *Agent) contextPrefix() []llm.Message {
+	a.mu.Lock()
+	src := a.ctxSrc
+	a.mu.Unlock()
+	if src == nil {
+		return nil
+	}
+	msgs := src.Context()
+	for i := range msgs {
+		msgs[i].Origin = llm.OriginContext
+	}
+	return msgs
 }
 
 // EnableToolExecutor 注入嵌套调用执行入口(codemode 脚本里的 tools.<name>())。
@@ -384,6 +415,7 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 		if !final {
 			req.Tools = r.a.tools.Specs()
 		}
+		req.Prefix = r.a.contextPrefix() // 每个(重)请求前现取:/trust 或关闭记忆后下一请求即生效
 
 		done, streamErr, err := r.streamOnce(ctx, req)
 		// 响应式兜底:API 报上下文超限 → 紧急压缩一次并重试本请求(单次请求最多重试一次)。

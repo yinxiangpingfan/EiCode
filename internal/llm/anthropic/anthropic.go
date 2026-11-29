@@ -186,9 +186,9 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		maxTokens = think.BudgetTokens + 8192
 	}
 
-	// 全量历史(思考块按三段式政策回传,不再统一剔除)
-	msgs := make([]wireMsg, 0, len(req.History))
-	for _, m := range req.History {
+	// 全量历史(思考块按三段式政策回传,不再统一剔除);会话级前缀紧跟 <env> 之后。
+	msgs := make([]wireMsg, 0, len(req.History)+len(req.Prefix))
+	for _, m := range llm.WithPrefix(req.Prefix, req.History) {
 		if wm, ok := toWire(m); ok {
 			msgs = append(msgs, wm)
 		}
