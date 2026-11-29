@@ -96,9 +96,14 @@ type ChatApp struct {
 	compactOffset   int
 	turnCompactions []store.Compact // live checkpoints, saved after the raw turn
 
-	ctx          ContextController // 可为 nil:未装配(AGENTS.md 指令与记忆索引的来源)
-	pendingTrust bool              // 启动时发现项目级 AGENTS.md 但未信任:等待本次运行的 信任/跳过
-	trustSkipped bool              // 本次运行已跳过(不再重弹)
+	ctx           ContextController                                           // 可为 nil:未装配(AGENTS.md 指令与记忆索引的来源)
+	pendingTrust  bool                                                        // 启动时发现项目级 AGENTS.md 但未信任:等待本次运行的 信任/跳过
+	trustSkipped  bool                                                        // 本次运行已跳过(不再重弹)
+	pendingMemory bool                                                        // /memory 报告后等待单键操作(on/off/clear/取消)
+	confirmClear  string                                                      // 清空的二次确认作用域(空 = 未在确认)
+	turnObserver  func(sessionID string, turnSeq int, user, assistant string) // 自动记忆观察者
+	turnSeq       int                                                         // 本会话已观察的轮次序号(记忆去重用)
+	trustHook     func(trusted bool)                                          // /trust 后的通知
 }
 
 // loginResult 一次 /mcp login 的结局(经 loginDone 交回界面线程)。
@@ -112,6 +117,14 @@ type loginResult struct {
 type ContextController interface {
 	// HasProjectInstructions 工作树根存在 AGENTS.md(不论是否信任)。
 	HasProjectInstructions() bool
+	// MemoryEnabled 自动记忆是否开启。
+	MemoryEnabled() bool
+	// MemoryReport /memory 的报告文本:按作用域列出条目、路径与开关状态。
+	MemoryReport() string
+	// MemorySetEnabled 开关自动记忆(关闭立即停止提取与注入)。
+	MemorySetEnabled(on bool) error
+	// MemoryClear 清空指定作用域(all/user/project),返回描述。
+	MemoryClear(scope string) (string, error)
 }
 
 // SetContext 注入会话级上下文来源。
@@ -404,8 +417,20 @@ func (c *ChatApp) command(cmd string) {
 		}
 		c.pendingTrust = false
 		c.trustProjectMCP()
+		if c.trustHook != nil {
+			c.trustHook(true) // 项目级记忆自此可读写
+		}
 	case "/skip":
 		c.skipTrustPrompt()
+	case "/memory":
+		if c.ctx == nil {
+			c.setStatus("上下文来源未装配")
+			return
+		}
+		c.notice(c.ctx.MemoryReport())
+		c.pendingMemory = true
+		c.confirmClear = ""
+		c.setStatus("记忆: o 开启 / f 关闭 / c 清空项目 / u 清空用户 / a 清空全部 / Esc 取消")
 	case "/new":
 		if err := c.session.NewFile(); err != nil {
 			logx.Dev().Info("新建会话失败", "err", err.Error())
@@ -418,6 +443,7 @@ func (c *ChatApp) command(cmd string) {
 		c.totals = llm.Usage{}
 		c.mode = c.defaultMode()
 		c.planTurns = 0
+		c.turnSeq = 0
 		if c.agent != nil {
 			c.agent.NewSession() // 系统提示词里的 server 段按当前状态重新生成
 		}
@@ -492,6 +518,76 @@ func (c *ChatApp) skipTrustPrompt() {
 	c.pendingTrust = false
 	c.trustSkipped = true
 	c.setStatus("已跳过信任;项目级 AGENTS.md、权限配置与 MCP 声明继续忽略(/trust 可随时信任)")
+}
+
+// SetTurnObserver 注入轮次观察者(自动记忆提取器):每个已完成且正常结束的轮次,
+// 交付用户原文与最终助手正文(不含工具、图片、思考)。nil = 不观察。
+func (c *ChatApp) SetTurnObserver(obs func(sessionID string, turnSeq int, user, assistant string)) {
+	c.turnObserver = obs
+}
+
+// SetTrustHook 注入信任变化回调(/trust 后通知记忆提取器项目级可写)。
+func (c *ChatApp) SetTrustHook(fn func(trusted bool)) { c.trustHook = fn }
+
+// observeMemory 轮次结束后通知观察者;请求/协议错误或取消的轮次不计入。
+func (c *ChatApp) observeMemory(ev agent.Event) {
+	if c.turnObserver == nil || ev.End != agent.EndDone && ev.End != agent.EndCapped {
+		return
+	}
+	if ev.Message == nil {
+		return
+	}
+	c.turnSeq++
+	c.turnObserver(c.session.ID, c.turnSeq, c.user, ev.Message.Text())
+}
+
+// handleMemoryKey /memory 报告后的单键操作;返回是否消费。
+func (c *ChatApp) handleMemoryKey(r rune) bool {
+	if !c.pendingMemory || c.turn != nil || strings.TrimSpace(c.editor.Text()) != "" {
+		return false
+	}
+	c.pendingMemory = false
+	switch r {
+	case 'o':
+		if c.ctx.MemoryEnabled() {
+			c.setStatus("自动记忆已开启")
+			return true
+		}
+		if err := c.ctx.MemorySetEnabled(true); err != nil {
+			c.setStatus("开启失败: " + err.Error())
+			return true
+		}
+		c.setStatus("已开启自动记忆(后台会把近期对话正文发送给模型提取笔记)")
+	case 'f':
+		if !c.ctx.MemoryEnabled() {
+			c.setStatus("自动记忆已关闭")
+			return true
+		}
+		if err := c.ctx.MemorySetEnabled(false); err != nil {
+			c.setStatus("关闭失败: " + err.Error())
+			return true
+		}
+		c.setStatus("已关闭自动记忆:不再提取也不引用已有笔记(文件保留,可用 /memory 查看或清空)")
+	case 'c', 'u', 'a':
+		scope := map[rune]string{'c': "project", 'u': "user", 'a': "all"}[r]
+		if c.confirmClear != scope { // 二次确认:再按一次同一键
+			c.confirmClear = scope
+			c.pendingMemory = true
+			c.setStatus("确认清空 " + scope + " 记忆?再按一次同一键确认,其他键取消")
+			return true
+		}
+		c.confirmClear = ""
+		desc, err := c.ctx.MemoryClear(scope)
+		if err != nil {
+			c.setStatus("清空失败: " + err.Error())
+			return true
+		}
+		c.setStatus("已清空: " + desc)
+	default:
+		c.confirmClear = ""
+		c.setStatus("就绪")
+	}
+	return true
 }
 
 // handleTrustKey 输入为空且有待处理信任提示时,把 t/s 作为信任/跳过的快捷键。
@@ -647,6 +743,7 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 	case agent.EventTurnDone:
 		saveErr := c.saveTurn(ev)
 		c.finishStream()
+		c.observeMemory(ev)
 		c.totals.InputTokens += ev.Usage.InputTokens
 		c.totals.OutputTokens += ev.Usage.OutputTokens
 		c.totals.CachedTokens += ev.Usage.CachedTokens
@@ -813,6 +910,17 @@ func (c *ChatApp) Run() error {
 			}
 			if key, ok := ev.(tui.KeyEvent); ok && c.turn == nil && c.pendingTrust {
 				if r, insert := inputRune(key); insert && c.handleTrustKey(r) {
+					app.Render()
+					continue
+				}
+			}
+			if key, ok := ev.(tui.KeyEvent); ok && c.turn == nil && c.pendingMemory {
+				if key.Key == tui.KeyEscape {
+					c.handleMemoryKey(27)
+					app.Render()
+					continue
+				}
+				if r, insert := inputRune(key); insert && c.handleMemoryKey(r) {
 					app.Render()
 					continue
 				}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	"eicode/internal/agent"
 	"eicode/internal/codemode"
@@ -19,6 +20,7 @@ import (
 	"eicode/internal/llm/openairesponses"
 	"eicode/internal/logx"
 	"eicode/internal/mcp"
+	"eicode/internal/memory"
 	"eicode/internal/perm"
 	"eicode/internal/store"
 	"eicode/internal/tool"
@@ -105,6 +107,17 @@ func main() {
 	// 每个请求前现取,紧跟 <env> 之后送入,不进历史、不参与压缩。
 	ctxSrc := newContextSource(projectKey, engine)
 	ag.SetContextSource(ctxSrc)
+	// 自动记忆:按需读取工具(只读、Plan 可用)+ 后台提取器(每 5 轮一次,退出最多等 3 秒)。
+	// 项目级记忆只在项目已信任时读写;未信任时不提取也不注入仓库里的记忆。
+	if ctxSrc.mem != nil {
+		if err := tools.Register(memory.NewTool(ctxSrc.mem, ctxSrc.mem.Enabled)); err != nil {
+			die(err)
+		}
+		ctxSrc.extractor = memory.NewExtractor(ctxSrc.mem, provider, cfg.Model, nil)
+		ctxSrc.extractor.SetTrusted(projectTrusted(engine))
+		ctxSrc.extractor.Start()
+		defer ctxSrc.extractor.Drain()
+	}
 	// 上下文压缩与工具层共用落盘目录。
 	ag.EnableCompaction(agent.CompactConfig{
 		Model: cfg.Model, ContextWindow: cfg.ContextWindow, MaxOutput: cfg.MaxOutputTokens,
@@ -130,6 +143,16 @@ func main() {
 	app.SetMCP(mcpAdapter{m: mcpMgr, project: projectMCPPath(cwd), engine: engine})
 	// 未信任但工作树根有 AGENTS.md:启动时提示一次;项目级 MCP 声明的路径也按工作树根。
 	app.SetContext(ctxSrc)
+	app.SetTrustHook(func(trusted bool) {
+		if ctxSrc.extractor != nil {
+			ctxSrc.extractor.SetTrusted(trusted)
+		}
+	})
+	if ctxSrc.extractor != nil {
+		app.SetTurnObserver(func(sessionID string, seq int, user, assistant string) {
+			ctxSrc.extractor.ObserveTurn(memory.Turn{ID: sessionID + "-" + strconv.Itoa(seq), UserText: user, AssistantText: assistant})
+		})
+	}
 	app.LoadHistory()
 	if err := app.Run(); err != nil {
 		die(err)
