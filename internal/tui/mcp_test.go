@@ -90,9 +90,23 @@ func TestMcpCommandListsServers(t *testing.T) {
 	if frame := drawTranscript(&c.chat, 100, 20); !strings.Contains(frame, "3 个工具") {
 		t.Fatalf("通知应渲染在转录区:\n%s", frame)
 	}
-	c.command("/mcp foo")
-	if !strings.Contains(statusText(c), "用法") {
-		t.Fatalf("参数错误应提示用法: %q", statusText(c))
+	// 参数语法错误:界面提示用法,草稿原样作为普通对话发送;不触发任何 MCP 操作。
+	c2, p2 := chatFixture(t)
+	c2.SetMCP(c.mcp)
+	c2.command("/mcp foo")
+	if !strings.Contains(lastNotice(c2), "用法: /mcp [login|logout <server>]") {
+		t.Fatalf("参数错误应提示用法: %q", lastNotice(c2))
+	}
+	select {
+	case req := <-p2.requests:
+		if last := req.History[len(req.History)-1]; last.Text() != "/mcp foo" {
+			t.Fatalf("参数错误应原样发送, got %q", last.Text())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("参数错误应作为普通对话发送")
+	}
+	if f, ok := c2.mcp.(*fakeMCP); ok && (len(f.logouts) > 0 || f.trusted) {
+		t.Fatal("参数错误不应触发 MCP 操作")
 	}
 
 	empty := New(nil, &store.Session{}, nil, 0)

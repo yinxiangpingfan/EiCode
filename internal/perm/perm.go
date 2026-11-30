@@ -182,6 +182,38 @@ func (e *Engine) NeedTrust() bool {
 	return e.layers.NeedTrust
 }
 
+// LayerSummary 一层规则的加载状态快照(只读,供 /permissions 等界面报告使用)。
+type LayerSummary struct {
+	Name    string // local | project | user
+	Path    string
+	Rules   int  // 已加载(信任过滤后)的规则条数
+	Exists  bool // 文件存在
+	Present bool // 文件存在但未信任而被整体忽略
+}
+
+// Summaries 返回三层规则的加载状态(local → project → user),反映引擎当前生效的快照。
+func (e *Engine) Summaries() []LayerSummary {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.layers == nil {
+		return nil
+	}
+	l, p := e.layers, e.layers.paths
+	exists := func(path string) bool {
+		if path == "" {
+			return false
+		}
+		_, err := os.Stat(path)
+		return err == nil
+	}
+	ignored := l.NeedTrust
+	return []LayerSummary{
+		{Name: "local", Path: p.Local, Rules: len(l.local), Exists: exists(p.Local), Present: ignored && exists(p.Local)},
+		{Name: "project", Path: p.Project, Rules: len(l.project), Exists: exists(p.Project), Present: ignored && exists(p.Project)},
+		{Name: "user", Path: p.User, Rules: len(l.user), Exists: exists(p.User)},
+	}
+}
+
 // Trust 标记信任当前项目并重载(项目内两层自此生效)。
 func (e *Engine) Trust() error {
 	if err := e.layers.MarkTrusted(); err != nil {

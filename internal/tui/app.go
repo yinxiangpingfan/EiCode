@@ -12,7 +12,7 @@ import (
 	tui "github.com/grindlemire/go-tui"
 
 	"eicode/internal/agent"
-	"eicode/internal/envsnap"
+	"eicode/internal/command"
 	"eicode/internal/llm"
 	"eicode/internal/logx"
 	"eicode/internal/perm"
@@ -98,6 +98,8 @@ type ChatApp struct {
 	turnCompactions []store.Compact // live checkpoints, saved after the raw turn
 
 	ctx           ContextController                                           // 可为 nil:未装配(AGENTS.md 指令与记忆索引的来源)
+	cmds          *command.Registry                                           // 斜杠命令注册表(惰性构建,见 commands.go)
+	completing    *completion                                                 // 打开中的 Tab 候选(nil = 无)
 	pendingTrust  bool                                                        // 启动时发现项目级 AGENTS.md 但未信任:等待本次运行的 信任/跳过
 	trustSkipped  bool                                                        // 本次运行已跳过(不再重弹)
 	pendingMemory bool                                                        // /memory 报告后等待单键操作(on/off/clear/取消)
@@ -299,6 +301,16 @@ func (c *ChatApp) KeyMap() tui.KeyMap {
 		}),
 		tui.OnStop(tui.KeyPageUp, func(tui.KeyEvent) { c.scrollBy(-c.chat.page()) }),
 		tui.OnStop(tui.KeyPageDown, func(tui.KeyEvent) { c.scrollBy(c.chat.page()) }),
+		tui.OnStop(tui.KeyTab, func(tui.KeyEvent) {
+			if c.turn != nil || !c.editor.IsFocused() || c.completing != nil {
+				return
+			}
+			// 先把缓冲中的键入落进输入框,再按完整草稿匹配。
+			if c.pendingMemory {
+				c.handleMemoryKey(0)
+			}
+			c.openCompletion(c.editor.Text())
+		}),
 		tui.OnStop(tui.KeyCtrlT, func(tui.KeyEvent) {
 			for i := len(c.chat.entries) - 1; i >= 0; i-- {
 				if c.chat.entries[i].Thinking != "" {
@@ -357,20 +369,29 @@ func (c *ChatApp) toggle(i int, action rowAction) {
 	c.redraw()
 }
 
+// handleSubmit 回车入口:空白忽略;否则交给命令注册表分流——普通对话、转义与命令回退
+// 经 sendUser 作为一次普通用户消息发送,已注册命令在本地执行。
 func (c *ChatApp) handleSubmit(text string) {
 	if c.turn != nil {
 		return
 	}
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
+	if strings.TrimSpace(text) == "" {
 		return
 	}
 	c.editor.Clear()
-	if strings.HasPrefix(trimmed, "/") {
-		c.command(trimmed)
+	c.closeCompletion()
+	command.Dispatch(builtin(c), cmdEnv{c}, text)
+}
+
+// sendUser 把一段文本作为本轮用户消息发送(手输、// 转义、未知命令与提示词展开共用)。
+func (c *ChatApp) sendUser(text string) {
+	if c.turn != nil || strings.TrimSpace(text) == "" {
 		return
 	}
-
+	if c.agent == nil {
+		c.setStatus("模型未装配,无法发送")
+		return
+	}
 	c.chat.follow = true
 	user := llm.Message{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: text}}}
 	c.chat.append(msgView{Role: llm.RoleUser, Text: text})
@@ -383,12 +404,11 @@ func (c *ChatApp) handleSubmit(text string) {
 	if c.firstUser == "" {
 		c.firstUser = text
 	}
-	mode := c.mode
-	if mode == perm.ModePlan {
+	if c.mode == perm.ModePlan {
 		c.planTurns++
 	}
 	c.startTurn(ctx, history, agent.RunOpts{
-		Mode: mode, MaxModelCalls: c.maxCalls,
+		Mode: c.mode, MaxModelCalls: c.maxCalls,
 		PlanTurns: c.planTurns, CacheKey: c.session.ID, GitWatch: true,
 		RawOffset: offset, SyntheticPrefix: prefix,
 	})
@@ -425,97 +445,8 @@ func (c *ChatApp) startTurn(ctx context.Context, history []llm.Message, opts age
 	}()
 }
 
-func (c *ChatApp) command(cmd string) {
-	switch cmd {
-	case "/trust":
-		if c.engine == nil {
-			c.setStatus("权限引擎未启用")
-			return
-		}
-		if err := c.engine.Trust(); err != nil {
-			c.setStatus("信任失败: " + err.Error())
-			return
-		}
-		c.pendingTrust = false
-		c.trustProjectMCP()
-		if c.trustHook != nil {
-			c.trustHook(true) // 项目级记忆自此可读写
-		}
-	case "/skip":
-		c.skipTrustPrompt()
-	case "/memory":
-		if c.ctx == nil {
-			c.setStatus("上下文来源未装配")
-			return
-		}
-		c.notice(c.ctx.MemoryReport())
-		c.pendingMemory = true
-		c.confirmClear = ""
-		c.setStatus("记忆: o 开启 / f 关闭 / c 清空项目 / u 清空用户 / a 清空全部 / Esc 取消")
-	case "/new":
-		if err := c.session.NewFile(); err != nil {
-			logx.Dev().Info("新建会话失败", "err", err.Error())
-		}
-		// 新会话重建环境快照(首条消息,缓存前缀随之重建)
-		if err := c.session.AppendEnv(envsnap.Gather(c.session.Cwd).Message()); err != nil {
-			logx.Dev().Info("环境快照写入失败", "err", err.Error())
-		}
-		c.chat = transcript{follow: true}
-		c.resetSessionState()
-		c.setStatus("已开启新会话")
-	case "/plan":
-		c.mode = perm.ModePlan
-		c.planTurns = 0
-		c.setStatus("已进入 Plan(只读探索;/build 退出)")
-	case "/build":
-		was := c.mode == perm.ModePlan
-		c.mode = perm.ModeDefault
-		c.planTurns = 0
-		if was {
-			c.setStatus("已退出 Plan;实施需另行发送指令")
-		} else {
-			c.setStatus("已在普通模式")
-		}
-	case "/exit":
-		c.app.Stop()
-	case "/compact":
-		c.compactNow()
-	default:
-		fields := strings.Fields(cmd)
-		switch fields[0] {
-		case "/resume":
-			c.resumeCommand(strings.TrimSpace(strings.TrimPrefix(cmd, "/resume")))
-		case "/rename":
-			c.renameCommand(strings.TrimSpace(strings.TrimPrefix(cmd, "/rename")))
-		case "/mode":
-			if len(fields) == 2 {
-				if m, ok := perm.ParseMode(fields[1]); ok {
-					prev := c.mode
-					c.mode = m
-					if m == perm.ModePlan {
-						c.planTurns = 0
-					}
-					c.setStatus(fmt.Sprintf("权限档位: %s → %s", prev, m))
-					return
-				}
-			}
-			c.setStatus("用法: /mode plan|default|strict|yolo")
-		case "/mcp":
-			switch {
-			case len(cmd) == len("/mcp"):
-				c.notice(c.mcpReport())
-			case len(fields) == 3 && fields[1] == "login":
-				c.mcpLogin(fields[2])
-			case len(fields) == 3 && fields[1] == "logout":
-				c.mcpLogout(fields[2])
-			default:
-				c.setStatus("用法: /mcp 查看;或 /mcp login|logout <server>")
-			}
-		default:
-			c.setStatus(fmt.Sprintf("未知命令 %s(可用:/new /resume /rename /plan /build /mode /trust /memory /mcp /compact /exit)", cmd))
-		}
-	}
-}
+// command 测试与内部快捷入口:直接走注册表分发(与回车入口同一条路径)。
+func (c *ChatApp) command(cmd string) { command.Dispatch(builtin(c), cmdEnv{c}, cmd) }
 
 // startupTrustPrompt 启动时发现项目级 AGENTS.md 但未信任:在转录区提示一次,
 // 状态行提示按键;本次跳过后不再重弹(仍可 /trust)。
@@ -802,7 +733,7 @@ func (c *ChatApp) handleTrustKey(r rune) bool {
 	case 't':
 		c.command("/trust")
 	case 's':
-		c.skipTrustPrompt()
+		c.command("/skip")
 	default:
 		return false
 	}
@@ -1113,6 +1044,22 @@ func (c *ChatApp) Run() error {
 					flushDelta()
 					c.answerApproval(r)
 					continue
+				}
+			}
+			if key, ok := ev.(tui.KeyEvent); ok && c.turn == nil && c.editor.IsFocused() && c.completing != nil {
+				if _, insert := inputRune(key); insert && key.Key != tui.KeyEnter {
+					// 继续输入:关闭候选,落回正常路径(保留键入)。
+					c.closeCompletion()
+				} else if c.handleCompletionKey(key) {
+					app.Render()
+					continue
+				}
+			}
+			if key, ok := ev.(tui.KeyEvent); ok && c.turn == nil && c.pendingMemory && c.editor.IsFocused() {
+				if r, insert := inputRune(key); insert && r == '/' {
+					// 从记忆提示直接输入命令:先退出提示,保留斜杠进入草稿。
+					c.handleMemoryKey(0)
+					c.setStatus("就绪")
 				}
 			}
 			if key, ok := ev.(tui.KeyEvent); ok && c.turn == nil && typed.Len() == 0 && c.pendingTrust {

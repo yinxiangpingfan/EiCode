@@ -168,3 +168,27 @@ func TestInputRuneDoesNotSwallowSubmitOrControls(t *testing.T) {
 		}
 	}
 }
+
+// chatFixture 构造一个带可捕获请求的 agent 的 ChatApp:命令回退会把草稿作为普通对话发送,
+// 需要真实的 agent 承接;captureProvider 预置一条完成事件,sendUser 后可从 requests 取请求。
+func chatFixture(t *testing.T) (*ChatApp, *captureProvider) {
+	t.Helper()
+	p := &captureProvider{requests: make(chan llm.Request, 1), events: make(chan llm.Event, 1)}
+	p.events <- llm.Event{Kind: llm.EventDone, Message: &llm.Message{Role: llm.RoleAssistant,
+		Blocks: []llm.Block{{Kind: llm.BlockText, Text: "ok"}}}}
+	r, err := tool.Builtin(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return New(agent.New(p, r, nil), &store.Session{}, nil, 0), p
+}
+
+// lastSentUserText 返回转录区最后一条用户消息的原文。
+func lastSentUserText(c *ChatApp) (string, bool) {
+	for i := len(c.chat.entries) - 1; i >= 0; i-- {
+		if c.chat.entries[i].Role == llm.RoleUser {
+			return c.chat.entries[i].Text, true
+		}
+	}
+	return "", false
+}

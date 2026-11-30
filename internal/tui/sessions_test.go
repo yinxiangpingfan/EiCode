@@ -89,12 +89,12 @@ func TestResumeFailureKeepsSession(t *testing.T) {
 	}
 }
 
-// /rename 写入手工标题;空参提示用法。
+// /rename 写入手工标题;空参按参数语法错误处理:界面提示用法,草稿原样走普通对话。
 func TestRenameCommand(t *testing.T) {
 	c := newSessionTestApp(t)
 	c.command("/rename")
-	if !strings.Contains(c.status.Get(), "用法") {
-		t.Fatalf("空参应提示用法: %q", c.status.Get())
+	if !strings.Contains(lastNotice(c), "用法: /rename <标题>") {
+		t.Fatalf("空参应提示用法: %q", lastNotice(c))
 	}
 	c.command("/rename 我的新标题")
 	if !strings.Contains(c.status.Get(), "已改名") {

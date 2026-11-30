@@ -34,15 +34,29 @@ func (c *chatFrame) Render(app *tui.App) *tui.Element {
 	__tui_0.AddChild(__tui_1)
 	__tui_4 := app.MountInstance(c, 0, c.panel)
 	__tui_0.AddChild(__tui_4)
-	__tui_5 := app.MountInstance(c, 1, c.editor)
-	__tui_0.AddChild(__tui_5)
-	__tui_6 := tui.New(
+	if len(c.completionRows()) > 0 {
+		__tui_5 := tui.New(
+			tui.WithDisplay(tui.DisplayFlex), tui.WithDirection(tui.Column),
+		)
+		for __idx_0, row := range c.completionRows() {
+			_ = __idx_0
+			__tui_6 := tui.New(
+				tui.WithText(row),
+				tui.WithTextStyle(tui.NewStyle().Dim()),
+			)
+			__tui_5.AddChild(__tui_6)
+		}
+		__tui_0.AddChild(__tui_5)
+	}
+	__tui_7 := app.MountInstance(c, 1, c.editor)
+	__tui_0.AddChild(__tui_7)
+	__tui_8 := tui.New(
 		tui.WithHeight(1),
 		tui.WithTextStyle(tui.NewStyle().Dim()),
 	)
-	__tui_7 := tui.New(tui.WithText(c.status.Get()))
-	__tui_6.AddChild(__tui_7)
-	__tui_0.AddChild(__tui_6)
+	__tui_9 := tui.New(tui.WithText(c.status.Get()))
+	__tui_8.AddChild(__tui_9)
+	__tui_0.AddChild(__tui_8)
 
 	return __tui_0
 }

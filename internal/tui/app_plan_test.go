@@ -37,10 +37,25 @@ func TestPlanBuildCommandsToggleStatusPrefix(t *testing.T) {
 	if strings.Contains(c.status.Get(), "Plan") {
 		t.Fatalf("退出后不应再有前缀: %q", c.status.Get())
 	}
+	// 未知命令:界面提示引导到 /help,草稿原样作为本轮用户提示词发送(见统一命令分流规则)。
+	c, p := chatFixture(t)
+	c.setMode(perm.ModeDefault, "")
 	c.command("/nope")
-	if !strings.Contains(c.status.Get(), "/plan") || !strings.Contains(c.status.Get(), "/build") {
-		t.Fatalf("未知命令应列出可用命令: %q", c.status.Get())
+	if !strings.Contains(lastNotice(c), "未知命令 /nope") || !strings.Contains(lastNotice(c), "/help") {
+		t.Fatalf("未知命令应在转录区提示并引导 /help: %q", lastNotice(c))
 	}
+	select {
+	case req := <-p.requests:
+		if last := req.History[len(req.History)-1]; last.Text() != "/nope" {
+			t.Fatalf("未知命令应原样发送, got %q", last.Text())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("未知命令应作为普通对话发送一次")
+	}
+	if txt, ok := lastSentUserText(c); !ok || txt != "/nope" {
+		t.Fatalf("转录区应显示原样用户消息, got %q %v", txt, ok)
+	}
+	<-c.turn // 消费到终止
 }
 
 func TestNewSessionStartsInBuildMode(t *testing.T) {
