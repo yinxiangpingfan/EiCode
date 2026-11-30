@@ -254,9 +254,12 @@ class CompactE2E(unittest.TestCase):
         # Ignore only an incomplete record while the process is writing it.
         return [json.loads(line) for line in files[0].read_bytes().split(b"\n")[:-1]]
 
-    def turn(self, term, prompt):
+    def turn(self, term, prompt, *, keys=None):
         count = len(self.records())
-        term.send(prompt)
+        if keys is None:
+            term.send(prompt)
+        else:
+            os.write(term.fd, keys)
         def completed():
             return next((r for r in self.records()[count:]
                          if r["type"] == "turn" and r["user"] == prompt), None)
@@ -267,6 +270,54 @@ class CompactE2E(unittest.TestCase):
     def parallel_fixture(self):
         for name in ("a", "b", "c"):
             (self.project / f"{name}.txt").write_text((name * 199 + "\n") * 200)
+
+    def test_slash_command_fallback_and_valid_exit(self):
+        with self.launch() as term:
+            term.send("/resume missing-session")
+            term.wait_for(lambda: "没有匹配的会话".encode() in term.screen, "local resume lookup failure")
+            self.assertEqual(self.model.requests, [])
+            self.assertEqual(self.archives(), [])
+
+            prompts = ("/help status extra", "/resume 1 2", "/exit later", "/quit later")
+            for i, prompt in enumerate(prompts, 1):
+                with self.subTest(prompt=prompt):
+                    self.turn(term, prompt)
+                    self.assertEqual(len(self.model.requests), i)
+                    self.assertEqual(self.model.requests[-1]["messages"][-1], message(prompt))
+
+            term.send("/quit")
+            term.wait_for(lambda: b"\x1b[?1049l" in term.screen, "clean terminal exit")
+            self.assertEqual(term.process.wait(timeout=5), 0)
+            self.assertEqual(len(self.model.requests), len(prompts))
+            self.assertEqual([r["user"] for r in self.records() if r["type"] == "turn"], list(prompts))
+
+    def test_slash_completion_and_pasted_arguments_stay_local(self):
+        with self.launch() as term:
+            os.write(term.fd, b"/m\t")
+            term.wait_for(lambda: "Enter 填入".encode() in term.screen, "multiple completion choices")
+            os.write(term.fd, b"\x1b[A\r")  # Wrap to /mode, then fill without executing.
+            term.wait_for(lambda: "已填入 /mode".encode() in term.screen, "completion filled but not submitted")
+            self.assertEqual(self.model.requests, [])
+            self.assertEqual(self.archives(), [])
+
+            # The Tab and CR are paste content. Only the following physical Enter submits.
+            term.screen = b""  # Do not match "strict" in the earlier completion options.
+            os.write(term.fd, b"\x1b[200~\tstrict\r\x1b[201~")
+            term.wait_for(lambda: b"strict" in term.screen, "pasted mode argument")
+            self.assertNotIn("权限档位:".encode(), term.screen)
+            os.write(term.fd, b"\r")
+            term.wait_for(lambda: "default → strict".encode() in term.screen, "mode changed on Enter")
+            self.assertEqual(self.model.requests, [])
+            self.assertEqual(self.archives(), [])
+
+    def test_unterminated_paste_preserves_draft_and_next_keys(self):
+        with self.launch() as term:
+            os.write(term.fd, b"DRAFT-\x1b[200~/quit\r\x1b[20")
+            term.wait_for(lambda: b"DRAFT-" in term.screen, "draft before interrupted paste")
+            time.sleep(1.25)  # Exercise the reader's real one-second idle deadline.
+            self.turn(term, "DRAFT-KEPT", keys=b"KEPT\r")
+            self.assertEqual(len(self.model.requests), 1)
+            self.assertEqual(self.model.requests[-1]["messages"][-1], message("DRAFT-KEPT"))
 
     def test_drafts_do_not_archive_until_first_send(self):
         with self.launch() as term:
@@ -497,9 +548,9 @@ class CompactE2E(unittest.TestCase):
         for prompt in (OLD, "middle one", "middle two", "large response", RECENT):
             self.turn(term, prompt)
 
-    def compact_manually(self, term, summary=SUMMARY):
+    def compact_manually(self, term, summary=SUMMARY, *, focus=""):
         before = len(self.records())
-        term.send("/compact")
+        term.send(f"/compact {focus}" if focus else "/compact")
         record = term.wait_for(lambda: next((r for r in self.records()[before:]
                                              if r["type"] == "compact"), None),
                                "new manual compaction record")
@@ -540,6 +591,22 @@ class CompactE2E(unittest.TestCase):
             self.compact_manually(term)
             self.turn(term, "after compact")
             self.assert_compact_context()
+
+    def test_manual_compact_focus_is_not_a_chat_turn(self):
+        focus = "Keep migration decisions and follow-ups"
+        with self.launch() as term:
+            self.seed_compactable_history(term)
+            before = self.records()
+            requests = len(self.model.requests)
+            req = self.compact_manually(term, focus=focus)
+            self.assertEqual(len(self.model.requests), requests + 1)
+            self.assertIn(f"<focus>\n{focus}\n</focus>", req["messages"][-1]["content"])
+            self.assertEqual(self.records()[:-1], before)
+            self.assertEqual(self.records()[-1]["type"], "compact")
+            self.assertNotIn(focus, json.dumps(self.records()))
+            self.turn(term, "after focused compact")
+            self.assert_compact_context()
+            self.assertNotIn(focus, json.dumps(self.model.requests[-1]["messages"]))
 
     def test_manual_compact_after_restart(self):
         with self.launch() as term:
