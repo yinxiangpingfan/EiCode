@@ -129,14 +129,15 @@ func StatusHints(r *Registry) []string {
 func HelpCommand() Spec {
 	return Spec{
 		Name: "help", Aliases: []string{"?", "h"},
-		Desc:   "列出可用命令,或查看某条命令的用法",
-		Usage:  "/help [命令]",
-		Args:   "命令名或别名(可省略)",
-		Mode:   Local,
-		Status: "/help 帮助",
+		Desc:     "列出可用命令,或查看某条命令的用法",
+		Usage:    "/help [命令]",
+		Args:     "命令名或别名(可省略)",
+		Mode:     Local,
+		Status:   "/help 帮助",
+		Validate: optionalSingleArg,
 		Run: func(env Env, v any) {
-			key, _ := v.(string)
-			if strings.TrimSpace(key) == "" {
+			key := v.(string)
+			if key == "" {
 				env.Notice(HelpText(env.Commands()))
 				env.Status("可用命令见上方;/help <命令> 查看单项用法")
 				return

@@ -234,6 +234,33 @@ func TestDispatchRouting(t *testing.T) {
 	}
 }
 
+func TestBuiltinsRejectExtraArguments(t *testing.T) {
+	r := Builtins(Actions{
+		Resume: func(string) { t.Error("malformed /resume ran its handler") },
+		Exit:   func() { t.Error("malformed exit ran its handler") },
+	})
+	for _, tc := range []struct{ draft, usage string }{
+		{"/help status extra", "/help [命令]"},
+		{" \t/H /status\u2003extra ", "/help [命令]"},
+		{"/resume 1\t2", "/resume [序号|ID]"},
+		{"/exit later", "/exit"},
+		{"/QuIt later", "/exit"},
+	} {
+		t.Run(tc.draft, func(t *testing.T) {
+			env := newEnv(r)
+			if out := Dispatch(r, env, tc.draft); !out.Sent || out.Action {
+				t.Errorf("expected ordinary message fallback: %+v", out)
+			}
+			if len(env.submitted) != 1 || env.submitted[0] != tc.draft {
+				t.Errorf("expected one verbatim submission: %q", env.submitted)
+			}
+			if len(env.notices) != 1 || env.notices[0] != "用法: "+tc.usage {
+				t.Errorf("expected canonical usage %q: %q", tc.usage, env.notices)
+			}
+		})
+	}
+}
+
 func TestDispatchPromptUsesParsedValue(t *testing.T) {
 	type reviewArgs struct{ path string }
 	r := NewRegistry()

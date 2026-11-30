@@ -34,7 +34,7 @@ func Builtins(a Actions) *Registry {
 		Validate: noArgs, Run: action(a.NewSession)})
 	r.MustRegister(Spec{Name: "resume", Mode: UI,
 		Desc: "列出历史会话,或按序号/ID 前缀切换", Usage: "/resume [序号|ID]", Args: "序号或会话 ID 前缀",
-		Run: textAction(a.Resume)})
+		Validate: optionalSingleArg, Run: textAction(a.Resume)})
 	r.MustRegister(Spec{Name: "rename", Mode: UI,
 		Desc: "修改当前会话标题", Usage: "/rename <标题>", Args: "新标题",
 		Validate: func(args string) (any, error) {
@@ -95,6 +95,13 @@ func noArgs(args string) (any, error) {
 		return nil, ErrInvalidArgs
 	}
 	return nil, nil
+}
+
+func optionalSingleArg(args string) (any, error) {
+	if _, rest := splitName(args); rest != "" {
+		return nil, ErrInvalidArgs
+	}
+	return args, nil
 }
 
 func action(fn func()) func(Env, any) {

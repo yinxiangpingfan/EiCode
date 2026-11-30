@@ -146,6 +146,22 @@ func TestTerminalInputPasteLargerThanReadBuffer(t *testing.T) {
 	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
 }
 
+func TestTerminalInputDiscardsIdleIncompletePaste(t *testing.T) {
+	reader, stdin := testTerminalInput(t)
+	writeInput(t, stdin, pasteStart+"/exit\r\x03\x1b[20")
+	if ev, ok := reader.PollEvent(0); ok {
+		t.Fatalf("incomplete paste emitted an event: %+v", ev)
+	}
+	if ev, ok := reader.PollEvent(pasteIdleWait + 500*time.Millisecond); ok {
+		t.Fatalf("aborted paste emitted an event: %+v", ev)
+	}
+	writeInput(t, stdin, "x\r\x03"+pasteStart+"new paste"+pasteEnd)
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'x'})
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Mod: tui.ModCtrl, Rune: 'c'})
+	wantInput(t, reader, pasteEvent{text: "new paste"})
+}
+
 func testTerminalInput(t *testing.T) (*terminalInput, *os.File) {
 	t.Helper()
 	in, out, err := os.Pipe()

@@ -21,6 +21,7 @@ const (
 	mousePrefix    = "\x1b[<"
 	mouseReadLimit = 64
 	escapeJoinWait = 15 * time.Millisecond
+	pasteIdleWait  = time.Second
 	pasteStart     = "\x1b[200~"
 	pasteEnd       = "\x1b[201~"
 )
@@ -71,6 +72,7 @@ type terminalInput struct {
 	joinUntil       time.Time
 	trailingEscapes int
 	pasting         bool
+	pasteUntil      time.Time
 	paste           strings.Builder
 }
 
@@ -153,8 +155,14 @@ func (r *terminalInput) PollEvent(timeout time.Duration) (tui.Event, bool) {
 		}
 		now := time.Now()
 		until := deadline
-		if !r.pasting && r.pending != 0 && (until.IsZero() || r.joinUntil.Before(until)) {
-			until = r.joinUntil
+		var inputDeadline time.Time
+		if r.pasting {
+			inputDeadline = r.pasteUntil
+		} else if r.pending != 0 {
+			inputDeadline = r.joinUntil
+		}
+		if !inputDeadline.IsZero() && (until.IsZero() || inputDeadline.Before(until)) {
+			until = inputDeadline
 		}
 		ms := -1
 		if !until.IsZero() {
@@ -180,11 +188,14 @@ func (r *terminalInput) PollEvent(timeout time.Duration) (tui.Event, bool) {
 			return nil, false
 		}
 		if fds[0].Revents&unix.POLLIN == 0 {
-			if r.pasting || r.pending == 0 || time.Now().Before(r.joinUntil) {
+			if inputDeadline.IsZero() || time.Now().Before(inputDeadline) {
 				return nil, false
 			}
-			// Only release Escape after checking for an already queued suffix.
-			if _, err := r.decodeOut.Write(r.buf[:r.pending]); err != nil {
+			// Check for a queued suffix before abandoning a paste or releasing Escape.
+			if r.pasting {
+				r.paste.Reset()
+				r.pasting = false
+			} else if _, err := r.decodeOut.Write(r.buf[:r.pending]); err != nil {
 				return nil, false
 			}
 			r.pending = 0
@@ -213,6 +224,7 @@ func (r *terminalInput) consumeRaw() (tui.Event, error) {
 		r.paste.Write(body)
 		r.pending = copy(r.buf[:], pending)
 		if !done {
+			r.pasteUntil = time.Now().Add(pasteIdleWait)
 			return nil, nil
 		}
 		text := pasteNewlines.Replace(r.paste.String())
@@ -225,6 +237,7 @@ func (r *terminalInput) consumeRaw() (tui.Event, error) {
 	r.raw, r.pasting = after, start
 	var pending []byte
 	if start {
+		r.pasteUntil = time.Now().Add(pasteIdleWait)
 		keys = filterHorizontalMouse(keys)
 	} else {
 		keys, pending = filterMouseReports(keys)
