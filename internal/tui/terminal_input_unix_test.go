@@ -162,6 +162,39 @@ func TestTerminalInputDiscardsIdleIncompletePaste(t *testing.T) {
 	wantInput(t, reader, pasteEvent{text: "new paste"})
 }
 
+func TestTerminalInputDiscardsExpiredPasteBeforeQueuedInput(t *testing.T) {
+	for _, extra := range []string{"", pasteStart + "new paste" + pasteEnd} {
+		reader, stdin := testTerminalInput(t)
+		writeInput(t, stdin, pasteStart+"/exit\r\x1b[20")
+		if ev, ok := reader.PollEvent(0); ok {
+			t.Fatalf("incomplete paste emitted an event: %+v", ev)
+		}
+		reader.pasteUntil = time.Now().Add(-time.Second)
+		writeInput(t, stdin, "x\r\x03"+extra)
+		wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'x'})
+		wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
+		wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Mod: tui.ModCtrl, Rune: 'c'})
+		if extra != "" {
+			wantInput(t, reader, pasteEvent{text: "new paste"})
+		}
+	}
+}
+
+func TestTerminalInputAcceptsQueuedEndOfExpiredPaste(t *testing.T) {
+	for _, cut := range []int{0, 3, len(pasteEnd) - 1} {
+		reader, stdin := testTerminalInput(t)
+		writeInput(t, stdin, pasteStart+"/exit\r"+pasteEnd[:cut])
+		if ev, ok := reader.PollEvent(0); ok {
+			t.Fatalf("incomplete paste emitted an event: %+v", ev)
+		}
+		reader.pasteUntil = time.Now().Add(-time.Second)
+		writeInput(t, stdin, pasteEnd[cut:]+"x\r")
+		wantInput(t, reader, pasteEvent{text: "/exit\n"})
+		wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'x'})
+		wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
+	}
+}
+
 func testTerminalInput(t *testing.T) (*terminalInput, *os.File) {
 	t.Helper()
 	in, out, err := os.Pipe()

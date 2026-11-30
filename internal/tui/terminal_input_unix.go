@@ -191,10 +191,8 @@ func (r *terminalInput) PollEvent(timeout time.Duration) (tui.Event, bool) {
 			if inputDeadline.IsZero() || time.Now().Before(inputDeadline) {
 				return nil, false
 			}
-			// Check for a queued suffix before abandoning a paste or releasing Escape.
 			if r.pasting {
-				r.paste.Reset()
-				r.pasting = false
+				r.resetPaste()
 			} else if _, err := r.decodeOut.Write(r.buf[:r.pending]); err != nil {
 				return nil, false
 			}
@@ -206,9 +204,21 @@ func (r *terminalInput) PollEvent(timeout time.Duration) (tui.Event, bool) {
 			return nil, false
 		}
 		r.raw = r.buf[:r.pending+n]
+		// After the deadline, queued bytes only finish the old paste if they
+		// immediately complete its delimiter. Otherwise they are fresh input.
+		if r.pasting && !time.Now().Before(r.pasteUntil) && !bytes.HasPrefix(r.raw, []byte(pasteEnd)) {
+			r.raw = r.raw[r.pending:]
+			r.resetPaste()
+		}
 		r.pending = 0
 	}
 	return nil, false
+}
+
+func (r *terminalInput) resetPaste() {
+	r.paste.Reset()
+	r.pasting = false
+	r.pasteUntil = time.Time{}
 }
 
 func (r *terminalInput) consumeRaw() (tui.Event, error) {
@@ -228,8 +238,7 @@ func (r *terminalInput) consumeRaw() (tui.Event, error) {
 			return nil, nil
 		}
 		text := pasteNewlines.Replace(r.paste.String())
-		r.paste.Reset()
-		r.pasting = false
+		r.resetPaste()
 		return pasteEvent{text: text}, nil
 	}
 
