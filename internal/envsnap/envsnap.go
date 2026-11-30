@@ -5,9 +5,13 @@ package envsnap
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -55,10 +59,8 @@ func ProbeGit(cwd string) (GitState, bool) {
 func ProbeGitContext(ctx context.Context, cwd string) (GitState, bool) {
 	out, err := runGitProbe(ctx, cwd, "status", "--porcelain=v2", "--branch")
 	if err != nil {
-		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 128 {
-			line, _, _ := strings.Cut(string(exit.Stderr), "\n")
-			return GitState{}, line == "fatal: not a git repository (or any of the parent directories): .git" ||
-				line == "fatal: this operation must be run in a work tree"
+		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 128 && ctx.Err() == nil {
+			return GitState{}, knownOutsideWorktree(ctx, cwd, string(exit.Stderr))
 		}
 		return GitState{}, false
 	}
@@ -78,7 +80,12 @@ func ProbeGitContext(ctx context.Context, cwd string) (GitState, bool) {
 		return GitState{}, false
 	}
 	if g.Branch == "(detached)" {
-		g.Branch = "HEAD"
+		ref, err := runGitProbe(ctx, cwd, "symbolic-ref", "-q", "HEAD")
+		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 && oid != "(initial)" {
+			g.Branch = "HEAD"
+		} else if err != nil || strings.TrimSpace(ref) != "refs/heads/(detached)" {
+			return GitState{}, false
+		}
 	}
 	if oid != "(initial)" {
 		head, err := runGitProbe(ctx, cwd, "rev-parse", "--short", "--verify", "--end-of-options", oid)
@@ -88,6 +95,83 @@ func ProbeGitContext(ctx context.Context, cwd string) (GitState, bool) {
 		g.Head = strings.TrimSpace(head)
 	}
 	return g, ctx.Err() == nil
+}
+
+func knownOutsideWorktree(ctx context.Context, cwd, stderr string) bool {
+	const missingRepo = "fatal: not a git repository (or any of the parent directories): .git"
+	const mountPrefix = "fatal: not a git repository (or any parent up to mount point "
+	const mountSuffix = ")\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set)."
+	diagnostic := strings.TrimRight(stderr, "\r\n")
+	switch diagnostic {
+	case "fatal: this operation must be run in a work tree":
+		return true
+	case missingRepo:
+		return noGitMarker(ctx, cwd, "")
+	default:
+		mount, ok := strings.CutPrefix(diagnostic, mountPrefix)
+		if !ok {
+			return false
+		}
+		mount, ok = strings.CutSuffix(mount, mountSuffix)
+		return ok && filepath.IsAbs(mount) && noGitMarker(ctx, cwd, filepath.Clean(mount))
+	}
+}
+
+// A discovery miss can also mean an unusable .git entry. Check only the
+// directories Git searched, excluding its reported mount boundary or ceiling.
+func noGitMarker(ctx context.Context, cwd, mountBoundary string) bool {
+	if !filepath.IsAbs(cwd) {
+		base, err := os.Getwd()
+		if err != nil {
+			return false
+		}
+		cwd = base + string(os.PathSeparator) + cwd
+	}
+	dir, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return false
+	}
+	var ceilings []string
+	if mountBoundary == "" {
+		ceilings = gitCeilings(os.Getenv("GIT_CEILING_DIRECTORIES"))
+	}
+	for ctx.Err() == nil {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		parent := filepath.Dir(dir)
+		switch {
+		case parent == dir:
+			return mountBoundary == "" && ctx.Err() == nil
+		case parent == mountBoundary || slices.Contains(ceilings, parent):
+			return ctx.Err() == nil
+		}
+		dir = parent
+	}
+	return false
+}
+
+func gitCeilings(value string) []string {
+	var ceilings []string
+	resolve := true
+	for _, path := range filepath.SplitList(value) {
+		if path == "" {
+			resolve = false // Git treats subsequent paths as already canonical.
+			continue
+		}
+		if !filepath.IsAbs(path) {
+			continue
+		}
+		if resolve {
+			var err error
+			path, err = filepath.EvalSymlinks(path)
+			if err != nil {
+				continue
+			}
+		}
+		ceilings = append(ceilings, filepath.Clean(path))
+	}
+	return ceilings
 }
 
 // Message 渲染为对话首条 user 消息(Origin=env);文本由 prompts.EnvBlock 提供。

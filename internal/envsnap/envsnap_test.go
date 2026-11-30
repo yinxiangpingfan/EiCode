@@ -65,6 +65,93 @@ func TestFailedGitProbeIsUnknown(t *testing.T) {
 	}
 }
 
+func TestProbeGitPreservesDetachedBranchName(t *testing.T) {
+	dir := initRepo(t)
+	git(t, dir, "checkout", "-qb", "(detached)")
+	if state, known := ProbeGit(dir); !known || state.Branch != "(detached)" || state.Head != "" {
+		t.Fatalf("unborn named branch: %+v, known=%v", state, known)
+	}
+	git(t, dir, "commit", "--allow-empty", "-qm", "named branch")
+	onBranch, known := ProbeGit(dir)
+	if !known || !onBranch.Repo || onBranch.Branch != "(detached)" || onBranch.Head == "" {
+		t.Fatalf("attached named branch: %+v, known=%v", onBranch, known)
+	}
+	git(t, dir, "checkout", "--detach", "-q")
+	if detached, known := ProbeGit(dir); !known || !detached.Repo || detached.Branch != "HEAD" || detached.Head != onBranch.Head {
+		t.Fatalf("detached at the same commit: %+v, known=%v", detached, known)
+	}
+}
+
+func TestProbeGitDoesNotTreatBrokenAncestorAsMissing(t *testing.T) {
+	dir := initRepo(t)
+	cwd := filepath.Join(dir, "nested")
+	if err := os.Mkdir(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".git", "HEAD"), []byte("broken HEAD\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if state, known := ProbeGit(cwd); known {
+		t.Fatalf("unusable repository reported as a known state: %+v", state)
+	}
+}
+
+func TestProbeGitAtMountBoundary(t *testing.T) {
+	parent := t.TempDir() // The filesystem boundary excludes this directory.
+	if err := os.Mkdir(filepath.Join(parent, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	parent, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount := filepath.Join(parent, "mount")
+	cwd := filepath.Join(mount, "nested")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	diagnostic := "fatal: not a git repository (or any parent up to mount point " + parent + ")\n" +
+		"Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n"
+	if !knownOutsideWorktree(context.Background(), cwd, diagnostic) {
+		t.Fatal("marker beyond the boundary affected discovery")
+	}
+	if err := os.Symlink("missing git metadata", filepath.Join(mount, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if knownOutsideWorktree(context.Background(), cwd, diagnostic) {
+		t.Fatal("unusable marker inside the searched filesystem was ignored")
+	}
+}
+
+func TestProbeGitOnMountedNonRepo(t *testing.T) {
+	t.Setenv("GIT_CEILING_DIRECTORIES", "")
+	t.Setenv("GIT_DISCOVERY_ACROSS_FILESYSTEM", "false")
+	for _, cwd := range []string{"/dev", "/dev/shm"} {
+		_, err := runGitProbe(context.Background(), cwd, "status", "--porcelain=v2", "--branch")
+		exit, ok := err.(*exec.ExitError)
+		if !ok || !strings.Contains(string(exit.Stderr), "Stopping at filesystem boundary") {
+			continue
+		}
+		if state, known := ProbeGit(cwd); !known || state.Repo {
+			t.Fatalf("mounted non-repo %s: %+v, known=%v", cwd, state, known)
+		}
+		return
+	}
+	t.Skip("no Git discovery boundary in the system mount fixtures")
+}
+
+func TestProbeGitAtDiscoveryCeiling(t *testing.T) {
+	parent := initRepo(t)
+	cwd := filepath.Join(parent, "nested")
+	if err := os.Mkdir(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CEILING_DIRECTORIES", parent)
+	if state, known := ProbeGit(cwd); !known || state.Repo {
+		t.Fatalf("marker at the excluded Git discovery ceiling: %+v, known=%v", state, known)
+	}
+}
+
 // git 探测:仓库识别、HEAD、脏计数。
 func TestProbeGit(t *testing.T) {
 	dir := initRepo(t)

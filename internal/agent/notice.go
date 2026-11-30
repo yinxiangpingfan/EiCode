@@ -97,17 +97,21 @@ func (r *runner) injectTurnNotices(ctx context.Context, hist []llm.Message) []ll
 
 func lastGitStatus(hist []llm.Message, syntheticPrefix int) (string, bool) {
 	for i := len(hist) - 1; i >= max(0, syntheticPrefix); i-- {
-		if m := hist[i]; m.Role == llm.RoleUser && m.Origin == llm.OriginReminder {
+		m := hist[i]
+		if m.Role != llm.RoleUser {
+			continue
+		}
+		switch m.Origin {
+		case llm.OriginReminder:
 			if status, ok := prompts.GitReminderStatus(m.Text()); ok {
 				return status, true
 			}
+		case llm.OriginEnv:
+			return prompts.EnvGitStatus(m.Text()), true
 		}
 	}
 	if syntheticPrefix > 0 {
 		return "", true // Compaction may have replaced a newer status than the snapshot.
-	}
-	if len(hist) > 0 && hist[0].Origin == llm.OriginEnv {
-		return prompts.EnvGitStatus(hist[0].Text()), true
 	}
 	return "", false
 }

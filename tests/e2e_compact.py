@@ -378,6 +378,63 @@ class CompactE2E(unittest.TestCase):
             self.assertIn(message(new_status), messages)
             self.assertEqual(git_reminders(self.turn(term, "GIT-HEAD-UNCHANGED")), [])
 
+    def test_legacy_session_detects_change_after_environment_snapshot_append(self):
+        git = self.init_git_project()
+        old_head = self.git(git, "rev-parse", "--short", "HEAD")
+        archive = self.home / ".eicode" / "projects" / "legacy" / "session-legacy.jsonl"
+        archive.parent.mkdir(parents=True)
+        header = {"type": "meta", "id": "legacy-session", "cwd": str(self.project.resolve()),
+                  "provider": "openai", "model": "e2e-fixture"}
+        first_turn = {"type": "turn", "user": "Legacy question", "blocks": [{"kind": "text", "text": "Legacy reply"}]}
+        archive.write_text(json.dumps(header) + "\n" + json.dumps(first_turn) + "\n")
+        original = archive.read_bytes()
+
+        with self.launch(restored=True) as term:
+            rows = self.records()
+            self.assertEqual([r["type"] for r in rows], ["meta", "turn", "env"])
+            snapshot = rows[-1]["message"]["blocks"][0]["text"]
+            self.assertIn(old_head, snapshot)
+            self.assertEqual(self.model.requests, [])
+
+            self.git(git, "commit", "--allow-empty", "-qm", "after startup appended env")
+            new_head = self.git(git, "rev-parse", "--short", "HEAD")
+            status, = git_reminders(self.turn(term, "LEGACY-SESSION-NEW-HEAD"))
+            self.assertIn(new_head, status)
+            self.assertIn(message(snapshot), self.model.requests[-1]["messages"])
+            self.assertIn(message(status), self.model.requests[-1]["messages"])
+            self.assertEqual(self.records()[:len(rows)], rows)
+            self.assertTrue(archive.read_bytes().startswith(original))
+
+    def test_unreadable_git_head_does_not_claim_worktree_changed(self):
+        git = self.init_git_project()
+        with self.launch() as term:
+            self.turn(term, "BEFORE-BROKEN-HEAD")
+            head = self.project / ".git" / "HEAD"
+            previous = head.read_bytes()
+            head.write_text("broken HEAD\n")
+            damaged = self.turn(term, "DURING-BROKEN-HEAD")
+            self.assertEqual(git_reminders(damaged), [])
+            self.assertFalse(any(is_git_reminder(m["content"]) for m in self.model.requests[-1]["messages"]))
+
+            head.write_bytes(previous)
+            self.assertEqual(git_reminders(self.turn(term, "RESTORED-SAME-HEAD")), [])
+            self.git(git, "commit", "--allow-empty", "-qm", "after restoring the repository")
+            changed, = git_reminders(self.turn(term, "AFTER-HEAD-RECOVERY"))
+            self.assertIn(self.git(git, "rev-parse", "--short", "HEAD"), changed)
+
+    def test_branch_named_detached_and_detaching_are_distinct(self):
+        git = self.init_git_project()
+        self.git(git, "checkout", "-qb", "(detached)")
+        head = self.git(git, "rev-parse", "--short", "HEAD")
+        with self.launch() as term:
+            self.turn(term, "ON-BRANCH-NAMED-DETACHED")
+            snapshot = self.records()[1]["message"]["blocks"][0]["text"]
+            self.assertIn(f"Git: branch (detached) @ {head}", snapshot)
+            self.git(git, "checkout", "--detach", "-q")
+            self.assertEqual(self.git(git, "rev-parse", "--short", "HEAD"), head)
+            status, = git_reminders(self.turn(term, "NOW-ACTUALLY-DETACHED"))
+            self.assertIn(f"branch HEAD @ {head}", status)
+
     def test_resume_uses_new_rename_with_stale_index_and_large_archive(self):
         with self.launch() as term:
             self.turn(term, "QUESTION-WITH-TITLE")
