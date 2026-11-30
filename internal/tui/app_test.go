@@ -22,9 +22,20 @@ type captureProvider struct {
 
 func (*captureProvider) Name() string { return "fixture" }
 
-func (p *captureProvider) Stream(_ context.Context, req llm.Request) (<-chan llm.Event, error) {
-	p.requests <- req
-	return p.events, nil
+func (p *captureProvider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Event, error) {
+	select {
+	case p.requests <- req:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if p.events != nil {
+		return p.events, nil
+	}
+	events := make(chan llm.Event, 1)
+	events <- llm.Event{Kind: llm.EventDone, Stop: llm.StopEndTurn, Message: &llm.Message{Role: llm.RoleAssistant,
+		Blocks: []llm.Block{{Kind: llm.BlockText, Text: "ok"}}}}
+	close(events)
+	return events, nil
 }
 
 func TestLongPromptSubmitClearsEditorAndKeepsWholeMessage(t *testing.T) {
@@ -169,13 +180,10 @@ func TestInputRuneDoesNotSwallowSubmitOrControls(t *testing.T) {
 	}
 }
 
-// chatFixture 构造一个带可捕获请求的 agent 的 ChatApp:命令回退会把草稿作为普通对话发送,
-// 需要真实的 agent 承接;captureProvider 预置一条完成事件,sendUser 后可从 requests 取请求。
+// chatFixture captures each request and lets the provider naturally finish each turn.
 func chatFixture(t *testing.T) (*ChatApp, *captureProvider) {
 	t.Helper()
-	p := &captureProvider{requests: make(chan llm.Request, 1), events: make(chan llm.Event, 1)}
-	p.events <- llm.Event{Kind: llm.EventDone, Message: &llm.Message{Role: llm.RoleAssistant,
-		Blocks: []llm.Block{{Kind: llm.BlockText, Text: "ok"}}}}
+	p := &captureProvider{requests: make(chan llm.Request, 1)}
 	r, err := tool.Builtin(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

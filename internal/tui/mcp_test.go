@@ -108,6 +108,7 @@ func TestMcpCommandListsServers(t *testing.T) {
 	if f, ok := c2.mcp.(*fakeMCP); ok && (len(f.logouts) > 0 || f.trusted) {
 		t.Fatal("参数错误不应触发 MCP 操作")
 	}
+	drainTurn(t, c2)
 
 	empty := New(nil, &store.Session{}, nil, 0)
 	empty.SetMCP(&fakeMCP{})

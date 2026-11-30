@@ -21,7 +21,7 @@ import (
 // 遍历兼容清单中的 12 个旧名字及两个 MCP 子操作:全部已注册且可分发(不落到未知命令回退)。
 func TestLegacyCommandsAllRegistered(t *testing.T) {
 	c, _ := chatFixture(t)
-	r := builtin(c)
+	r := c.cmds
 	for _, key := range []string{"new", "resume", "rename", "compact", "plan", "build", "mode",
 		"trust", "skip", "memory", "mcp", "exit"} {
 		if _, ok := r.Lookup(key); !ok {
@@ -55,19 +55,20 @@ func TestLegacyCommandsAllRegistered(t *testing.T) {
 // 提交分流规则:普通正文、// 转义、单独 /、未知命令、参数错误、合法命令(大小写不敏感)。
 func TestSubmitRouting(t *testing.T) {
 	c, p := chatFixture(t)
+	defer c.finishStream()
 	lastUser := func(req llm.Request) string { return req.History[len(req.History)-1].Text() }
 
 	c.handleSubmit(" 多行\n文本 ") // 普通多行原文:原样发送
 	if got := lastUser(waitReq(t, p)); got != " 多行\n文本 " {
 		t.Fatalf("普通正文应原样: %q", got)
 	}
-	drainTurn(c)
+	drainTurn(t, c)
 
 	c.handleSubmit("//plan") // 转义:只去掉第一个 /
 	if got := lastUser(waitReq(t, p)); got != "/plan" {
 		t.Fatalf("转义应只去掉一个 /: %q", got)
 	}
-	drainTurn(c)
+	drainTurn(t, c)
 
 	c.handleSubmit("/") // 单独 /:只提示 /help,不发送
 	if c.turn != nil || !strings.Contains(lastNotice(c), "/help") {
@@ -81,7 +82,7 @@ func TestSubmitRouting(t *testing.T) {
 	if got := lastUser(waitReq(t, p)); got != "/memroy" {
 		t.Fatalf("未知命令应原样发送: %q", got)
 	}
-	drainTurn(c)
+	drainTurn(t, c)
 
 	c.handleSubmit("/mode typo") // 参数语法错误:提示用法 + 原样发送,不切档
 	if n := lastNotice(c); !strings.Contains(n, "用法: /mode <plan|default|strict|yolo>") {
@@ -93,7 +94,7 @@ func TestSubmitRouting(t *testing.T) {
 	if got := lastUser(waitReq(t, p)); got != "/mode typo" {
 		t.Fatalf("参数错误应原样发送: %q", got)
 	}
-	drainTurn(c)
+	drainTurn(t, c)
 
 	c.handleSubmit("/MODE strict") // 合法命令:本地执行,不发送
 	if c.mode != perm.ModeStrict || c.turn != nil {
@@ -273,9 +274,8 @@ func TestMemoryPromptLetsSlashThrough(t *testing.T) {
 	if r, insert := inputRune(tui.KeyEvent{Key: tui.KeyRune, Rune: '/'}); !insert || r != '/' {
 		t.Fatal("前提: / 应是可插入字符")
 	}
-	c.handleMemoryKey(0) // 事件循环里对 / 的处理:退出提示、不消费
-	if c.pendingMemory {
-		t.Fatal("输入 / 后应退出记忆提示")
+	if c.handleMemoryKey('/') || c.pendingMemory {
+		t.Fatal("输入 / 后应退出记忆提示并让输入框接收斜杠")
 	}
 	c.handleSubmit("/help")
 	if c.turn != nil || !strings.Contains(lastNotice(c), "可用命令") {
@@ -296,6 +296,11 @@ func TestCompletionKeys(t *testing.T) {
 		t.Fatalf("零匹配: completing=%v text=%q status=%q", c.completing, c.editor.Text(), c.status.Get())
 	}
 	c.editor.SetText("/per") // 单匹配:直接替换命令名,不提交
+	c.editor.SetCursorPos(2)
+	if c.openCompletion(c.editor.Text()) || c.editor.Text() != "/per" {
+		t.Fatal("光标未到命令名末尾时不得补全")
+	}
+	c.editor.SetText("/per")
 	if !c.openCompletion("/per") || c.completing != nil || c.editor.Text() != "/permissions" || c.turn != nil {
 		t.Fatalf("单匹配: text=%q completing=%v turn=%v", c.editor.Text(), c.completing, c.turn)
 	}
@@ -313,9 +318,15 @@ func TestCompletionKeys(t *testing.T) {
 	if strings.Join(inserts, " ") != "/clear /compact" {
 		t.Fatalf("/c 候选应为 clear、compact(隐藏项 skip 不参与): %v", inserts)
 	}
-	rows := c.completionRows()
+	rows := c.completionRows(9)
 	if len(rows) < 2 || !strings.Contains(rows[len(rows)-1], "Enter 填入") {
 		t.Fatalf("候选行应含操作提示: %v", rows)
+	}
+	if c.handleCompletionKey(tui.KeyEvent{Key: tui.KeyPageUp}) || c.completing == nil {
+		t.Fatal("翻页键应交给转录区且不关闭候选")
+	}
+	if c.handleCompletionKey(tui.KeyEvent{Key: tui.KeyEnter, Mod: tui.ModShift}) || c.editor.Text() != "/c" {
+		t.Fatal("Shift+Enter 不应选择候选")
 	}
 	sel0 := c.completing.sel
 	if !c.handleCompletionKey(tui.KeyEvent{Key: tui.KeyDown}) || c.completing.sel != sel0+1 {
@@ -342,24 +353,34 @@ func TestCompletionKeys(t *testing.T) {
 
 // ────────────────────────────── 测试辅助 ──────────────────────────────
 
-// drainTurn 在没有 UI 主循环时手动消费本轮事件流直到终止(TurnDone 经 onEvent → finishStream 清空 c.turn)。
-func drainTurn(c *ChatApp) {
-	deadline := time.After(2 * time.Second)
+// drainTurn consumes a real terminal event and waits for the stream to close.
+func drainTurn(t *testing.T, c *ChatApp) {
+	t.Helper()
+	if c.turn == nil {
+		t.Fatal("no event stream to drain")
+	}
 	ch := c.turn
+	done := false
+	deadline := time.After(2 * time.Second)
 	for {
 		select {
 		case ev, ok := <-ch:
 			if !ok {
-				c.finishStream()
+				if !done || c.turn != nil {
+					t.Fatal("stream closed without finishing the turn")
+				}
 				return
 			}
 			c.onEvent(ev)
 			if ev.Kind == agent.EventTurnDone {
-				return
+				done = true
+				if ev.End != agent.EndDone || ev.Err != nil {
+					t.Fatalf("turn did not succeed: %v, %v", ev.End, ev.Err)
+				}
 			}
 		case <-deadline:
 			c.finishStream()
-			return
+			t.Fatal("timed out waiting for turn completion")
 		}
 	}
 }

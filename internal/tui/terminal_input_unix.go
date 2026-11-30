@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,24 +20,41 @@ import (
 const (
 	mousePrefix    = "\x1b[<"
 	mouseReadLimit = 64
-	mouseJoinWait  = 15 * time.Millisecond
+	escapeJoinWait = 15 * time.Millisecond
+	pasteStart     = "\x1b[200~"
+	pasteEnd       = "\x1b[201~"
 )
 
-var mouseReport = regexp.MustCompile(`\x1b\[<([0-9]+);[0-9]+;[0-9]+[Mm]`)
+var (
+	mouseReport   = regexp.MustCompile(`\x1b\[<([0-9]+);[0-9]+;[0-9]+[Mm]`)
+	pasteNewlines = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+)
 
 func newTerminalApp(opts ...tui.AppOption) (*tui.App, error) {
 	input, err := newTerminalInput(os.Stdin)
 	if err != nil {
 		return nil, err
 	}
-	app, err := tui.NewAppWithReader(input, opts...)
+	hooks := []tui.AppOption{
+		tui.WithOnSuspend(func() { setBracketedPaste(false) }),
+		tui.WithOnResume(func() { setBracketedPaste(true) }),
+	}
+	app, err := tui.NewAppWithReader(input, append(hooks, opts...)...)
 	if err != nil {
 		input.Close()
 	}
 	return app, err
 }
 
-// terminalInput filters the mouse axis before go-tui v0.24.0 discards it.
+func setBracketedPaste(enabled bool) {
+	mode := "\x1b[?2004l"
+	if enabled {
+		mode = "\x1b[?2004h"
+	}
+	_, _ = os.Stdout.WriteString(mode)
+}
+
+// terminalInput handles bracketed paste and filters horizontal mouse reports.
 // Keyboard, Unicode, and supported mouse reports still use go-tui's decoder.
 type terminalInput struct {
 	source          int
@@ -48,8 +66,12 @@ type terminalInput struct {
 	closed, waking  atomic.Bool
 	mu              sync.Mutex
 	buf             [256]byte
-	pending         int
+	raw             []byte // unprocessed part of buf, held while earlier events drain
+	pending         int    // incomplete sequence at the start of buf
 	joinUntil       time.Time
+	trailingEscapes int
+	pasting         bool
+	paste           strings.Builder
 }
 
 var _ tui.InterruptibleReader = (*terminalInput)(nil)
@@ -112,9 +134,26 @@ func (r *terminalInput) PollEvent(timeout time.Duration) (tui.Event, bool) {
 		if ev, ok := r.decode.PollEvent(0); ok {
 			return ev, true
 		}
+		if r.trailingEscapes > 0 {
+			r.trailingEscapes--
+			if _, err := r.decodeOut.Write([]byte{'\x1b'}); err != nil {
+				return nil, false
+			}
+			continue
+		}
+		if len(r.raw) != 0 {
+			ev, err := r.consumeRaw()
+			if err != nil {
+				return nil, false
+			}
+			if ev != nil {
+				return ev, true
+			}
+			continue
+		}
 		now := time.Now()
 		until := deadline
-		if r.pending != 0 && (until.IsZero() || r.joinUntil.Before(until)) {
+		if !r.pasting && r.pending != 0 && (until.IsZero() || r.joinUntil.Before(until)) {
 			until = r.joinUntil
 		}
 		ms := -1
@@ -141,7 +180,7 @@ func (r *terminalInput) PollEvent(timeout time.Duration) (tui.Event, bool) {
 			return nil, false
 		}
 		if fds[0].Revents&unix.POLLIN == 0 {
-			if r.pending == 0 || time.Now().Before(r.joinUntil) {
+			if r.pasting || r.pending == 0 || time.Now().Before(r.joinUntil) {
 				return nil, false
 			}
 			// Only release Escape after checking for an already queued suffix.
@@ -155,27 +194,70 @@ func (r *terminalInput) PollEvent(timeout time.Duration) (tui.Event, bool) {
 		if err != nil || n == 0 {
 			return nil, false
 		}
-		ready, pending := filterMouseReports(r.buf[:r.pending+n])
-		// The decode pipe has been drained and each write fits in one decoder read.
-		if len(ready) != 0 {
-			if _, err := r.decodeOut.Write(ready); err != nil {
-				return nil, false
-			}
-		}
-		r.pending = copy(r.buf[:], pending)
-		r.joinUntil = time.Now().Add(mouseJoinWait)
+		r.raw = r.buf[:r.pending+n]
+		r.pending = 0
 	}
 	return nil, false
 }
 
-// filterMouseReports compacts complete reports in place and leaves an incomplete
-// SGR suffix intact for the next read. 64/65 are vertical; 66/67 are horizontal.
+func (r *terminalInput) consumeRaw() (tui.Event, error) {
+	if r.pasting {
+		body, after, done := bytes.Cut(r.raw, []byte(pasteEnd))
+		r.raw = after
+		var pending []byte
+		if !done {
+			if i := bytes.LastIndexByte(body, '\x1b'); i >= 0 && bytes.HasPrefix([]byte(pasteEnd), body[i:]) {
+				body, pending = body[:i], body[i:]
+			}
+		}
+		r.paste.Write(body)
+		r.pending = copy(r.buf[:], pending)
+		if !done {
+			return nil, nil
+		}
+		text := pasteNewlines.Replace(r.paste.String())
+		r.paste.Reset()
+		r.pasting = false
+		return pasteEvent{text: text}, nil
+	}
+
+	keys, after, start := bytes.Cut(r.raw, []byte(pasteStart))
+	r.raw, r.pasting = after, start
+	var pending []byte
+	if start {
+		keys = filterHorizontalMouse(keys)
+	} else {
+		keys, pending = filterMouseReports(keys)
+	}
+	// go-tui defers an Escape at the end of a mixed read. Feed those Escapes
+	// separately so real key presses cannot be reordered across a paste.
+	ready := bytes.TrimRight(keys, "\x1b")
+	r.trailingEscapes = len(keys) - len(ready)
+	if len(ready) != 0 {
+		if _, err := r.decodeOut.Write(ready); err != nil {
+			return nil, err
+		}
+	}
+	r.pending = copy(r.buf[:], pending)
+	if r.pending != 0 {
+		r.joinUntil = time.Now().Add(escapeJoinWait)
+	}
+	return nil, nil
+}
+
+// filterMouseReports compacts horizontal reports in place, holding any raw
+// suffix that could be the beginning of an SGR report or a paste.
 func filterMouseReports(data []byte) (ready, pending []byte) {
-	if i := bytes.LastIndexByte(data, '\x1b'); i >= 0 && partialMouseReport(data[i:]) {
+	if i := bytes.LastIndexByte(data, '\x1b'); i >= 0 &&
+		(partialMouseReport(data[i:]) || bytes.HasPrefix([]byte(pasteStart), data[i:])) {
 		data, pending = data[:i], data[i:]
 	}
+	return filterHorizontalMouse(data), pending
+}
+
+func filterHorizontalMouse(data []byte) []byte {
 	if !bytes.Contains(data, []byte(mousePrefix)) {
-		return data, pending
+		return data
 	}
 	out := data[:0]
 	start := 0
@@ -187,7 +269,7 @@ func filterMouseReports(data []byte) (ready, pending []byte) {
 			start = m[1]
 		}
 	}
-	return append(out, data[start:]...), pending
+	return append(out, data[start:]...)
 }
 
 func partialMouseReport(data []byte) bool {

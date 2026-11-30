@@ -8,16 +8,19 @@ import (
 	"unicode"
 )
 
-// HelpText 生成通用帮助:按注册顺序列出可见命令的用法、描述与别名。
+// HelpText 生成通用帮助:按注册顺序列出可见命令的用法、描述、别名与参数提示。
 func HelpText(r *Registry) string {
 	var b strings.Builder
 	b.WriteString("可用命令(输入 /help <命令> 查看单项用法):\n")
-	for _, e := range r.Visible() {
+	for _, e := range r.visible() {
 		b.WriteString("  " + e.Usage())
 		if aliases := aliasList(e); aliases != "" {
 			b.WriteString("  (别名 " + aliases + ")")
 		}
 		b.WriteString("\n      " + e.Desc + "\n")
+		if e.Args != "" {
+			b.WriteString("      参数: " + e.Args + "\n")
+		}
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -76,7 +79,7 @@ func Complete(r *Registry, draft string) ([]Candidate, bool) {
 	}
 	prefix := strings.ToLower(body)
 	var out []Candidate
-	for _, e := range r.Visible() {
+	for _, e := range r.visible() {
 		// 优先级:完全匹配的名称/别名 > 匹配前缀的规范名 > 其余别名(按声明顺序)。
 		var pick string
 		for _, k := range e.keys {
@@ -114,7 +117,7 @@ func Complete(r *Registry, draft string) ([]Candidate, bool) {
 // StatusHints 返回可见命令声明的状态栏提示,按注册顺序。
 func StatusHints(r *Registry) []string {
 	var out []string
-	for _, e := range r.Visible() {
+	for _, e := range r.visible() {
 		if e.Status != "" {
 			out = append(out, e.Status)
 		}

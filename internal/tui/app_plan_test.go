@@ -22,24 +22,25 @@ func TestPlanBuildCommandsToggleStatusPrefix(t *testing.T) {
 	if c.mode != perm.ModePlan {
 		t.Fatal("/plan 应进入 Plan")
 	}
-	if !strings.Contains(c.status.Get(), "Plan · ") {
-		t.Fatalf("状态行应带 Plan 前缀: %q", c.status.Get())
+	if got := c.statusLine(100); !strings.HasPrefix(got, "Plan · ") {
+		t.Fatalf("状态行应带 Plan 前缀: %q", got)
 	}
 	c.setStatus("就绪")
-	if !strings.HasPrefix(c.status.Get(), "Plan · 就绪") {
-		t.Fatalf("状态行前缀: %q", c.status.Get())
+	if got := c.statusLine(100); !strings.HasPrefix(got, "Plan · 就绪") {
+		t.Fatalf("状态行前缀: %q", got)
 	}
 	c.command("/build")
 	if c.mode == perm.ModePlan {
 		t.Fatal("/build 应退出 Plan")
 	}
 	c.setStatus("就绪")
-	if strings.Contains(c.status.Get(), "Plan") {
-		t.Fatalf("退出后不应再有前缀: %q", c.status.Get())
+	if got := c.statusLine(100); !strings.HasPrefix(got, "default · 就绪") {
+		t.Fatalf("退出后应显示 default: %q", got)
 	}
-	// 未知命令:界面提示引导到 /help,草稿原样作为本轮用户提示词发送(见统一命令分流规则)。
+}
+
+func TestUnknownCommandSendsOriginalDraft(t *testing.T) {
 	c, p := chatFixture(t)
-	c.setMode(perm.ModeDefault, "")
 	c.command("/nope")
 	if !strings.Contains(lastNotice(c), "未知命令 /nope") || !strings.Contains(lastNotice(c), "/help") {
 		t.Fatalf("未知命令应在转录区提示并引导 /help: %q", lastNotice(c))
@@ -55,7 +56,7 @@ func TestPlanBuildCommandsToggleStatusPrefix(t *testing.T) {
 	if txt, ok := lastSentUserText(c); !ok || txt != "/nope" {
 		t.Fatalf("转录区应显示原样用户消息, got %q %v", txt, ok)
 	}
-	<-c.turn // 消费到终止
+	drainTurn(t, c)
 }
 
 func TestNewSessionStartsInBuildMode(t *testing.T) {
@@ -69,7 +70,7 @@ func TestNewSessionStartsInBuildMode(t *testing.T) {
 	c := New(nil, session, nil, 0)
 	c.handleSubmit("/plan")
 	c.handleSubmit("/new")
-	if session.ID == previousID || c.turn != nil || c.mode == perm.ModePlan || strings.HasPrefix(c.status.Get(), "Plan · ") {
+	if session.ID == previousID || c.turn != nil || c.mode == perm.ModePlan || strings.HasPrefix(c.statusLine(100), "Plan · ") {
 		t.Fatalf("expected a new idle session in Build mode; session=%s, status=%q", session.ID, c.status.Get())
 	}
 }

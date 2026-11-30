@@ -21,7 +21,6 @@ package perm
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 
@@ -168,14 +167,10 @@ func (e *Engine) Mode() Mode {
 func (e *Engine) Trusted() bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	if e.layers == nil || e.layers.paths.Trust == "" {
-		return false
-	}
-	_, err := os.Stat(e.layers.paths.Trust)
-	return err == nil
+	return e.layers != nil && pathExists(e.layers.paths.Trust)
 }
 
-// NeedTrust 报告项目内存在权限文件但尚未信任(未信任前项目内两层被忽略)。
+// NeedTrust 报告上次加载时是否有解析成功的项目内权限文件因未信任而被忽略。
 func (e *Engine) NeedTrust() bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -186,32 +181,34 @@ func (e *Engine) NeedTrust() bool {
 type LayerSummary struct {
 	Name    string // local | project | user
 	Path    string
-	Rules   int  // 已加载(信任过滤后)的规则条数
-	Exists  bool // 文件存在
-	Present bool // 文件存在但未信任而被整体忽略
+	Rules   int  // 上次加载后生效的规则条数
+	Loaded  bool // 上次加载时解析成功并生效(规则可为空)
+	Exists  bool // 文件当前是否存在
+	Ignored bool // 现有项目内文件未加载,且当前无信任标记
 }
 
-// Summaries 返回三层规则的加载状态(local → project → user),反映引擎当前生效的快照。
+// Summaries 返回三层规则的加载快照(local → project → user)及当前文件存在状态。
 func (e *Engine) Summaries() []LayerSummary {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	if e.layers == nil {
 		return nil
 	}
-	l, p := e.layers, e.layers.paths
-	exists := func(path string) bool {
-		if path == "" {
-			return false
-		}
-		_, err := os.Stat(path)
-		return err == nil
-	}
-	// 项目内两层:未信任时无论加载时文件是否存在,当前存在即报「被忽略」(引擎启动后新增的文件同样未生效)。
-	untrusted := !l.trustedNow()
+	l := e.layers
+	p := l.paths
+	localExists, projectExists := pathExists(p.Local), pathExists(p.Project)
+	// 启动后新增的项目文件也受信任门槛约束。已加载的层以引擎快照为准。
+	untrusted := !pathExists(p.Trust)
 	return []LayerSummary{
-		{Name: "local", Path: p.Local, Rules: len(l.local), Exists: exists(p.Local), Present: untrusted && exists(p.Local)},
-		{Name: "project", Path: p.Project, Rules: len(l.project), Exists: exists(p.Project), Present: untrusted && exists(p.Project)},
-		{Name: "user", Path: p.User, Rules: len(l.user), Exists: exists(p.User)},
+		{
+			Name: "local", Path: p.Local, Rules: len(l.local), Loaded: l.localLoaded, Exists: localExists,
+			Ignored: localExists && untrusted && !l.localLoaded,
+		},
+		{
+			Name: "project", Path: p.Project, Rules: len(l.project), Loaded: l.projectLoaded, Exists: projectExists,
+			Ignored: projectExists && untrusted && !l.projectLoaded,
+		},
+		{Name: "user", Path: p.User, Rules: len(l.user), Loaded: l.userLoaded, Exists: pathExists(p.User)},
 	}
 }
 

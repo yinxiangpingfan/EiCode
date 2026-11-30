@@ -12,6 +12,7 @@ package command
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -34,17 +35,17 @@ type Spec struct {
 	Aliases []string // 别名,与规范名共用同一命名空间
 	Desc    string   // 一句话描述(帮助与候选列表)
 	Usage   string   // 用法行,如 "/mode <plan|default|strict|yolo>";空则取 "/"+Name
-	Args    string   // 参数提示(候选列表用)
+	Args    string   // 参数提示(帮助与候选列表用)
 	Mode    Mode     // 执行类型
 	Hidden  bool     // 隐藏:不进通用帮助、Tab 候选与常用提示;仍可显式输入
 	Status  string   // 状态栏提示(空闲时展示);空则不展示
 	// Validate 检查参数语法并返回已解析的参数;返回 error 表示参数不合法,
-	// 分发器会提示用法并把原草稿作为普通对话发送。nil 表示不检查,Run 收到去两端空白的参数字符串。
+	// 分发器会提示用法并把原草稿作为普通对话发送。nil 表示处理函数收到去两端空白的参数字符串。
 	Validate func(args string) (any, error)
-	// Run 执行命令;v 为 Validate 的返回值(无 Validate 时为去两端空白的参数字符串)。
+	// Run 仅用于 Local/UI 模式;v 为已解析的参数。
 	Run func(env Env, v any)
-	// Prompt 仅 Mode==Prompt:由参数生成要发送的用户文本(无 Validate 时收到去两端空白的参数)。
-	Prompt func(args string) string
+	// Prompt 仅用于 Prompt 模式;用已解析的参数 v 生成用户文本。展开失败或结果为空白时只在界面提示。
+	Prompt func(v any) (string, error)
 }
 
 // Env 命令实现可用的控制接口;由 TUI 适配,命令不依赖具体终端框架。
@@ -72,7 +73,7 @@ func (e *ConflictError) Error() string {
 // ErrInvalidArgs 参数不合法。
 var ErrInvalidArgs = errors.New("参数不合法")
 
-// Registry 命令注册表:注册后不可变,查询并发安全。
+// Registry 命令注册表:完成注册后可并发查询。
 type Registry struct {
 	byKey map[string]*Entry
 	order []string // 规范名的注册顺序
@@ -86,6 +87,13 @@ type Entry struct {
 
 // Keys 返回该命令的全部小写标识(规范名在前,别名按声明顺序)。
 func (e *Entry) Keys() []string { return append([]string(nil), e.keys...) }
+
+func (e *Entry) snapshot() *Entry {
+	out := *e
+	out.Aliases = slices.Clone(e.Aliases)
+	out.keys = slices.Clone(e.keys)
+	return &out
+}
 
 // Usage 返回用法行。
 func (e *Entry) Usage() string {
@@ -101,21 +109,26 @@ func NewRegistry() *Registry {
 }
 
 func foldKey(s string) (string, error) {
-	s = strings.ToLower(strings.TrimSpace(s))
-	if s == "" || strings.ContainsAny(s, " \t\n\r") || strings.HasPrefix(s, "/") {
+	if s == "" || strings.IndexFunc(s, unicode.IsSpace) >= 0 || strings.HasPrefix(s, "/") {
 		return "", fmt.Errorf("非法命令标识 %q:应为不含空白、不带前缀 / 的单个词", s)
 	}
-	return s, nil
+	return strings.ToLower(s), nil
 }
 
-// Register 登记一条命令。规范名与所有别名共用同一命名空间,任一冲突即整体失败,
+// Register 登记一条命令。Mode 决定唯一的处理函数;规范名与所有别名共用同一命名空间。
 // 失败的那次注册不更新索引。
 func (r *Registry) Register(s Spec) error {
-	if s.Run == nil && s.Prompt == nil {
-		return fmt.Errorf("命令 %q 缺少处理函数", s.Name)
-	}
-	if s.Prompt != nil {
-		s.Mode = Prompt
+	switch s.Mode {
+	case Local, UI:
+		if s.Run == nil || s.Prompt != nil {
+			return fmt.Errorf("命令 %q 的 Local/UI 模式要求只提供 Run", s.Name)
+		}
+	case Prompt:
+		if s.Prompt == nil || s.Run != nil {
+			return fmt.Errorf("命令 %q 的 Prompt 模式要求只提供 Prompt", s.Name)
+		}
+	default:
+		return fmt.Errorf("命令 %q 的执行类型无效: %d", s.Name, s.Mode)
 	}
 	name, err := foldKey(s.Name)
 	if err != nil {
@@ -139,6 +152,7 @@ func (r *Registry) Register(s Spec) error {
 			return &ConflictError{Key: k, Owners: []string{owner.Name, name}}
 		}
 	}
+	s.Aliases = slices.Clone(s.Aliases)
 	e := &Entry{Spec: s, keys: keys}
 	for _, k := range keys {
 		r.byKey[k] = e
@@ -147,21 +161,32 @@ func (r *Registry) Register(s Spec) error {
 	return nil
 }
 
-// MustRegister 登记命令,冲突时 panic(用于内置命令的初始化)。
+// MustRegister 登记命令,失败时 panic(用于内置命令的初始化)。
 func (r *Registry) MustRegister(s Spec) {
 	if err := r.Register(s); err != nil {
 		panic(err)
 	}
 }
 
-// Lookup 按标识(大小写不敏感)查找命令。
+// Lookup 按标识(大小写不敏感)查找并返回命令副本。
 func (r *Registry) Lookup(key string) (*Entry, bool) {
 	e, ok := r.byKey[strings.ToLower(strings.TrimSpace(key))]
-	return e, ok
+	if !ok {
+		return nil, false
+	}
+	return e.snapshot(), true
 }
 
-// Visible 按注册顺序返回可见命令(隐藏项除外)。
+// Visible 按注册顺序返回可见命令的副本(隐藏项除外)。
 func (r *Registry) Visible() []*Entry {
+	out := r.visible()
+	for i, e := range out {
+		out[i] = e.snapshot()
+	}
+	return out
+}
+
+func (r *Registry) visible() []*Entry {
 	var out []*Entry
 	for _, n := range r.order {
 		if e := r.byKey[n]; e != nil && !e.Hidden {
@@ -171,11 +196,11 @@ func (r *Registry) Visible() []*Entry {
 	return out
 }
 
-// All 按注册顺序返回全部命令(含隐藏)。
+// All 按注册顺序返回全部命令的副本(含隐藏)。
 func (r *Registry) All() []*Entry {
 	out := make([]*Entry, 0, len(r.order))
 	for _, n := range r.order {
-		out = append(out, r.byKey[n])
+		out = append(out, r.byKey[n].snapshot())
 	}
 	return out
 }
@@ -230,8 +255,7 @@ func Parse(r *Registry, draft string) Parsed {
 		p.Text = lead + raw // 转义:只去掉第一个 /,其余原样
 		return p
 	}
-	body := strings.TrimSpace(raw)
-	name, args := splitName(body)
+	name, args := splitName(raw)
 	key := strings.ToLower(name)
 	if e, ok := r.byKey[key]; ok {
 		p.Kind = DraftCommand
@@ -282,7 +306,7 @@ func Dispatch(r *Registry, env Env, draft string) Outcome {
 		env.Submit(draft)
 		return Outcome{Sent: true}
 	}
-	e, _ := r.Lookup(p.CmdKey)
+	e := r.byKey[p.CmdKey]
 	var v any = p.Args
 	if e.Validate != nil {
 		parsed, err := e.Validate(p.Args)
@@ -296,9 +320,15 @@ func Dispatch(r *Registry, env Env, draft string) Outcome {
 		v = parsed
 	}
 	if e.Mode == Prompt {
-		text := draft
-		if args, ok := v.(string); ok {
-			text = e.Prompt(args)
+		text, err := e.Prompt(v)
+		if err == nil && strings.TrimSpace(text) == "" {
+			err = errors.New("提示词为空")
+		}
+		if err != nil {
+			hint := fmt.Sprintf("/%s 展开提示词失败: %v", e.Name, err)
+			env.Notice(hint)
+			env.Status(hint)
+			return Outcome{}
 		}
 		env.Submit(text)
 		return Outcome{Sent: true}

@@ -26,14 +26,14 @@ func TestRegistryLookupFoldsCaseAndAliases(t *testing.T) {
 	called := ""
 	r.MustRegister(Spec{Name: "New", Aliases: []string{"Clear", "start"}, Desc: "d", Mode: UI,
 		Run: func(Env, any) { called = "new" }})
-	r.MustRegister(Spec{Name: "skip", Desc: "d", Hidden: true, Run: func(Env, any) { called = "skip" }})
+	r.MustRegister(Spec{Name: "skip", Desc: "d", Mode: UI, Hidden: true, Run: func(Env, any) { called = "skip" }})
 	for _, key := range []string{"new", "NEW", "clear", "Clear", "start"} {
 		e, ok := r.Lookup(key)
 		if !ok || e.Name != "New" {
 			t.Fatalf("Lookup(%q) = %v, %v", key, e, ok)
 		}
 	}
-	if e, ok := r.Lookup("START "); !ok || e.keys[0] != "new" {
+	if e, ok := r.Lookup("START "); !ok || e.Keys()[0] != "new" {
 		t.Fatalf("别名应大小写折叠并忽略两端空白: %v %v", e, ok)
 	}
 	if _, ok := r.Lookup("nope"); ok {
@@ -46,23 +46,45 @@ func TestRegistryLookupFoldsCaseAndAliases(t *testing.T) {
 	}
 }
 
+func TestRegistryMetadataIsIsolated(t *testing.T) {
+	r := NewRegistry()
+	aliases := []string{"Clear"}
+	r.MustRegister(Spec{Name: "New", Aliases: aliases, Desc: "新会话", Mode: UI, Run: noop})
+	aliases[0] = "changed"
+
+	found, ok := r.Lookup("clear")
+	if !ok || len(found.Aliases) != 1 || found.Aliases[0] != "Clear" {
+		t.Fatalf("注册表未保留声明的别名: %+v", found)
+	}
+	for _, entry := range []*Entry{found, r.All()[0], r.Visible()[0]} {
+		entry.Aliases[0] = "changed"
+		entry.Name, entry.Desc, entry.Hidden = "changed", "changed", true
+	}
+	if help := HelpText(r); !strings.Contains(help, "/New  (别名 /Clear)") || !strings.Contains(help, "新会话") {
+		t.Fatalf("HelpText 在修改命令副本后改变: %q", help)
+	}
+	if cs, ok := Complete(r, "/CL"); !ok || len(cs) != 1 || cs[0].Insert != "/clear" || cs[0].Canonic != "new" {
+		t.Fatalf("Complete 在修改命令副本后改变: %v %v", cs, ok)
+	}
+}
+
 func TestRegisterConflictIsAtomic(t *testing.T) {
 	r := NewRegistry()
-	r.MustRegister(Spec{Name: "mode", Aliases: []string{"perm"}, Desc: "d", Run: noop})
-	r.MustRegister(Spec{Name: "permissions", Desc: "d", Run: noop})
+	r.MustRegister(Spec{Name: "mode", Aliases: []string{"perm"}, Desc: "d", Mode: UI, Run: noop})
+	r.MustRegister(Spec{Name: "permissions", Desc: "d", Mode: Local, Run: noop})
 	var err *ConflictError
 	// 别名撞已有规范名。
-	e := r.Register(Spec{Name: "m", Aliases: []string{"mode"}, Run: noop})
+	e := r.Register(Spec{Name: "m", Aliases: []string{"MODE"}, Mode: UI, Run: noop})
 	if !errors.As(e, &err) || err.Key != "mode" || strings.Join(err.Owners, ",") != "mode,m" {
 		t.Fatalf("应报告 mode 与 m 冲突: %v", e)
 	}
 	// 规范名撞已有别名。
-	e = r.Register(Spec{Name: "perm", Run: noop})
+	e = r.Register(Spec{Name: "perm", Mode: Local, Run: noop})
 	if !errors.As(e, &err) || err.Key != "perm" {
 		t.Fatalf("应报告 perm 冲突: %v", e)
 	}
 	// 同一项自身重复。
-	e = r.Register(Spec{Name: "dup", Aliases: []string{"dup"}, Run: noop})
+	e = r.Register(Spec{Name: "dup", Aliases: []string{"dup"}, Mode: Local, Run: noop})
 	if !errors.As(e, &err) || len(err.Owners) != 1 {
 		t.Fatalf("自身重复也应冲突: %v", e)
 	}
@@ -75,22 +97,58 @@ func TestRegisterConflictIsAtomic(t *testing.T) {
 	if len(r.All()) != 2 {
 		t.Fatalf("注册表应只有 2 条, got %d", len(r.All()))
 	}
-	// 非法标识与缺处理函数。
-	if r.Register(Spec{Name: "a b", Run: noop}) == nil {
-		t.Fatal("含空白的名字应被拒绝")
+}
+
+func TestRegisterRejectsInvalidKeys(t *testing.T) {
+	r := NewRegistry()
+	for _, key := range []string{"", "a b", " a", "a\u00a0", "a\vb", "a\u2003b", "/x"} {
+		for _, spec := range []Spec{
+			{Name: key, Mode: Local, Run: noop},
+			{Name: "valid", Aliases: []string{"valid-alias", key}, Mode: Local, Run: noop},
+		} {
+			if err := r.Register(spec); err == nil {
+				t.Fatalf("应拒绝含非法标识 %q 的注册: name=%q aliases=%q", key, spec.Name, spec.Aliases)
+			}
+		}
 	}
-	if r.Register(Spec{Name: "/x", Run: noop}) == nil {
-		t.Fatal("带前缀的名字应被拒绝")
+	if len(r.All()) != 0 {
+		t.Fatal("非法注册不应更新注册表")
 	}
-	if r.Register(Spec{Name: "x"}) == nil {
-		t.Fatal("缺处理函数应被拒绝")
+	for _, key := range []string{"valid", "valid-alias"} {
+		if _, ok := r.Lookup(key); ok {
+			t.Fatalf("非法注册的标识 %q 不应被索引", key)
+		}
+	}
+}
+
+func TestRegisterRejectsInconsistentHandlers(t *testing.T) {
+	r := NewRegistry()
+	prompt := func(any) (string, error) { return "prompt", nil }
+	for _, spec := range []Spec{
+		{Name: "local-missing-run", Mode: Local},
+		{Name: "local-with-prompt", Mode: Local, Run: noop, Prompt: prompt},
+		{Name: "ui-with-prompt", Mode: UI, Prompt: prompt},
+		{Name: "prompt-missing-handler", Mode: Prompt},
+		{Name: "prompt-with-run-only", Mode: Prompt, Run: noop},
+		{Name: "prompt-with-both", Mode: Prompt, Run: noop, Prompt: prompt},
+		{Name: "unknown-mode", Mode: Mode(99), Run: noop},
+	} {
+		if err := r.Register(spec); err == nil {
+			t.Errorf("应拒绝注册 %q", spec.Name)
+		}
+		if _, ok := r.Lookup(spec.Name); ok {
+			t.Errorf("非法注册 %q 不应被索引", spec.Name)
+		}
+	}
+	if len(r.All()) != 0 {
+		t.Fatal("非法注册不应更新注册表")
 	}
 }
 
 func TestParse(t *testing.T) {
 	r := NewRegistry()
-	r.MustRegister(Spec{Name: "rename", Desc: "d", Run: noop})
-	r.MustRegister(Spec{Name: "memory", Aliases: []string{"mem"}, Desc: "d", Run: noop})
+	r.MustRegister(Spec{Name: "rename", Desc: "d", Mode: UI, Run: noop})
+	r.MustRegister(Spec{Name: "memory", Aliases: []string{"mem"}, Desc: "d", Mode: UI, Run: noop})
 	cases := []struct {
 		draft string
 		kind  DraftKind
@@ -107,8 +165,12 @@ func TestParse(t *testing.T) {
 		{"///x", DraftChat, "//x", "", ""},
 		{"/", DraftBareSlash, "/", "", ""},
 		{"   / ", DraftBareSlash, "   / ", "", ""},
+		{"\u2003/\u00a0\t", DraftBareSlash, "\u2003/\u00a0\t", "", ""},
+		{"/ rename", DraftUnknown, "/ rename", "", ""},
+		{"/\u2003mem", DraftUnknown, "/\u2003mem", "", ""},
 		{"/RenAme  新 标题\n第二行 ", DraftCommand, "/RenAme  新 标题\n第二行 ", "rename", "新 标题\n第二行"},
 		{"/mem\tfoo", DraftCommand, "/mem\tfoo", "memory", "foo"},
+		{"\u2003/mem\u00a0Foo", DraftCommand, "\u2003/mem\u00a0Foo", "memory", "Foo"},
 		{"/memory", DraftCommand, "/memory", "memory", ""},
 	}
 	for _, c := range cases {
@@ -122,7 +184,7 @@ func TestParse(t *testing.T) {
 func TestDispatchRouting(t *testing.T) {
 	r := NewRegistry()
 	var got any
-	r.MustRegister(Spec{Name: "mode", Desc: "d", Usage: "/mode <plan|default>",
+	r.MustRegister(Spec{Name: "mode", Desc: "d", Usage: "/mode <plan|default>", Mode: UI,
 		Validate: func(args string) (any, error) {
 			if args != "plan" && args != "default" {
 				return nil, ErrInvalidArgs
@@ -130,8 +192,7 @@ func TestDispatchRouting(t *testing.T) {
 			return "M:" + args, nil
 		},
 		Run: func(_ Env, v any) { got = v }})
-	r.MustRegister(Spec{Name: "review", Desc: "d",
-		Prompt: func(args string) string { return "请审查:" + args }})
+	r.MustRegister(Spec{Name: "exit", Mode: UI, Run: noop})
 
 	env := newEnv(r)
 	// 普通对话原样发送。
@@ -143,35 +204,90 @@ func TestDispatchRouting(t *testing.T) {
 	if env.submitted[1] != "/mode plan" {
 		t.Fatalf("转义: %q", env.submitted[1])
 	}
-	// 单独 /。
-	env2 := newEnv(r)
-	if o := Dispatch(r, env2, "/"); o.Sent || o.Action || len(env2.submitted) != 0 || !strings.Contains(env2.notices[0], "/help") {
-		t.Fatalf("单独 /: %+v %v %v", o, env2.notices, env2.submitted)
+	// 单独 / (允许前后空白)。
+	for _, draft := range []string{"/", " \t/\u2003\n"} {
+		env := newEnv(r)
+		if o := Dispatch(r, env, draft); o.Sent || o.Action || len(env.submitted) != 0 || len(env.notices) != 1 || !strings.Contains(env.notices[0], "/help") {
+			t.Fatalf("单独 / %q: %+v %v %v", draft, o, env.notices, env.submitted)
+		}
 	}
-	// 未知命令:提示 + 原样发送。
-	env3 := newEnv(r)
-	o := Dispatch(r, env3, "/memroy")
-	if !o.Sent || len(env3.submitted) != 1 || env3.submitted[0] != "/memroy" || !strings.Contains(env3.notices[0], "未知命令") || !strings.Contains(env3.notices[0], "/help") {
-		t.Fatalf("未知命令: %+v %v %v", o, env3.notices, env3.submitted)
+	// 未知命令:提示 + 原样发送。命令名不能与 / 分开。
+	for _, draft := range []string{"/memroy", "/ exit", " \t/\u2003exit "} {
+		env := newEnv(r)
+		if o := Dispatch(r, env, draft); !o.Sent || o.Action || len(env.submitted) != 1 || env.submitted[0] != draft ||
+			len(env.notices) != 1 || !strings.Contains(env.notices[0], "未知命令") || !strings.Contains(env.notices[0], "/help") {
+			t.Fatalf("未知命令 %q: %+v %v %v", draft, o, env.notices, env.submitted)
+		}
 	}
 	// 参数错误:用法提示 + 原样发送,不执行。
-	env4 := newEnv(r)
-	got = nil
-	o = Dispatch(r, env4, "/mode typo")
-	if !o.Sent || got != nil || !strings.Contains(env4.notices[0], "用法: /mode <plan|default>") || env4.submitted[0] != "/mode typo" {
-		t.Fatalf("参数错误: %+v %v %v %v", o, env4.notices, env4.submitted, got)
+	env = newEnv(r)
+	o := Dispatch(r, env, "/mode typo")
+	if !o.Sent || o.Action || got != nil || len(env.notices) != 1 || !strings.Contains(env.notices[0], "用法: /mode <plan|default>") ||
+		len(env.submitted) != 1 || env.submitted[0] != "/mode typo" {
+		t.Fatalf("参数错误: %+v %v %v %v", o, env.notices, env.submitted, got)
 	}
 	// 合法命令:执行,不发送。
-	env5 := newEnv(r)
-	o = Dispatch(r, env5, "/MODE default")
-	if o.Sent || !o.Action || got != "M:default" || len(env5.submitted) != 0 {
-		t.Fatalf("合法命令: %+v %v %v", o, got, env5.submitted)
+	env = newEnv(r)
+	o = Dispatch(r, env, "/MODE default")
+	if o.Sent || !o.Action || got != "M:default" || len(env.submitted) != 0 {
+		t.Fatalf("合法命令: %+v %v %v", o, got, env.submitted)
 	}
-	// 提示词命令:按定义展开后发送。
-	env6 := newEnv(r)
-	o = Dispatch(r, env6, "/review src/")
-	if !o.Sent || o.Action || len(env6.submitted) != 1 || env6.submitted[0] != "请审查:src/" {
-		t.Fatalf("提示词命令: %+v %v", o, env6.submitted)
+}
+
+func TestDispatchPromptUsesParsedValue(t *testing.T) {
+	type reviewArgs struct{ path string }
+	r := NewRegistry()
+	expansions := 0
+	r.MustRegister(Spec{Name: "review", Mode: Prompt, Usage: "/review <路径>",
+		Validate: func(args string) (any, error) {
+			if args == "" {
+				return nil, ErrInvalidArgs
+			}
+			return reviewArgs{path: args}, nil
+		},
+		Prompt: func(v any) (string, error) {
+			expansions++
+			return " 请审查:" + v.(reviewArgs).path + "\n", nil
+		}})
+	env := newEnv(r)
+	o := Dispatch(r, env, "/REVIEW\tSrc/\nFile ")
+	if !o.Sent || o.Action || expansions != 1 || len(env.submitted) != 1 || env.submitted[0] != " 请审查:Src/\nFile\n" {
+		t.Fatalf("提示词命令: %+v %q (展开 %d 次)", o, env.submitted, expansions)
+	}
+
+	env = newEnv(r)
+	o = Dispatch(r, env, "/review\t")
+	if !o.Sent || o.Action || expansions != 1 || len(env.submitted) != 1 || env.submitted[0] != "/review\t" ||
+		len(env.notices) != 1 || !strings.Contains(env.notices[0], "用法: /review <路径>") {
+		t.Fatalf("提示词参数错误: %+v %q %q (展开 %d 次)", o, env.submitted, env.notices, expansions)
+	}
+}
+
+func TestDispatchPromptExpansionFailureStaysLocal(t *testing.T) {
+	for _, tc := range []struct {
+		name, text string
+		err        error
+		want       string
+	}{
+		{"error", "不能发送", errors.New("无法读取模板"), "无法读取模板"},
+		{"empty", "", nil, "提示词为空"},
+		{"blank", " \t\n\u2003", nil, "提示词为空"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRegistry()
+			r.MustRegister(Spec{Name: "review", Mode: Prompt, Prompt: func(v any) (string, error) {
+				if v != "Src/\nFile" {
+					t.Errorf("无 Validate 的 Prompt 应收到原参数: %#v", v)
+				}
+				return tc.text, tc.err
+			}})
+			env := newEnv(r)
+			o := Dispatch(r, env, "/review\tSrc/\nFile ")
+			if o.Sent || o.Action || len(env.submitted) != 0 || len(env.notices) != 1 || !strings.Contains(env.notices[0], tc.want) ||
+				len(env.statuses) != 1 || !strings.Contains(env.statuses[0], tc.want) {
+				t.Fatalf("展开失败应只提示 %q: %+v %q %q %q", tc.want, o, env.submitted, env.notices, env.statuses)
+			}
+		})
 	}
 }
 
@@ -179,11 +295,11 @@ func TestDiscoverHelpCompleteHints(t *testing.T) {
 	r := NewRegistry()
 	r.MustRegister(HelpCommand())
 	r.MustRegister(Spec{Name: "new", Aliases: []string{"clear"}, Desc: "新会话", Usage: "/new", Mode: UI, Status: "/new 新会话", Run: noop})
-	r.MustRegister(Spec{Name: "memory", Desc: "记忆", Args: "o/f/c/u/a", Run: noop})
-	r.MustRegister(Spec{Name: "skip", Desc: "跳过信任", Hidden: true, Run: noop})
+	r.MustRegister(Spec{Name: "memory", Desc: "记忆", Args: "o/f/c/u/a", Mode: UI, Run: noop})
+	r.MustRegister(Spec{Name: "skip", Desc: "跳过信任", Mode: UI, Hidden: true, Run: noop})
 
 	help := HelpText(r)
-	for _, want := range []string{"/help [命令]", "(别名 /clear)", "/new", "/memory"} {
+	for _, want := range []string{"/help [命令]", "(别名 /clear)", "/new", "/memory", "参数: o/f/c/u/a"} {
 		if !strings.Contains(help, want) {
 			t.Errorf("帮助缺少 %q:\n%s", want, help)
 		}
@@ -203,7 +319,7 @@ func TestDiscoverHelpCompleteHints(t *testing.T) {
 
 	// 补全:/m 命中 memory 与 help 的别名?不,h 没有匹配;/c 命中 new 的别名 clear。
 	cs, ok := Complete(r, "/m")
-	if !ok || len(cs) != 1 || cs[0].Insert != "/memory" || cs[0].Canonic != "memory" {
+	if !ok || len(cs) != 1 || cs[0].Insert != "/memory" || cs[0].Canonic != "memory" || cs[0].Args != "o/f/c/u/a" {
 		t.Fatalf("Complete(/m) = %+v %v", cs, ok)
 	}
 	cs, ok = Complete(r, "/c")
@@ -225,8 +341,8 @@ func TestDiscoverHelpCompleteHints(t *testing.T) {
 		t.Fatalf("Complete(/ne) = %v", cs)
 	}
 	// 非补全位置。
-	for _, d := range []string{"", "abc", "//x", "/mem x", "/new ", "/"} {
-		if _, ok := Complete(r, d); d != "/" && ok {
+	for _, d := range []string{"", "abc", "//x", "/mem x", "/new ", "/ memory", "/\u2003memory"} {
+		if _, ok := Complete(r, d); ok {
 			t.Errorf("Complete(%q) 不应可补全", d)
 		}
 	}

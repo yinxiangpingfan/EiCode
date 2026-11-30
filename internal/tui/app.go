@@ -54,6 +54,15 @@ func (*composer) Watchers() []tui.Watcher { return nil }
 
 func (c *composer) Render(app *tui.App) *tui.Element {
 	el := c.TextArea.Render(app)
+	// Keep tabs and control characters in the draft. Render them as ordinary
+	// glyphs so go-tui never writes pasted terminal controls back to the TTY.
+	for _, row := range el.Children() {
+		if text := row.Text(); text != "" {
+			if visible := displayText(strings.ReplaceAll(text, "\t", " ")); visible != text {
+				row.SetText(visible)
+			}
+		}
+	}
 	if c.busy() {
 		el.SetCursorSource(nil)
 	}
@@ -62,13 +71,14 @@ func (c *composer) Render(app *tui.App) *tui.Element {
 
 // ChatApp owns the view and consumes one agent event stream at a time.
 type ChatApp struct {
-	app     *tui.App
-	agent   *agent.Agent
-	session *store.Session
-	editor  *composer
-	status  *tui.State[string]
-	chat    transcript
-	pending map[string]int
+	app             *tui.App
+	agent           *agent.Agent
+	session         *store.Session
+	provider, model string
+	editor          *composer
+	status          *tui.State[string]
+	chat            transcript
+	pending         map[string]int
 
 	turn      <-chan agent.Event
 	cancel    context.CancelFunc
@@ -97,8 +107,8 @@ type ChatApp struct {
 	compactOffset   int
 	turnCompactions []store.Compact // live checkpoints, saved after the raw turn
 
-	ctx           ContextController                                           // 可为 nil:未装配(AGENTS.md 指令与记忆索引的来源)
-	cmds          *command.Registry                                           // 斜杠命令注册表(惰性构建,见 commands.go)
+	ctx           ContextController // 可为 nil:未装配(AGENTS.md 指令与记忆索引的来源)
+	cmds          *command.Registry
 	completing    *completion                                                 // 打开中的 Tab 候选(nil = 无)
 	pendingTrust  bool                                                        // 启动时发现项目级 AGENTS.md 但未信任:等待本次运行的 信任/跳过
 	trustSkipped  bool                                                        // 本次运行已跳过(不再重弹)
@@ -161,9 +171,13 @@ func New(a *agent.Agent, session *store.Session, engine *perm.Engine, maxModelCa
 		approval: make(map[string]int), mcpNotified: map[string]bool{}, firstTurn: true,
 		notices: make(chan string, 16), loginDone: make(chan loginResult, 1),
 	}
-	if a != nil && a.Compactor() != nil {
-		a.Compactor().RestoreL1Decisions(session.L1Decisions())
+	if session != nil {
+		c.SetRuntimeModel(session.Provider, session.Model)
+		if a != nil && a.Compactor() != nil {
+			a.Compactor().RestoreL1Decisions(session.L1Decisions())
+		}
 	}
+	c.cmds = command.Builtins(c.commandActions())
 	c.editor = &composer{
 		TextArea: tui.NewTextArea(
 			tui.WithTextAreaMaxHeight(8),
@@ -171,6 +185,7 @@ func New(a *agent.Agent, session *store.Session, engine *perm.Engine, maxModelCa
 			tui.WithTextAreaFocusColor(tui.Cyan),
 			tui.WithTextAreaAutoFocus(true),
 			tui.WithTextAreaOnSubmit(c.handleSubmit),
+			tui.WithTextAreaOnChange(func(string) { c.closeCompletion() }),
 			tui.WithTextAreaElementOptions(tui.WithWidthPercent(100), tui.WithKey("composer")),
 		),
 		busy: func() bool { return c.turn != nil },
@@ -183,15 +198,23 @@ func (c *ChatApp) BindApp(app *tui.App) {
 	c.status.BindApp(app)
 }
 
+// SetRuntimeModel sets the configured model independently of the archive metadata.
+func (c *ChatApp) SetRuntimeModel(provider, model string) {
+	c.provider, c.model = provider, model
+}
+
 type chatFrame struct {
 	*ChatApp
-	panel *tui.Element
+	panel, completions *tui.Element
+	statusText         string
 }
 
 func (c *ChatApp) Render(app *tui.App) *tui.Element {
 	panel := newChatPanel()
-	frame := (&chatFrame{ChatApp: c, panel: panel}).Render(app)
 	w, h := app.Size()
+	frame := (&chatFrame{
+		ChatApp: c, panel: panel, completions: c.completionPanel(w-2, h), statusText: c.statusLine(w - 2),
+	}).Render(app)
 	frame.Calculate(w, h)
 	viewport := panel.ContentRect()
 	c.chat.drawVisible(panel, viewport.Width, viewport.Height)
@@ -199,7 +222,7 @@ func (c *ChatApp) Render(app *tui.App) *tui.Element {
 }
 
 func (c *ChatApp) title() string {
-	return fmt.Sprintf("%s · %s · 会话 %s", c.session.Provider, c.session.Model, c.session.ID[:min(6, len(c.session.ID))])
+	return fmt.Sprintf("%s · %s · 会话 %s", c.provider, c.model, c.session.ID[:min(6, len(c.session.ID))])
 }
 
 // LoadHistory restores display entries without starting a model request.
@@ -301,16 +324,6 @@ func (c *ChatApp) KeyMap() tui.KeyMap {
 		}),
 		tui.OnStop(tui.KeyPageUp, func(tui.KeyEvent) { c.scrollBy(-c.chat.page()) }),
 		tui.OnStop(tui.KeyPageDown, func(tui.KeyEvent) { c.scrollBy(c.chat.page()) }),
-		tui.OnStop(tui.KeyTab, func(tui.KeyEvent) {
-			if c.turn != nil || !c.editor.IsFocused() || c.completing != nil {
-				return
-			}
-			// 先把缓冲中的键入落进输入框,再按完整草稿匹配。
-			if c.pendingMemory {
-				c.handleMemoryKey(0)
-			}
-			c.openCompletion(c.editor.Text())
-		}),
 		tui.OnStop(tui.KeyCtrlT, func(tui.KeyEvent) {
 			for i := len(c.chat.entries) - 1; i >= 0; i-- {
 				if c.chat.entries[i].Thinking != "" {
@@ -380,7 +393,7 @@ func (c *ChatApp) handleSubmit(text string) {
 	}
 	c.editor.Clear()
 	c.closeCompletion()
-	command.Dispatch(builtin(c), cmdEnv{c}, text)
+	c.command(text)
 }
 
 // sendUser 把一段文本作为本轮用户消息发送(手输、// 转义、未知命令与提示词展开共用)。
@@ -445,8 +458,12 @@ func (c *ChatApp) startTurn(ctx context.Context, history []llm.Message, opts age
 	}()
 }
 
-// command 测试与内部快捷入口:直接走注册表分发(与回车入口同一条路径)。
-func (c *ChatApp) command(cmd string) { command.Dispatch(builtin(c), cmdEnv{c}, cmd) }
+// command is shared by submitted drafts and the trust shortcuts.
+func (c *ChatApp) command(text string) {
+	if c.turn == nil {
+		command.Dispatch(c.cmds, cmdEnv{c}, text)
+	}
+}
 
 // startupTrustPrompt 启动时发现项目级 AGENTS.md 但未信任:在转录区提示一次,
 // 状态行提示按键;本次跳过后不再重弹(仍可 /trust)。
@@ -669,9 +686,22 @@ func (c *ChatApp) observeMemory(ev agent.Event) {
 	c.turnObserver(c.session.ID, c.turnSeq, c.user, ev.Message.Text())
 }
 
+// dismissMemoryPrompt abandons any outstanding clear confirmation.
+func (c *ChatApp) dismissMemoryPrompt() {
+	if c.pendingMemory {
+		c.pendingMemory = false
+		c.confirmClear = ""
+		c.setStatus("就绪")
+	}
+}
+
 // handleMemoryKey /memory 报告后的单键操作;返回是否消费。
 func (c *ChatApp) handleMemoryKey(r rune) bool {
 	if !c.pendingMemory || c.turn != nil || strings.TrimSpace(c.editor.Text()) != "" {
+		return false
+	}
+	if r == '/' {
+		c.dismissMemoryPrompt()
 		return false
 	}
 	c.pendingMemory = false
@@ -748,12 +778,26 @@ func (c *ChatApp) defaultMode() perm.Mode {
 	return perm.ModeDefault
 }
 
-// setStatus 统一带 Plan 前缀的状态行更新。
-func (c *ChatApp) setStatus(s string) {
+func (c *ChatApp) setStatus(s string) { c.status.Set(s) }
+
+func (c *ChatApp) statusLine(width int) string {
+	mode := string(c.mode)
 	if c.mode == perm.ModePlan {
-		s = "Plan · " + s
+		mode = "Plan"
 	}
-	c.status.Set(s)
+	line := mode + " · " + c.status.Get()
+	if c.turn == nil && len(c.approvalQ) == 0 && !c.pendingTrust && !c.pendingMemory && c.completing == nil && c.loggingIn == "" {
+		remaining := width - tui.StringWidth(line)
+		for _, hint := range command.StatusHints(c.cmds) {
+			suffix := " · " + hint
+			remaining -= tui.StringWidth(suffix)
+			if remaining < 0 {
+				break
+			}
+			line += suffix
+		}
+	}
+	return clipLine(line, width)
 }
 
 func (c *ChatApp) reply() *msgView {
@@ -998,6 +1042,8 @@ func (c *ChatApp) Run() error {
 	if err := app.Open(); err != nil {
 		return err
 	}
+	setBracketedPaste(true)
+	defer setBracketedPaste(false)
 	if hint := c.startupHint(); hint != "" {
 		c.setStatus(hint)
 	}
@@ -1038,56 +1084,58 @@ func (c *ChatApp) Run() error {
 			c.onLoginDone(r.name, r.err)
 			app.Render()
 		case ev := <-app.Events():
-			if key, ok := ev.(tui.KeyEvent); ok && c.turn != nil && len(c.approvalQ) > 0 &&
-				strings.TrimSpace(c.editor.Text()) == "" {
-				if r, insert := inputRune(key); insert && (r == 'y' || r == 'a' || r == 'n') {
+			switch e := ev.(type) {
+			case pasteEvent:
+				if c.turn == nil && c.editor.IsFocused() && e.text != "" {
+					c.dismissMemoryPrompt()
+					c.closeCompletion()
+					typed.WriteString(e.text)
+				}
+				continue
+			case tui.KeyEvent:
+				r, insert := inputRune(e)
+				if c.turn != nil && len(c.approvalQ) > 0 && strings.TrimSpace(c.editor.Text()) == "" &&
+					insert && (r == 'y' || r == 'a' || r == 'n') {
 					flushDelta()
 					c.answerApproval(r)
 					continue
 				}
-			}
-			if key, ok := ev.(tui.KeyEvent); ok && c.turn == nil && c.editor.IsFocused() && c.completing != nil {
-				if _, insert := inputRune(key); insert && key.Key != tui.KeyEnter {
-					// 继续输入:关闭候选,落回正常路径(保留键入)。
-					c.closeCompletion()
-				} else if c.handleCompletionKey(key) {
-					app.Render()
-					continue
+				focused := c.editor.IsFocused()
+				if c.turn == nil {
+					if focused {
+						tab := e.Is(tui.KeyTab, tui.ModNone)
+						if tab {
+							flushInput()
+						}
+						if c.handleCompletionKey(e) || (tab && c.openCompletion(c.editor.Text())) {
+							app.Render()
+							continue
+						}
+					}
+					if typed.Len() == 0 {
+						if insert && c.handleTrustKey(r) {
+							app.Render()
+							continue
+						}
+						if (e.Is(tui.KeyEscape, tui.ModNone) && c.handleMemoryKey(27)) || (insert && c.handleMemoryKey(r)) {
+							app.Render()
+							continue
+						}
+					}
 				}
-			}
-			if key, ok := ev.(tui.KeyEvent); ok && c.turn == nil && c.pendingMemory && c.editor.IsFocused() {
-				if r, insert := inputRune(key); insert && r == '/' {
-					// 从记忆提示直接输入命令:先退出提示,保留斜杠进入草稿。
-					c.handleMemoryKey(0)
-					c.setStatus("就绪")
-				}
-			}
-			if key, ok := ev.(tui.KeyEvent); ok && c.turn == nil && typed.Len() == 0 && c.pendingTrust {
-				if r, insert := inputRune(key); insert && c.handleTrustKey(r) {
-					app.Render()
-					continue
-				}
-			}
-			if key, ok := ev.(tui.KeyEvent); ok && c.turn == nil && c.pendingMemory {
-				if key.Key == tui.KeyEscape {
-					c.handleMemoryKey(27)
-					app.Render()
-					continue
-				}
-				if r, insert := inputRune(key); insert && c.handleMemoryKey(r) {
-					app.Render()
-					continue
-				}
-			}
-			if key, ok := ev.(tui.KeyEvent); ok && c.editor.IsFocused() {
-				if r, insert := inputRune(key); insert {
+				if focused && insert {
 					if c.turn == nil {
+						c.closeCompletion()
 						typed.WriteRune(r)
 					}
 					continue
 				}
-				if c.turn != nil && (key.Key == tui.KeyBackspace || key.Key == tui.KeyDelete) {
+				if focused && c.turn != nil && (e.Key == tui.KeyBackspace || e.Key == tui.KeyDelete) {
 					continue
+				}
+			case tui.MouseEvent:
+				if e.Button == tui.MouseLeft && e.Action == tui.MousePress {
+					c.closeCompletion()
 				}
 			}
 			flushInput()

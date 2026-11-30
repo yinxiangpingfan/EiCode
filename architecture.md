@@ -28,7 +28,7 @@ internal/codemode ──> goja、internal/tool(Tool/NestedCaller/参数预检)�
 internal/llm/<adapters> ──> internal/llm(接口与 SSE 解析)、internal/config(类型)、internal/logx
 ```
 
-斜杠命令的方向铁律:`internal/command` 只依赖标准库,所有 `/` 输入的解析、分发与发现(帮助/Tab/状态栏提示)都在这里且只有这一份注册表;命令的处理函数由 TUI 用既有控制器实现,`cmd` 不参与命令装配。
+斜杠命令的方向铁律:`internal/command` 只依赖标准库,所有 `/` 输入的解析、分发与发现(帮助/Tab/状态栏提示)都在这里且只有这一份注册表;命令的定义与校验由 `internal/command` 持有，由 TUI 通过 `Actions` 连接既有控制器。
 
 MCP 与 codemode 的方向铁律:agent/tui/perm/store 不 import mcp/codemode。cmd 是唯一同时认识它们的地方——工具目录、server 摘要、嵌套调用执行入口、权限元信息都由 cmd 用适配器注入;TUI 只认 `MCPController` 接口,agent 只认 `MCPSource`/`ToolExecutor`,codemode 只认 `Catalog` 与 ctx 里的 `tool.NestedCaller`。
 

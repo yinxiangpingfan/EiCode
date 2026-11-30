@@ -9,14 +9,10 @@ templ (c *chatFrame) Render() {
 			<span class="font-dim">{c.title()}</span>
 		</div>
 		@c.panel
-		if len(c.completionRows()) > 0 {
-			<div class="flex-col" id="completions">
-				for _, row := range c.completionRows() {
-					<span class="font-dim">{row}</span>
-				}
-			</div>
+		if c.completions != nil {
+			@c.completions
 		}
 		@c.editor
-		<div class="font-dim" height={1}>{c.status.Get()}</div>
+		<div class="font-dim" height={1}>{c.statusText}</div>
 	</div>
 }

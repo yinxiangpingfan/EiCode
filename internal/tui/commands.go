@@ -15,121 +15,41 @@ import (
 	"eicode/internal/perm"
 )
 
-// cmdEnv 把 ChatApp 适配为命令控制接口。
+// cmdEnv adapts the command dispatcher to the TUI.
 type cmdEnv struct{ c *ChatApp }
 
-func (e cmdEnv) Notice(text string) { e.c.notice(text) }
-func (e cmdEnv) Status(s string)    { e.c.setStatus(s) }
-func (e cmdEnv) Submit(text string) { e.c.sendUser(text) }
-func (e cmdEnv) Commands() *command.Registry {
-	return builtin(e.c)
+func (e cmdEnv) Notice(text string)          { e.c.notice(text) }
+func (e cmdEnv) Status(s string)             { e.c.setStatus(s) }
+func (e cmdEnv) Submit(text string)          { e.c.sendUser(text) }
+func (e cmdEnv) Commands() *command.Registry { return e.c.cmds }
+
+func (c *ChatApp) commandActions() command.Actions {
+	return command.Actions{
+		NewSession: c.newSession, Resume: c.resumeCommand, Rename: c.renameCommand, Compact: c.compactNow,
+		EnterPlan: c.enterPlan, ExitPlan: c.exitPlan, SetMode: c.modeCommand,
+		ValidMode:         func(s string) bool { _, ok := perm.ParseMode(s); return ok },
+		PermissionsReport: c.permissionsReport, StatusReport: c.statusReport,
+		Trust: c.trustProject, Skip: c.skipTrustPrompt, Memory: c.memoryPrompt,
+		MCPReport: c.mcpReport, MCPLogin: c.mcpLogin, MCPLogout: c.mcpLogout, Exit: c.exit,
+	}
 }
 
-// builtin 返回当前 ChatApp 的命令注册表。注册表按 ChatApp 惰性构建一次;
-// 命令处理函数经闭包捕获 ChatApp,所以每个 ChatApp 各有一份。
-func builtin(c *ChatApp) *command.Registry {
-	if c.cmds != nil {
-		return c.cmds
+func (c *ChatApp) enterPlan() {
+	c.setMode(perm.ModePlan, "已进入 Plan(只读探索;/build 退出)")
+}
+
+func (c *ChatApp) exitPlan() {
+	wasPlan := c.mode == perm.ModePlan
+	c.planTurns = 0
+	if wasPlan {
+		c.setMode(perm.ModeDefault, "已退出 Plan;实施需另行发送指令")
+	} else {
+		c.setMode(perm.ModeDefault, "已在普通模式")
 	}
-	r := command.NewRegistry()
-	r.MustRegister(command.HelpCommand())
-	r.MustRegister(command.Spec{Name: "new", Aliases: []string{"clear"}, Mode: command.UI,
-		Desc: "开启空会话(旧会话保留,可用 /resume 恢复)", Usage: "/new",
-		Status: "/new 新会话",
-		Run:    func(command.Env, any) { c.newSession() }})
-	r.MustRegister(command.Spec{Name: "resume", Mode: command.UI,
-		Desc: "列出历史会话,或按序号/ID 前缀切换", Usage: "/resume [序号|ID]", Args: "序号或会话 ID 前缀",
-		Run: func(_ command.Env, v any) { c.resumeCommand(v.(string)) }})
-	r.MustRegister(command.Spec{Name: "rename", Mode: command.UI,
-		Desc: "修改当前会话标题", Usage: "/rename <标题>", Args: "新标题",
-		Validate: func(args string) (any, error) {
-			if strings.TrimSpace(args) == "" {
-				return nil, command.ErrInvalidArgs
-			}
-			return args, nil
-		},
-		Run: func(_ command.Env, v any) { c.renameCommand(v.(string)) }})
-	r.MustRegister(command.Spec{Name: "compact", Mode: command.UI,
-		Desc: "手动压缩上下文;可附一句说明引导摘要重点", Usage: "/compact [压缩说明]", Args: "可选:本次摘要优先保留的内容",
-		Run: func(_ command.Env, v any) { c.compactNow(v.(string)) }})
-	r.MustRegister(command.Spec{Name: "plan", Mode: command.UI,
-		Desc: "进入 Plan 档(只读探索;/build 退出)", Usage: "/plan",
-		Run: func(command.Env, any) { c.setMode(perm.ModePlan, "已进入 Plan(只读探索;/build 退出)") }})
-	r.MustRegister(command.Spec{Name: "build", Mode: command.UI,
-		Desc: "退出 Plan 回到 default 档(实施需另行发送指令)", Usage: "/build",
-		Run: func(command.Env, any) {
-			was := c.mode == perm.ModePlan
-			c.setMode(perm.ModeDefault, "")
-			if was {
-				c.setStatus("已退出 Plan;实施需另行发送指令")
-			} else {
-				c.setStatus("已在普通模式")
-			}
-		}})
-	r.MustRegister(command.Spec{Name: "mode", Mode: command.UI,
-		Desc: "切换权限档位", Usage: "/mode <plan|default|strict|yolo>", Args: "plan | default | strict | yolo",
-		Validate: func(args string) (any, error) {
-			f := strings.Fields(args)
-			if len(f) != 1 {
-				return nil, command.ErrInvalidArgs
-			}
-			m, ok := perm.ParseMode(f[0])
-			if !ok {
-				return nil, command.ErrInvalidArgs
-			}
-			return m, nil
-		},
-		Run: func(_ command.Env, v any) {
-			m := v.(perm.Mode)
-			prev := c.mode
-			c.setMode(m, fmt.Sprintf("权限档位: %s → %s", prev, m))
-		}})
-	r.MustRegister(command.Spec{Name: "permissions", Aliases: []string{"perm"}, Mode: command.Local,
-		Desc: "查看当前权限档位、项目信任与三层规则来源", Usage: "/permissions",
-		Run: func(env command.Env, _ any) {
-			env.Notice(c.permissionsReport())
-			env.Status("权限概览见上方;/mode 切档,/trust 信任")
-		}})
-	r.MustRegister(command.Spec{Name: "status", Mode: command.Local,
-		Desc: "查看会话、档位、上下文估算、用量与 MCP/记忆概览", Usage: "/status",
-		Run: func(env command.Env, _ any) { env.Notice(c.statusReport()); env.Status("状态概览见上方") }})
-	r.MustRegister(command.Spec{Name: "trust", Mode: command.UI,
-		Desc: "信任当前项目(启用项目级权限配置、AGENTS.md、MCP 声明与记忆)", Usage: "/trust",
-		Run: func(command.Env, any) { c.trustProject() }})
-	r.MustRegister(command.Spec{Name: "skip", Mode: command.UI, Hidden: true,
-		Desc: "本次跳过项目信任提示(下次启动再问)", Usage: "/skip",
-		Run: func(command.Env, any) { c.skipTrustPrompt() }})
-	r.MustRegister(command.Spec{Name: "memory", Mode: command.UI,
-		Desc: "查看/开关/清空自动记忆", Usage: "/memory", Args: "随后按 o 开启 / f 关闭 / c u a 清空 / Esc 取消",
-		Run: func(command.Env, any) { c.memoryPrompt() }})
-	r.MustRegister(command.Spec{Name: "mcp", Mode: command.UI,
-		Desc: "查看 MCP server 状态,或登录/退出 OAuth", Usage: "/mcp [login|logout <server>]", Args: "可省略;login/logout 需跟 server 名",
-		Validate: func(args string) (any, error) {
-			f := strings.Fields(args)
-			switch {
-			case len(f) == 0:
-				return "", nil
-			case len(f) == 2 && (f[0] == "login" || f[0] == "logout"):
-				return strings.Join(f, " "), nil
-			}
-			return nil, command.ErrInvalidArgs
-		},
-		Run: func(_ command.Env, v any) {
-			switch op := v.(string); {
-			case op == "":
-				c.notice(c.mcpReport())
-				c.setStatus("MCP 状态见上方;/mcp login|logout <server>")
-			case strings.HasPrefix(op, "login "):
-				c.mcpLogin(strings.TrimPrefix(op, "login "))
-			default:
-				c.mcpLogout(strings.TrimPrefix(op, "logout "))
-			}
-		}})
-	r.MustRegister(command.Spec{Name: "exit", Aliases: []string{"quit"}, Mode: command.UI,
-		Desc: "退出 EiCode", Usage: "/exit",
-		Run: func(command.Env, any) { c.exit() }})
-	c.cmds = r
-	return r
+}
+
+func (c *ChatApp) modeCommand(name string) {
+	c.setMode(perm.Mode(name), fmt.Sprintf("权限档位: %s → %s", c.mode, name))
 }
 
 // ────────────────────────────── 状态动作(命令处理函数的落地) ──────────────────────────────
@@ -204,7 +124,7 @@ func (c *ChatApp) permissionsReport() string {
 		b.WriteString("项目信任: 权限引擎未启用\n规则来源: 未启用\n")
 		return b.String()
 	}
-	trust := "未信任(项目内两层未加载;/trust 信任)"
+	trust := "未信任(/trust 信任)"
 	if c.engine.Trusted() {
 		trust = "已信任"
 	}
@@ -212,10 +132,16 @@ func (c *ChatApp) permissionsReport() string {
 	for _, l := range c.engine.Summaries() {
 		state := "已加载"
 		switch {
+		case l.Loaded:
+			if !l.Exists {
+				state = "已加载(文件已移除,重载前仍生效)"
+			}
+		case l.Ignored:
+			state = "未载入(文件存在,项目未信任而被忽略)"
 		case !l.Exists:
 			state = "未载入(文件不存在)"
-		case l.Present:
-			state = "未载入(文件存在,项目未信任而被忽略)"
+		default:
+			state = "未载入(文件未被上次加载接受或之后新增)"
 		}
 		fmt.Fprintf(&b, "  - %-7s %2d 条规则 · %s · %s\n", l.Name, l.Rules, state, l.Path)
 	}
@@ -226,7 +152,7 @@ func (c *ChatApp) permissionsReport() string {
 // statusReport /status 的报告文本:会话与运行概览,用量口径与状态行一致(输入已含缓存读写)。
 func (c *ChatApp) statusReport() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "会话: %s · %s · %s\n", c.session.Provider, c.session.Model, shortID(c.session.ID))
+	fmt.Fprintf(&b, "会话: %s · %s · %s\n", c.provider, c.model, shortID(c.session.ID))
 	fmt.Fprintf(&b, "目录: %s\n", c.session.Cwd)
 	fmt.Fprintf(&b, "权限档位: %s", c.mode)
 	if c.engine == nil {
@@ -246,13 +172,13 @@ func (c *ChatApp) statusReport() string {
 			pct = float64(est) / float64(lim.ContextWindow) * 100
 		}
 		fmt.Fprintf(&b, "上下文: 约 %s token(本地估算,窗口 %s,%.0f%%) · 自动压缩阈值 %s\n",
-			withCommas(est), withCommas(lim.ContextWindow), pct, withCommas(lim.Threshold()))
+			withCommas(uint64(est)), withCommas(uint64(lim.ContextWindow)), pct, withCommas(uint64(lim.Threshold())))
 	} else {
 		b.WriteString("上下文: 压缩未启用,暂无估算\n")
 	}
 	t := c.totals
 	fmt.Fprintf(&b, "用量(本次打开累计): ↑%s(缓存读 %s/写 %s) ↓%s token\n",
-		withCommas(int(t.InputTokens)), withCommas(int(t.CachedTokens)), withCommas(int(t.CacheWriteTokens)), withCommas(int(t.OutputTokens)))
+		withCommas(t.InputTokens), withCommas(t.CachedTokens), withCommas(t.CacheWriteTokens), withCommas(t.OutputTokens))
 	// MCP 概览。
 	if c.mcp == nil {
 		b.WriteString("MCP: 未启用\n")
@@ -291,11 +217,8 @@ func shortID(id string) string {
 	return id
 }
 
-func withCommas(n int) string {
-	s := strconv.Itoa(n)
-	if n < 0 {
-		return "-" + withCommas(-n)
-	}
+func withCommas(n uint64) string {
+	s := strconv.FormatUint(n, 10)
 	var parts []string
 	for len(s) > 3 {
 		parts = append([]string{s[len(s)-3:]}, parts...)

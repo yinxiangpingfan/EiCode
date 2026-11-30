@@ -48,61 +48,54 @@ type sandboxYAML struct {
 
 // Layers 三层规则的加载结果(已按信任状态过滤)。
 type Layers struct {
-	paths       Paths
-	local       []Rule
-	project     []Rule
-	user        []Rule
-	extraRoots  map[string][]string // layer → extra_roots(local/project/user)
-	defaultMode Mode
-	NeedTrust   bool // 项目内存在权限文件但未信任(两层已被忽略)
+	paths         Paths
+	local         []Rule
+	project       []Rule
+	user          []Rule
+	localLoaded   bool
+	projectLoaded bool
+	userLoaded    bool
+	extraRoots    map[string][]string // layer → extra_roots(local/project/user)
+	defaultMode   Mode
+	NeedTrust     bool // 解析成功的项目内权限文件因未信任而被忽略
 }
 
 // LoadLayers 读取三层文件;解析失败的那一层按空处理(权限放行不受单层损坏拖累,
 // 但 deny 层损坏会少一层防护——记 stderr 即可,不阻断启动)。
 func LoadLayers(p Paths) (*Layers, error) {
 	l := &Layers{paths: p, extraRoots: map[string][]string{}, defaultMode: ModeDefault}
-	trusted := false
-	if p.Trust != "" {
-		if _, err := os.Stat(p.Trust); err == nil {
-			trusted = true
-		}
-	}
+	trusted := pathExists(p.Trust)
 
-	var projExist, localExist bool
-	if f, ok := readLayer(p.Project); ok {
-		projExist = true
-		l.project = f.Rules
-		l.extraRoots["project"] = f.Sandbox.ExtraRoots
+	project, projectOK := readLayer(p.Project)
+	local, localOK := readLayer(p.Local)
+	// 未信任:项目内两层整体忽略(用户级照常)。
+	l.NeedTrust = !trusted && (projectOK || localOK)
+	if trusted && projectOK {
+		l.projectLoaded = true
+		l.project = project.Rules
+		l.extraRoots["project"] = project.Sandbox.ExtraRoots
 	}
-	if f, ok := readLayer(p.Local); ok {
-		localExist = true
-		l.local = f.Rules
-		l.extraRoots["local"] = f.Sandbox.ExtraRoots
+	if trusted && localOK {
+		l.localLoaded = true
+		l.local = local.Rules
+		l.extraRoots["local"] = local.Sandbox.ExtraRoots
 	}
 	if f, ok := readLayer(p.User); ok {
+		l.userLoaded = true
 		l.user = f.Rules
 		l.extraRoots["user"] = f.Sandbox.ExtraRoots
 		if m, valid := ParseMode(f.Mode); valid {
 			l.defaultMode = m
 		}
 	}
-	// 未信任:项目内两层整体忽略(用户级照常)。
-	l.NeedTrust = (projExist || localExist) && !trusted
-	if l.NeedTrust {
-		l.project = nil
-		l.local = nil
-		delete(l.extraRoots, "project")
-		delete(l.extraRoots, "local")
-	}
 	return l, nil
 }
 
-// trustedNow 信任标记当前是否存在(与 LoadLayers 的判定一致)。
-func (l *Layers) trustedNow() bool {
-	if l.paths.Trust == "" {
+func pathExists(path string) bool {
+	if path == "" {
 		return false
 	}
-	_, err := os.Stat(l.paths.Trust)
+	_, err := os.Stat(path)
 	return err == nil
 }
 

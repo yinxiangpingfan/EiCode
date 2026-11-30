@@ -142,6 +142,7 @@ func main() {
 	}
 
 	app := tui.New(ag, session, engine, cfg.MaxModelCalls)
+	app.SetRuntimeModel(provider.Name(), cfg.Model)
 	app.SetMCP(mcpAdapter{m: mcpMgr, project: projectMCPPath(projectKey), engine: engine})
 	// 未信任但工作树根有 AGENTS.md:启动时提示一次;项目级 MCP 声明的路径也按工作树根。
 	app.SetContext(ctxSrc)

@@ -66,7 +66,11 @@ depends-on: [eicode-tool, eicode-prompts]
   TUI `/trust` 命令或状态提示);未信任前项目内两层整体忽略、用户级照常——防恶意 repo
   预置 local allow 提权。「始终允许」是显式信任动作,写入时无条件落标记(幂等)。
   `Engine.Trusted()` 报告标记是否存在:项目级 `.eicode/mcp.yaml` 也以它为门槛(见 `eicode-mcp`)。
-  `Engine.Summaries()` 返回三层加载状态的只读快照(路径、已加载规则数、文件是否存在、项目内两层是否因未信任而被忽略),供 TUI 的 `/permissions` 报告使用;它反映引擎当前的快照——引擎启动后新增且未信任的项目文件报为被忽略,需 `/trust` 或重启后生效。
+  `Engine.Summaries()` 为 TUI `/permissions` 提供三层状态。
+  `Loaded` 表示上次加载时解析成功且通过信任门槛(规则可为空),`Rules` 为当时生效的规则数。
+  `Exists` 反映文件当前是否存在。加载后新建或删除文件需重载才改变 `Loaded` 和 `Rules`。
+  当前无信任标记时,存在但未加载的项目内文件报为 `Ignored`(包括启动后新增的文件),
+  `/trust` 写入标记并重载。
 - 层内后写覆盖先写;deny 三层都扫,ask/allow 按 local → project → user 首个命中层。
 - 模式匹配:前缀形 `git status *`(subject==prefix 或 startsWith(prefix+" "));
   路径形含 `**`/`*`/`?` 分段通配;否则逐字相等;`tool: "*"` 通配所有工具;工具字段的尾部 `*`

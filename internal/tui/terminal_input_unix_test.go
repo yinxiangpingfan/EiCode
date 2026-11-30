@@ -4,6 +4,8 @@ package tui
 
 import (
 	"os"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,6 +85,65 @@ func TestTerminalInputDoesNotHoldEscapeAndCanBeInterrupted(t *testing.T) {
 	}
 	writeInput(t, stdin, "x")
 	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'x'})
+}
+
+func TestTerminalInputPasteAcrossEverySplit(t *testing.T) {
+	const frame = "\x1b[200~/mode\tstrict\r\n\u4f60\rtext\n\x1b[A\x1b[<66;23;9M\x1b[200~\x03\x7f\x00\x1b[20\x1b[201~"
+	const text = "/mode\tstrict\n\u4f60\ntext\n\x1b[A\x1b[<66;23;9M\x1b[200~\x03\x7f\x00\x1b[20"
+	for i := range len(frame) + 1 {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			reader, stdin := testTerminalInput(t)
+			writeInput(t, stdin, frame[:i])
+			if i < len(frame) {
+				if ev, ok := reader.PollEvent(0); ok {
+					t.Fatalf("incomplete paste emitted an event: %+v", ev)
+				}
+				if i > len(frame)-len("\x1b[201~") {
+					reader.joinUntil = time.Now().Add(-time.Second)
+					if ev, ok := reader.PollEvent(0); ok {
+						t.Fatalf("partial closing marker timed out as an event: %+v", ev)
+					}
+				}
+				writeInput(t, stdin, frame[i:])
+			}
+			wantInput(t, reader, pasteEvent{text: text})
+			if ev, ok := reader.PollEvent(0); ok {
+				t.Fatalf("paste emitted an extra event: %+v", ev)
+			}
+		})
+	}
+}
+
+func TestTerminalInputOrdersKeysMouseAndPastes(t *testing.T) {
+	reader, stdin := testTerminalInput(t)
+	writeInput(t, stdin, "a\x1b[<65;23;9M\x1b[<66;23;9M\x1b\x1b[200~/mode\tstrict\x1b[201~"+
+		"\x1b[<0;23;9M\x1b[200~\x1b[201~\t\r\x1b[5~")
+	for _, want := range []tui.Event{
+		tui.KeyEvent{Key: tui.KeyRune, Rune: 'a'},
+		tui.MouseEvent{Button: tui.MouseWheelDown, Action: tui.MousePress, X: 22, Y: 8},
+		tui.KeyEvent{Key: tui.KeyEscape},
+		pasteEvent{text: "/mode\tstrict"},
+		tui.MouseEvent{Button: tui.MouseLeft, Action: tui.MousePress, X: 22, Y: 8},
+		pasteEvent{},
+		tui.KeyEvent{Key: tui.KeyTab},
+		tui.KeyEvent{Key: tui.KeyEnter},
+		tui.KeyEvent{Key: tui.KeyPageUp},
+	} {
+		wantInput(t, reader, want)
+	}
+	if ev, ok := reader.PollEvent(0); ok {
+		t.Fatalf("unexpected extra event: %+v", ev)
+	}
+}
+
+func TestTerminalInputPasteLargerThanReadBuffer(t *testing.T) {
+	reader, stdin := testTerminalInput(t)
+	const start = "\x1b[200~"
+	first := strings.Repeat("x", len(reader.buf)-len(start)-1)
+	last := strings.Repeat("\u4f60", 80)
+	writeInput(t, stdin, start+first+"\r\n"+last+"\x1b[201~\r")
+	wantInput(t, reader, pasteEvent{text: first + "\n" + last})
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
 }
 
 func testTerminalInput(t *testing.T) (*terminalInput, *os.File) {
