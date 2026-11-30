@@ -206,10 +206,11 @@ func (e *Engine) Summaries() []LayerSummary {
 		_, err := os.Stat(path)
 		return err == nil
 	}
-	ignored := l.NeedTrust
+	// 项目内两层:未信任时无论加载时文件是否存在,当前存在即报「被忽略」(引擎启动后新增的文件同样未生效)。
+	untrusted := !l.trustedNow()
 	return []LayerSummary{
-		{Name: "local", Path: p.Local, Rules: len(l.local), Exists: exists(p.Local), Present: ignored && exists(p.Local)},
-		{Name: "project", Path: p.Project, Rules: len(l.project), Exists: exists(p.Project), Present: ignored && exists(p.Project)},
+		{Name: "local", Path: p.Local, Rules: len(l.local), Exists: exists(p.Local), Present: untrusted && exists(p.Local)},
+		{Name: "project", Path: p.Project, Rules: len(l.project), Exists: exists(p.Project), Present: untrusted && exists(p.Project)},
 		{Name: "user", Path: p.User, Rules: len(l.user), Exists: exists(p.User)},
 	}
 }

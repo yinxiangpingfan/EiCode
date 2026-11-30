@@ -97,6 +97,15 @@ func LoadLayers(p Paths) (*Layers, error) {
 	return l, nil
 }
 
+// trustedNow 信任标记当前是否存在(与 LoadLayers 的判定一致)。
+func (l *Layers) trustedNow() bool {
+	if l.paths.Trust == "" {
+		return false
+	}
+	_, err := os.Stat(l.paths.Trust)
+	return err == nil
+}
+
 func readLayer(path string) (fileSchema, bool) {
 	var f fileSchema
 	if path == "" {

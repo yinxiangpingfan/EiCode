@@ -43,16 +43,11 @@ func (c *ChatApp) openCompletion(draft string) bool {
 	return true
 }
 
-// applyCompletion 用候选替换草稿中的命令名(只替换名字,保留其后已输入的参数)。
+// applyCompletion 用候选替换草稿里的命令名(保留前导空白);只在命令名末尾触发,故没有参数要保留。
 func (c *ChatApp) applyCompletion(cand command.Candidate) {
 	text := c.editor.Text()
 	lead := text[:len(text)-len(strings.TrimLeftFunc(text, unicode.IsSpace))]
-	rest := ""
-	trimmed := strings.TrimLeftFunc(text, unicode.IsSpace)
-	if i := strings.IndexFunc(trimmed, unicode.IsSpace); i >= 0 {
-		rest = trimmed[i:]
-	}
-	c.editor.SetText(lead + cand.Insert + rest)
+	c.editor.SetText(lead + cand.Insert)
 	c.editor.SetCursorPos(len([]rune(lead + cand.Insert)))
 	c.completing = nil
 }
