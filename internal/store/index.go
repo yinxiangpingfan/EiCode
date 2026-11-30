@@ -35,18 +35,21 @@ const (
 
 // SessionMeta sidecar 内容。
 type SessionMeta struct {
-	ID           string    `json:"id"`
-	Title        string    `json:"title"`
-	TitleSource  string    `json:"title_source"`
-	Summary      string    `json:"summary,omitempty"`
-	MessageCount int       `json:"message_count"`
-	TurnCount    int       `json:"turn_count,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	LastActiveAt time.Time `json:"last_active_at"`
-	Archive      string    `json:"archive"` // JSONL 绝对路径
-	Cwd          string    `json:"cwd,omitempty"`
-	Provider     string    `json:"provider,omitempty"`
-	Model        string    `json:"model,omitempty"`
+	ID             string    `json:"id"`
+	Title          string    `json:"title"`
+	TitleSource    string    `json:"title_source"`
+	Summary        string    `json:"summary,omitempty"`
+	MessageCount   int       `json:"message_count"`
+	TurnCount      int       `json:"turn_count,omitempty"`
+	HasFirstPrompt bool      `json:"has_first_prompt,omitempty"`
+	ArchiveSize    int64     `json:"archive_size,omitempty"`
+	ArchiveMtime   time.Time `json:"archive_mtime,omitzero"`
+	CreatedAt      time.Time `json:"created_at"`
+	LastActiveAt   time.Time `json:"last_active_at"`
+	Archive        string    `json:"archive"` // JSONL 绝对路径
+	Cwd            string    `json:"cwd,omitempty"`
+	Provider       string    `json:"provider,omitempty"`
+	Model          string    `json:"model,omitempty"`
 	// SummaryTurns counts the archived turn records when the request began.
 	SummaryTurns int `json:"summary_turns,omitempty"`
 }
@@ -134,12 +137,21 @@ func withMetaLock(archive string, update func(*os.Root) error) error {
 // writeMetaLocked is called with the session mutex and archive writer lock held.
 func (s *Session) writeMetaLocked() error {
 	return withMetaLock(s.path, func(_ *os.Root) error {
+		info, err := s.file.Stat()
+		if err != nil {
+			return err
+		}
+		if info.Size() != s.archiveEnd {
+			return errors.New("会话文件已在外部改变")
+		}
 		m := readMeta(s.path)
 		if m == nil || m.ID != s.ID || m.Cwd != s.archiveCwd {
 			m = &SessionMeta{ID: s.ID, CreatedAt: s.StartedAt, TitleSource: TitleFirstInput}
 		}
 		m.ID, m.Archive, m.Cwd, m.Provider, m.Model = s.ID, s.path, s.archiveCwd, s.Provider, s.Model
 		m.MessageCount, m.TurnCount = len(s.History), s.archivedTurns
+		m.HasFirstPrompt = s.firstPrompt != ""
+		m.ArchiveSize, m.ArchiveMtime = info.Size(), info.ModTime()
 		m.LastActiveAt = time.Now()
 		if s.customTitle != "" {
 			m.Title, m.TitleSource = s.customTitle, TitleCustom
@@ -156,7 +168,9 @@ func (s *Session) writeMetaLocked() error {
 func (s *Session) firstUserText() string {
 	for _, msg := range s.History {
 		if msg.Role == "user" && msg.Origin == "" {
-			return msg.Text()
+			if text := msg.Text(); text != "" {
+				return text
+			}
 		}
 	}
 	return ""
@@ -264,72 +278,127 @@ func List(cwd string) ([]ListItem, error) {
 	return items, nil
 }
 
-// loadItem reports whether the archive is known to have no saved turns.
+// loadItem reports whether the archive is known to have no saved conversation.
 func loadItem(a archiveCandidate) (ListItem, bool) {
 	m := a.header
 	it := ListItem{Archive: a.path, ID: m.ID, Cwd: m.Cwd, Provider: m.Provider, Model: m.Model, LastActiveAt: a.info.ModTime()}
 	it.CreatedAt, _ = time.Parse(time.RFC3339, m.StartedAt)
 	if side := readMeta(a.path); side != nil && side.ID == m.ID && side.Cwd == m.Cwd {
-		it.Title, it.Summary, it.MessageCount, it.HasMeta = side.Title, side.Summary, side.MessageCount, true
-		if side.LastActiveAt.After(it.LastActiveAt) {
-			it.LastActiveAt = side.LastActiveAt
+		exact := side.ArchiveSize == a.info.Size() && side.ArchiveMtime.Equal(a.info.ModTime())
+		legacy := side.ArchiveSize == 0 && side.ArchiveMtime.IsZero()
+		// Old sidecars can still supply presentation data, but not prove a saved record exists.
+		if exact || legacy {
+			it.Title, it.Summary, it.MessageCount, it.HasMeta = side.Title, side.Summary, side.MessageCount, true
+			if side.LastActiveAt.After(it.LastActiveAt) {
+				it.LastActiveAt = side.LastActiveAt
+			}
 		}
-		if side.TurnCount > 0 && it.Title != "" && !a.info.ModTime().After(side.LastActiveAt) {
+		if exact && (side.TurnCount > 0 || side.HasFirstPrompt) && it.Title != "" {
 			return it, false
 		}
 	}
-	first, count, empty := lightRead(a)
-	if it.Title == "" {
+	first, renamed, count, empty := lightRead(a)
+	if renamed != "" {
+		it.Title = renamed
+	} else if it.Title == "" {
 		it.Title = titleOf(first)
 	}
 	it.MessageCount = max(it.MessageCount, count)
 	return it, empty
 }
 
-// lightRead supplies a title for old indexes and only marks an archive empty
-// when the bounded scan reaches the actual end without a complete turn.
-func lightRead(a archiveCandidate) (first string, count int, empty bool) {
+// lightRead scans committed records for a title and only reports an empty archive
+// when it reaches EOF before the limit without a first prompt or turn.
+func lightRead(a archiveCandidate) (first, renamed string, count int, empty bool) {
 	f, err := os.Open(a.path)
 	if err != nil {
 		return
 	}
 	defer f.Close()
-	limit := &io.LimitedReader{R: f, N: indexPreviewLimit + 1}
+	limit := &io.LimitedReader{R: f, N: indexPreviewLimit}
 	r := bufio.NewReaderSize(limit, archiveHeaderLimit)
 	m, _, err := readArchiveHeader(r)
 	if err != nil || m != a.header {
 		return
 	}
-	var foundTurn bool
+	var saved, pending bool
 	for {
 		line, err := r.ReadBytes('\n')
 		if err != nil {
-			return "", count, !foundTurn && err == io.EOF && limit.N > 0
+			return first, renamed, count, !saved && err == io.EOF && limit.N > 0
 		}
-		var tj turnJSON
-		if json.Unmarshal(line, &tj) != nil || tj.Type != "turn" {
+		var head struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(line, &head) != nil {
 			continue
 		}
-		foundTurn = true
-		if len(tj.Messages) == 0 {
-			count++
-			if len(tj.Blocks) > 0 {
+		switch head.Type {
+		case "rename":
+			var rec renameJSON
+			if json.Unmarshal(line, &rec) == nil && rec.Title != "" {
+				renamed = rec.Title
+			}
+		case "first_prompt":
+			var rec firstPromptJSON
+			if !saved && json.Unmarshal(line, &rec) == nil && strings.TrimSpace(rec.User) != "" {
+				first, saved, pending = rec.User, true, true
 				count++
 			}
-			if tj.User != "" {
-				return tj.User, count, false
+		case "turn":
+			var rec turnJSON
+			if json.Unmarshal(line, &rec) != nil {
+				continue
 			}
-			continue
-		}
-		count += len(tj.Messages)
-		for _, mj := range tj.Messages {
-			if mj.Role == "user" && mj.Origin == "" {
-				for _, b := range mj.Blocks {
-					if b.Kind == "text" && b.Text != "" {
-						return b.Text, count, false
-					}
+			saved = true
+			if pending {
+				if completesIndexedPrompt(rec, first) {
+					count--
 				}
+				pending = false
+			}
+			if len(rec.Messages) == 0 {
+				count++
+				if len(rec.Blocks) > 0 {
+					count++
+				}
+			} else {
+				count += len(rec.Messages)
+			}
+			if first == "" {
+				first = turnUserText(rec)
 			}
 		}
 	}
+}
+
+func completesIndexedPrompt(t turnJSON, first string) bool {
+	if !t.CompletesFirstPrompt {
+		return false
+	}
+	if len(t.Messages) == 0 {
+		return t.User == first
+	}
+	return matchesFirstPrompt(fromMsgJSON(t.Messages[0]), first)
+}
+
+func turnUserText(t turnJSON) string {
+	if len(t.Messages) == 0 {
+		return t.User
+	}
+	for _, m := range t.Messages {
+		if m.Role != "user" || m.Origin != "" {
+			continue
+		}
+		var text strings.Builder
+		for _, b := range m.Blocks {
+			if b.Kind == "text" {
+				text.WriteString(b.Text)
+			}
+		}
+		if text.Len() > 0 {
+			return text.String()
+		}
+	}
+	return ""
 }

@@ -81,18 +81,20 @@ type ChatApp struct {
 	chat            transcript
 	pending         map[string]int
 
-	turn      <-chan agent.Event
-	cancel    context.CancelFunc
-	detach    chan struct{} // stops the first-turn relay only when the UI detaches
-	canceling bool          // 已请求取消,等待终止事件
-	user      string
-	leading   strings.Builder
-	thinking  time.Time
-	totals    llm.Usage
-	engine    *perm.Engine // 权限引擎(可为 nil:测试装配)
-	mode      perm.Mode    // 当前权限档位;不持久化,重启从 default 开始
-	planTurns int          // 进入 plan 档后的用户轮计数(注入节奏:1/5/精简)
-	maxCalls  int          // 每次用户请求的模型调用上限
+	turn        <-chan agent.Event
+	cancel      context.CancelFunc
+	detach      chan struct{}   // stop relaying after the UI detaches
+	preparing   <-chan struct{} // closed when the worker stops mutating the draft
+	firstPrompt bool            // this turn already has its prompt in the session history
+	canceling   bool
+	user        string
+	leading     strings.Builder
+	thinking    time.Time
+	totals      llm.Usage
+	engine      *perm.Engine // 权限引擎(可为 nil:测试装配)
+	mode        perm.Mode    // 当前权限档位;不持久化,重启从 default 开始
+	planTurns   int          // 进入 plan 档后的用户轮计数(注入节奏:1/5/精简)
+	maxCalls    int          // 每次用户请求的模型调用上限
 
 	approval  map[string]int // 审批 ID → transcript 条目下标
 	approvalQ []string       // 待应答审批队列(队首即当前卡片)
@@ -290,6 +292,9 @@ func (c *ChatApp) LoadHistory() {
 	for _, t := range pending {
 		t.Interrupted = true
 	}
+	if c.session.HasUnfinishedFirstPrompt() {
+		c.notice("上次首轮未完成，已恢复用户消息。")
+	}
 	if ok, why := c.session.Recovered(); ok {
 		c.notice("会话容错恢复:" + why)
 	}
@@ -318,6 +323,14 @@ func (c *ChatApp) KeyMap() tui.KeyMap {
 				c.cancel()
 				c.setStatus("取消中…")
 				return
+			}
+			if c.preparing != nil {
+				select {
+				case <-c.preparing:
+				default:
+					// The draft remains owned by this turn until the archive write finishes.
+					return
+				}
 			}
 			// 再按一次 Ctrl+C:强制脱离(兑底,不等待收尾)
 			c.finishStream()
@@ -406,69 +419,91 @@ func (c *ChatApp) sendUser(text string) {
 		c.setStatus("模型未装配,无法发送")
 		return
 	}
-	if c.session.IsDraft() {
-		if len(c.session.History) == 0 {
-			snap := envsnap.Gather(c.session.Cwd)
-			if err := c.session.AppendEnv(snap.Message()); err != nil {
-				logx.Dev().Info("环境快照写入失败", "err", err.Error())
-			}
-			c.agent.SetGitBaseline(snap.Git)
-		}
-		if err := c.session.StartArchive(); err != nil {
-			logx.Dev().Info("会话归档创建失败", "err", err.Error())
-			c.notice("会话归档创建失败，本次对话只保存在内存。")
-		}
-	}
 	c.chat.follow = true
 	user := llm.Message{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: text}}}
 	c.chat.append(msgView{Role: llm.RoleUser, Text: text})
 	c.chat.append(msgView{Role: llm.RoleAssistant, Streaming: true})
 	c.setStatus("请求中…")
-	history, offset, prefix := c.session.ModelHistory()
-	history = append(history, user)
 	ctx, cancel := context.WithCancel(context.Background())
 	c.user, c.cancel, c.canceling = text, cancel, false
+	c.firstPrompt = c.session.IsDraft()
 	if c.firstUser == "" {
 		c.firstUser = text
 	}
 	if c.mode == perm.ModePlan {
 		c.planTurns++
 	}
-	c.startTurn(ctx, history, agent.RunOpts{
+	c.startTurn(ctx, user, agent.RunOpts{
 		Mode: c.mode, MaxModelCalls: c.maxCalls,
 		PlanTurns: c.planTurns, CacheKey: c.session.ID, GitWatch: true,
-		RawOffset: offset, SyntheticPrefix: prefix,
 	})
 }
 
-// startTurn 启动本轮。本次启动后的第一个请求前,若有 MCP server 仍在连接,
-// 最多等 5 秒(状态行可见,界面不阻塞);之后的请求一律不等。
-func (c *ChatApp) startTurn(ctx context.Context, history []llm.Message, opts agent.RunOpts) {
-	if c.mcp == nil || !c.firstTurn {
-		c.turn = c.agent.Run(ctx, history, opts)
+func (c *ChatApp) startTurn(ctx context.Context, user llm.Message, opts agent.RunOpts) {
+	session, runner := c.session, c.agent
+	draft := c.firstPrompt
+	var ready func(context.Context) error
+	if c.mcp != nil && c.firstTurn {
+		c.firstTurn = false
+		ready = c.mcp.Ready()
+	}
+	var history []llm.Message
+	if !draft {
+		history, opts.RawOffset, opts.SyntheticPrefix = session.ModelHistory()
+		history = append(history, user)
+	}
+	if !draft && ready == nil {
+		c.turn = runner.Run(ctx, history, opts)
 		return
 	}
-	c.firstTurn = false
-	c.setStatus("等待 MCP 连接…")
+
+	var prepared chan struct{}
+	if draft {
+		prepared = make(chan struct{})
+		c.preparing = prepared
+		c.setStatus("准备首轮会话…")
+	} else {
+		c.setStatus("等待 MCP 连接…")
+	}
 	out := make(chan agent.Event, 64)
-	c.turn = out
 	detach := make(chan struct{})
-	c.detach = detach
-	ready := c.mcp.Ready()
+	c.turn, c.detach = out, detach
 	go func() {
-		_ = ready(ctx)
-		ch := c.agent.Run(ctx, history, opts)
+		defer close(out)
+		if draft {
+			if history, _, _ := session.ModelHistory(); len(history) == 0 {
+				snap := envsnap.GatherContext(ctx, session.Cwd)
+				if err := session.AppendEnv(snap.Message()); err != nil {
+					logx.Dev().Info("环境快照写入失败", "err", err.Error())
+				}
+				runner.SetGitBaseline(snap.Git)
+			}
+			if err := session.StartFirstPrompt(user.Text()); err != nil {
+				logx.Dev().Info("会话归档创建失败", "err", err.Error())
+			}
+			history, opts.RawOffset, opts.SyntheticPrefix = session.ModelHistory()
+			close(prepared)
+		}
+		if ready != nil && ctx.Err() == nil {
+			_ = ready(ctx)
+		}
+		if ctx.Err() != nil {
+			select {
+			case out <- agent.Event{Kind: agent.EventTurnDone, End: agent.EndCanceled, Turn: []llm.Message{user}}:
+			case <-detach:
+			}
+			return
+		}
+		ch := runner.Run(ctx, history, opts)
 		for ev := range ch {
 			select {
 			case out <- ev:
-			case <-detach: // 界面已脱离:把 agent 的事件消费完,让它正常收尾
+			case <-detach:
 				for range ch {
 				}
-				close(out)
 				return
 			}
 		}
-		close(out)
 	}()
 }
 
@@ -844,7 +879,8 @@ func (c *ChatApp) finishStream() {
 	}
 	c.compacting = false
 	c.turnCompactions = nil
-	c.turn = nil
+	c.turn, c.preparing = nil, nil
+	c.firstPrompt = false
 	c.canceling = false
 	if c.cancel != nil {
 		c.cancel()
@@ -862,6 +898,9 @@ func (c *ChatApp) finishStream() {
 func (c *ChatApp) onEvent(ev agent.Event) {
 	switch ev.Kind {
 	case agent.EventUser: // 用户消息已在提交时渲染,不重复
+		if c.preparing != nil && !c.canceling {
+			c.setStatus("请求中…")
+		}
 	case agent.EventThinkingDelta:
 		if c.thinking.IsZero() {
 			c.thinking = time.Now()
@@ -1031,7 +1070,8 @@ func (c *ChatApp) saveTurn(ev agent.Event) error {
 		errMsg = ev.Err.Error()
 	}
 	turn := store.Turn{TS: time.Now(), User: c.user, Messages: ev.Turn,
-		Usage: ev.Usage, Err: errMsg, End: ev.End.String(), Compactions: c.turnCompactions}
+		Usage: ev.Usage, Err: errMsg, End: ev.End.String(), Compactions: c.turnCompactions,
+		CompletesFirstPrompt: c.firstPrompt}
 	if c.agent != nil && c.agent.Compactor() != nil {
 		turn.L1Decisions = c.agent.Compactor().PendingL1Decisions()
 	}
@@ -1051,8 +1091,14 @@ func (c *ChatApp) Run() error {
 	if err != nil {
 		return err
 	}
-	defer app.Close()
-	defer c.finishStream()
+	defer func() {
+		prepared := c.preparing
+		c.finishStream()
+		_ = app.Close()
+		if prepared != nil {
+			<-prepared
+		}
+	}()
 	if err := app.Open(); err != nil {
 		return err
 	}

@@ -31,15 +31,16 @@ var rootOverride string
 // Turn 一轮对话的完整记录。Messages 为本轮全部消息交换(含工具轮);
 // 旧字段 User/Blocks 保留向后兼容(旧调用/旧文件),有 Messages 时优先。
 type Turn struct {
-	TS          time.Time
-	User        string
-	Blocks      []llm.Block // 兼容旧调用
-	Messages    []llm.Message
-	Compactions []Compact
-	L1Decisions []compact.L1Decision
-	Usage       llm.Usage
-	Err         string // 本轮失败时的错误摘要
-	End         string // 终止原因:done|capped|canceled|deadline|request_error|protocol_error;空 = 旧记录
+	TS                   time.Time
+	User                 string
+	CompletesFirstPrompt bool        // this turn extends the already stored first prompt
+	Blocks               []llm.Block // 兼容旧调用(仅读兼容)
+	Messages             []llm.Message
+	Compactions          []Compact
+	L1Decisions          []compact.L1Decision
+	Usage                llm.Usage
+	Err                  string // 本轮失败时的错误摘要
+	End                  string // 终止原因:done|capped|canceled|deadline|request_error|protocol_error;空 = 旧记录
 }
 
 // Session 一个会话:文件句柄 + 已恢复的历史。
@@ -58,6 +59,7 @@ type Session struct {
 	writeErr      error    // failed append ends disk recording for this session
 	History       []llm.Message
 	archivedTurns int
+	firstPrompt   string // first_prompt without a matching finished turn
 	decisions     []compact.L1Decision
 	compactions   []Compact
 
@@ -197,15 +199,21 @@ type metaJSON struct {
 	Version   string `json:"version"`
 }
 type turnJSON struct {
-	L1Decisions []compact.L1Decision `json:"l1_decisions,omitempty"`
-	Type        string               `json:"type"`
-	TS          string               `json:"ts"`
-	User        string               `json:"user"`
-	Messages    []msgJSON            `json:"messages,omitempty"` // 新格式:本轮全部交换
-	Blocks      []blockJSON          `json:"blocks,omitempty"`   // 旧格式字段(仅读兼容)
-	Usage       usageJSON            `json:"usage"`
-	Error       string               `json:"error,omitempty"`
-	End         string               `json:"end,omitempty"` // 终止原因(旧记录为空)
+	L1Decisions          []compact.L1Decision `json:"l1_decisions,omitempty"`
+	Type                 string               `json:"type"`
+	TS                   string               `json:"ts"`
+	User                 string               `json:"user"`
+	CompletesFirstPrompt bool                 `json:"completes_first_prompt,omitempty"`
+	Messages             []msgJSON            `json:"messages,omitempty"` // 新格式:本轮全部交换
+	Blocks               []blockJSON          `json:"blocks,omitempty"`   // 旧格式字段(仅读兼容)
+	Usage                usageJSON            `json:"usage"`
+	Error                string               `json:"error,omitempty"`
+	End                  string               `json:"end,omitempty"` // 终止原因(旧记录为空)
+}
+
+type firstPromptJSON struct {
+	Type string `json:"type"`
+	User string `json:"user"`
 }
 
 // envJSON 环境快照记录:会话首条系统级补充消息(独立于 turn,不计数轮次)。
@@ -420,11 +428,48 @@ func (s *Session) isDraftLocked() bool {
 	return s.projectDir != "" && s.path == "" && s.writeErr == nil
 }
 
-// StartArchive creates the draft's archive before its first model request.
-func (s *Session) StartArchive() error {
+// StartFirstPrompt stores the first accepted prompt as part of creating the archive.
+// On a disk error the prompt still becomes part of the in-memory conversation.
+func (s *Session) StartFirstPrompt(text string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.startArchiveLocked()
+	if !s.isDraftLocked() || !s.canRecordFirstPrompt(text) {
+		return fmt.Errorf("只能为草稿保存首条非空提示词")
+	}
+	s.firstPrompt = text
+	s.addMessages(legacyMessages(text, nil))
+	if err := s.startArchiveLocked(); err != nil {
+		return err
+	}
+	s.updateIndexLocked()
+	return nil
+}
+
+// HasUnfinishedFirstPrompt reports a saved prompt before any finished turn.
+func (s *Session) HasUnfinishedFirstPrompt() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.firstPrompt != "" && s.archivedTurns == 0
+}
+
+func (s *Session) canRecordFirstPrompt(text string) bool {
+	return strings.TrimSpace(text) != "" && s.firstPrompt == "" && s.archivedTurns == 0 &&
+		(len(s.History) == 0 || (len(s.History) == 1 && s.History[0].Origin == llm.OriginEnv))
+}
+
+// turnRemainder keeps the first prompt at the same replay index both before
+// and after its final turn has been committed.
+func (s *Session) turnRemainder(messages []llm.Message, completesFirstPrompt bool) ([]llm.Message, bool) {
+	if completesFirstPrompt && s.firstPrompt != "" && s.archivedTurns == 0 && len(messages) > 0 && matchesFirstPrompt(messages[0], s.firstPrompt) {
+		s.firstPrompt = ""
+		return messages[1:], true
+	}
+	return messages, false
+}
+
+func matchesFirstPrompt(m llm.Message, text string) bool {
+	return m.Role == llm.RoleUser && m.Origin == "" && len(m.Blocks) == 1 &&
+		m.Blocks[0].Kind == llm.BlockText && m.Blocks[0].Text == text
 }
 
 func (s *Session) startArchiveLocked() error {
@@ -464,6 +509,13 @@ func (s *Session) createArchiveLocked() error {
 	}
 	if s.customTitle != "" {
 		line, err := encodeRename(s.customTitle)
+		if err != nil {
+			return err
+		}
+		header = append(append(header, line...), '\n')
+	}
+	if s.firstPrompt != "" {
+		line, err := json.Marshal(firstPromptJSON{Type: "first_prompt", User: s.firstPrompt})
 		if err != nil {
 			return err
 		}
@@ -540,6 +592,7 @@ func (s *Session) AppendTurn(t Turn) error {
 	if len(msgs) == 0 {
 		msgs = legacyMessages(t.User, t.Blocks)
 	}
+	msgs, tj.CompletesFirstPrompt = s.turnRemainder(msgs, t.CompletesFirstPrompt)
 	s.addMessages(msgs)
 	s.rememberDecisions(t.L1Decisions)
 	for _, c := range t.Compactions {
@@ -582,10 +635,14 @@ func (s *Session) AppendTurn(t Turn) error {
 		return err
 	}
 	s.archivedTurns++
+	s.updateIndexLocked()
+	return nil
+}
+
+func (s *Session) updateIndexLocked() {
 	if err := s.writeMetaLocked(); err != nil {
 		logx.Dev().Info("写入会话元数据失败", "err", err.Error())
 	}
-	return nil
 }
 
 // ArchivedTurns returns the saved turn count including turns replayed on resume.
@@ -596,7 +653,7 @@ func (s *Session) ArchivedTurns() int {
 }
 
 // AppendEnv adds the environment snapshot to history, staging it on a draft
-// until StartArchive or the first AppendTurn.
+// until StartFirstPrompt or the first AppendTurn.
 func (s *Session) AppendEnv(msg llm.Message) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -673,6 +730,7 @@ func (s *Session) resetMemory() {
 	s.path, s.archiveCwd = "", ""
 	s.History = nil
 	s.archivedTurns = 0
+	s.firstPrompt = ""
 	s.compactions = nil
 	s.decisions = nil
 	s.writeErr = nil

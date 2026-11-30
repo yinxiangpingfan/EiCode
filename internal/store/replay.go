@@ -123,6 +123,13 @@ func (s *Session) replayRecord(line []byte, offset int64, rep *replayReport) boo
 			return false
 		}
 		s.replayMessages([]llm.Message{fromMsgJSON(ej.Message)}, rep)
+	case "first_prompt":
+		var p firstPromptJSON
+		if json.Unmarshal(line, &p) != nil || !s.canRecordFirstPrompt(p.User) {
+			return false
+		}
+		s.firstPrompt = p.User
+		s.replayMessages(legacyMessages(p.User, nil), rep)
 	case "turn":
 		var tj turnJSON
 		if json.Unmarshal(line, &tj) != nil {
@@ -139,6 +146,7 @@ func (s *Session) replayRecord(line []byte, offset int64, rep *replayReport) boo
 			}
 			msgs = legacyMessages(tj.User, blocks)
 		}
+		msgs, _ = s.turnRemainder(msgs, tj.CompletesFirstPrompt)
 		s.archivedTurns++
 		s.replayMessages(msgs, rep)
 		s.rememberDecisions(tj.L1Decisions)

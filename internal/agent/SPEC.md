@@ -32,7 +32,7 @@ ReAct 循环与工具执行调度;对 TUI 只暴露事件 channel,不暴露 Prov
 - **系统指令与补充消息**(分层不变式,见架构「提示词分层与缓存拓扑」):`Request.System` = `prompts.System()`(与模式、轮次、环境无关的稳定模块)+ 会话级 `<mcp_servers>` 段——首个请求前按当时已就绪的 codemode server 生成一次,会话内恒定,`NewSession()`(TUI 的 `/new`)后重建;都不写入持久化历史。其余会话级差异经 `<system-reminder>` 补充消息注入,user 角色带 Origin=reminder,**持久入历史**(追加式,不破坏前缀缓存):
   - 轮首注入(紧随本轮用户输入):Plan 节奏提醒(第 1 轮完整,此后每第 5 轮即 6/11…重复完整,其余精简,按 PlanTurns);git 变更补发(探测当前状态对比 Agent 上次已知基线,首次探测/`SetGitBaseline` 只建基线;变化才注入,并更新基线);MCP server 变化(对比已告知的 server→简介:新增、简介补全、移除,只告知变化的 server,系统提示词段不动)。
   - 触顶收尾:预算内末次请求且曾用工具时,历史末尾注入收尾补充消息且不带工具(不再拼入 System;从未用工具或预算为 1 的首次请求不附)。
-  - 环境快照(envsnap 生成,Origin=env)由 cmd 层在会话缺快照时写入历史首条,agent 原样携带不改动。
+  - 环境快照由 `eicode-envsnap` 采集，Agent 原样携带，不改动 `Origin=env` 消息。
 - cmd 的 `ContextSource` 在普通请求与超限重试前提供 `Request.Prefix`，适配器将其放在 `<env>` 之后。内容为 `eicode-instructions`、`eicode-memory` 管理的会话快照，独立于 `Turn`、L1、L2 和持久化。打开或切换会话时刷新快照，信任与记忆开关控制后续请求可见的内容。
 
 ## 嵌套调用

@@ -38,28 +38,42 @@ func (g GitState) Same(other GitState) bool {
 
 // Gather 采集 cwd 的环境快照;git 探测失败按非仓库处理,不报错。
 func Gather(cwd string) Snapshot {
-	s := Snapshot{
+	return GatherContext(context.Background(), cwd)
+}
+
+// GatherContext lets the first turn cancel its Git probes from the TUI.
+func GatherContext(ctx context.Context, cwd string) Snapshot {
+	return Snapshot{
 		Cwd:  cwd,
 		OS:   runtime.GOOS + "/" + runtime.GOARCH,
 		Date: time.Now().Format("2006-01-02 15:04"),
-		Git:  ProbeGit(cwd),
+		Git:  probeGit(ctx, cwd),
 	}
-	return s
 }
 
 // ProbeGit 探测 cwd 的 git 状态;每条子命令 2s 超时,失败视为非仓库。
 func ProbeGit(cwd string) GitState {
-	g := GitState{Repo: gitOK(cwd)}
-	if !g.Repo {
-		return g
+	return probeGit(context.Background(), cwd)
+}
+
+func probeGit(ctx context.Context, cwd string) GitState {
+	inside, err := runGitProbe(ctx, cwd, "rev-parse", "--is-inside-work-tree")
+	if err != nil || strings.TrimSpace(inside) != "true" {
+		return GitState{}
 	}
-	g.Branch = strings.TrimSpace(gitOut(cwd, "rev-parse", "--abbrev-ref", "HEAD"))
+	g := GitState{Repo: true}
+	branch, _ := runGitProbe(ctx, cwd, "rev-parse", "--abbrev-ref", "HEAD")
+	g.Branch = strings.TrimSpace(branch)
 	if g.Branch == "" {
 		g.Branch = "unnamed"
 	}
-	g.Head = strings.TrimSpace(gitOut(cwd, "rev-parse", "--short", "HEAD"))
-	if out := gitOut(cwd, "status", "--porcelain"); out != "" {
+	head, _ := runGitProbe(ctx, cwd, "rev-parse", "--short", "HEAD")
+	g.Head = strings.TrimSpace(head)
+	if out, _ := runGitProbe(ctx, cwd, "status", "--porcelain"); out != "" {
 		g.Dirty = len(strings.Split(strings.TrimRight(out, "\n"), "\n"))
+	}
+	if ctx.Err() != nil {
+		return GitState{}
 	}
 	return g
 }
@@ -75,21 +89,16 @@ func (s Snapshot) Message() llm.Message {
 	}
 }
 
-func gitOK(cwd string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+func runGitProbe(parent context.Context, cwd string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
-	return exec.CommandContext(ctx, "git", "-C", cwd, "rev-parse", "--is-inside-work-tree").Run() == nil
-}
-
-func gitOut(cwd string, args ...string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	full := append([]string{"-C", cwd}, args...)
-	out, err := exec.CommandContext(ctx, "git", full...).Output()
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", cwd}, args...)...)
+	cmd.WaitDelay = 100 * time.Millisecond
+	out, err := cmd.Output()
 	if err != nil {
-		return ""
+		return "", err
 	}
-	return string(out)
+	return string(out), nil
 }
 
 // Summary 单行人类可读摘要(状态行/日志用)。

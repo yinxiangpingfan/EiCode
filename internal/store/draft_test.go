@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"eicode/internal/compact"
 	"eicode/internal/llm"
 )
 
@@ -97,17 +98,87 @@ func TestDraftArchiveFailureKeepsTurnsInMemory(t *testing.T) {
 	if err := os.WriteFile(projects, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.StartArchive(); err == nil {
+	if err := s.StartFirstPrompt("kept in memory"); err == nil {
 		t.Fatal("expected an archive error when the project directory cannot be created")
 	}
 	if err := os.Remove(projects); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.AppendTurn(Turn{User: "kept in memory"}); err == nil {
+	if err := s.AppendTurn(Turn{User: "kept in memory", CompletesFirstPrompt: true}); err == nil {
 		t.Fatal("the failed archive must not be retried mid-session")
 	}
 	if s.Archive() != "" || s.ArchivedTurns() != 0 {
 		t.Fatalf("failed draft unexpectedly recorded to disk: %q", s.Archive())
 	}
 	assertModelTexts(t, s, "kept in memory")
+}
+
+func TestSavedFirstPromptSurvivesAnUnfinishedTurn(t *testing.T) {
+	setup(t)
+	cwd := t.TempDir()
+	s := openFixture(t, cwd, "")
+	const prompt = "first question\n第二行"
+	if err := s.StartFirstPrompt(prompt); err != nil {
+		t.Fatal(err)
+	}
+	if !s.HasUnfinishedFirstPrompt() || s.ArchivedTurns() != 0 {
+		t.Fatal("accepting a prompt must not count a finished turn")
+	}
+	assertModelTexts(t, s, prompt)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restored := openFixture(t, cwd, "")
+	if restored.ID != s.ID || !restored.HasUnfinishedFirstPrompt() || restored.ArchivedTurns() != 0 {
+		t.Fatal("failed to resume the unfinished first prompt")
+	}
+	assertModelTexts(t, restored, prompt)
+	// A later turn with identical text is an independent submission.
+	if err := restored.AppendTurn(Turn{User: prompt}); err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restored = openFixture(t, cwd, "")
+	assertModelTexts(t, restored, prompt, prompt)
+	if restored.HasUnfinishedFirstPrompt() || restored.ArchivedTurns() != 1 {
+		t.Fatal("the follow-up should be the only finished turn")
+	}
+}
+
+func TestCompletedFirstPromptPreservesHistoryAndToolPositions(t *testing.T) {
+	setup(t)
+	cwd := t.TempDir()
+	s := openFixture(t, cwd, "")
+	env := userText("snapshot")
+	env.Origin = llm.OriginEnv
+	if err := s.AppendEnv(env); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StartFirstPrompt("first question"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AppendTurn(Turn{
+		User: "first question", CompletesFirstPrompt: true,
+		Messages:    []llm.Message{userText("first question"), toolCall("read"), toolResult("read")},
+		L1Decisions: []compact.L1Decision{{Key: "v1:3:0", Preview: []byte("frozen preview")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertHistory := func(s *Session) {
+		t.Helper()
+		assertModelTexts(t, s, "snapshot", "first question", "", "")
+		if decisions := s.L1Decisions(); len(decisions) != 1 || decisions[0].Key != "v1:3:0" {
+			t.Fatalf("tool result shifted after completing first turn: %+v", decisions)
+		}
+		if s.HasUnfinishedFirstPrompt() || s.ArchivedTurns() != 1 {
+			t.Fatal("expected one finished turn")
+		}
+	}
+	assertHistory(s)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertHistory(openFixture(t, cwd, ""))
 }

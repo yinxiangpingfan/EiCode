@@ -23,4 +23,4 @@ depends-on: [eicode-prompts]
 
 ## 调用方
 
-cmd 层在会话缺快照时生成（并用快照时的 git 状态初始化 agent 探测基线）；TUI `/new` 重建；agent 每轮按需 `ProbeGit` 对比基线。
+TUI 在首条提示词提交后采集新会话的快照，并用该快照初始化 Agent 的 Git 探测基线；已有旧归档缺快照时由启动层补齐。首次采集的 Git 探测可随本轮取消。Agent 后续调用 `ProbeGit` 对比基线。
