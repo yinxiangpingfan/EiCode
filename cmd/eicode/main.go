@@ -137,7 +137,6 @@ func main() {
 		if err := session.AppendEnv(snap.Message()); err != nil {
 			fmt.Fprintf(os.Stderr, "警告: 环境快照写入失败: %v\n", err)
 		}
-		ag.SetGitBaseline(snap.Git)
 	}
 
 	app := tui.New(ag, session, engine, cfg.MaxModelCalls)

@@ -103,21 +103,18 @@ func TestGitChangeNotice(t *testing.T) {
 	}
 }
 
-// 预置基线(新会话从快照初始化):与快照一致时不补发,变更后才补发。
+// 与保存的环境快照一致时不补发。
 func TestGitBaselineFromSnapshot(t *testing.T) {
 	dir := initGitRepo(t)
 	tools, _ := tool.Builtin(dir)
-	before := envsnap.ProbeGit(dir)
 	fp := &fakeProvider{rounds: [][]llm.Event{
 		{doneMsg(llm.Block{Kind: llm.BlockText, Text: "ok"})},
 	}}
 	ag := New(fp, tools, nil)
-	ag.SetGitBaseline(before)
-	done := lastEvent(t, ag.Run(context.Background(), userMsg("一"), RunOpts{GitWatch: true}))
-	for _, m := range done.History {
-		if m.Origin == llm.OriginReminder && strings.Contains(m.Text(), "git state") {
-			t.Fatal("与基线一致不应补发")
-		}
+	hist := append([]llm.Message{envsnap.Gather(dir).Message()}, userMsg("一")...)
+	done := lastEvent(t, ag.Run(context.Background(), hist, RunOpts{GitWatch: true}))
+	if len(done.Turn) != 2 {
+		t.Fatalf("与基线一致不应补发: %+v", done.Turn)
 	}
 }
 
@@ -132,19 +129,67 @@ func TestUnknownGitSnapshotSendsMissingStatus(t *testing.T) {
 	ag := New(fp, tools, nil)
 	snapshot := (envsnap.Snapshot{Cwd: cwd, GitUnknown: true}).Message()
 	hist := append([]llm.Message{snapshot}, userMsg("after restarting")...)
+	cur, known := envsnap.ProbeGit(cwd)
+	if !known {
+		t.Fatal("fixture Git status unavailable")
+	}
+	want := prompts.Reminder(prompts.NoticeGitCurrent(prompts.GitStatus(cur.Repo, cur.Branch, cur.Head, cur.Dirty)))
 	done := lastEvent(t, ag.Run(context.Background(), hist, RunOpts{GitWatch: true}))
 	if len(done.History) != 4 || done.History[0].Text() != snapshot.Text() ||
-		done.History[2].Origin != llm.OriginReminder || !prompts.IsGitResolution(done.History[2].Text()) ||
-		!strings.Contains(done.History[2].Text(), envsnap.ProbeGit(cwd).Head) {
+		done.History[2].Origin != llm.OriginReminder || done.History[2].Text() != want {
 		t.Fatalf("expected a Git status reminder after the user message: %+v", done.History)
 	}
-	// Reusing the restored history with a fresh baseline must not repeat the reminder.
 	ag.NewSession()
 	done = lastEvent(t, ag.Run(context.Background(), append(done.History, userMsg("follow-up")...), RunOpts{GitWatch: true}))
-	for _, m := range done.Turn {
-		if m.Origin == llm.OriginReminder && prompts.IsGitResolution(m.Text()) {
-			t.Fatal("repeated the saved Git resolution")
-		}
+	if len(done.Turn) != 2 {
+		t.Fatalf("repeated the saved Git status: %+v", done.Turn)
+	}
+}
+
+func TestGitStatusRestoresLatestReminder(t *testing.T) {
+	cwd := initGitRepo(t)
+	tools, _ := tool.Builtin(cwd)
+	reply := doneMsg(llm.Block{Kind: llm.BlockText, Text: "ok"})
+	cur, known := envsnap.ProbeGit(cwd)
+	if !known {
+		t.Fatal("fixture Git status unavailable")
+	}
+	status := prompts.GitStatus(cur.Repo, cur.Branch, cur.Head, cur.Dirty)
+	snapshot := (envsnap.Snapshot{Cwd: cwd, GitUnknown: true}).Message()
+	legacy := prompts.Reminder("The environment snapshot did not establish the git state of the working directory. The current status is: " + status + ". Re-check files with read/glob/grep before relying on remembered contents.")
+	history := []llm.Message{snapshot, reminderMessage(legacy)}
+
+	gitIn(t, cwd, "git commit --allow-empty -qm newer")
+	newer, known := envsnap.ProbeGit(cwd)
+	if !known || newer.Head == cur.Head {
+		t.Fatal("expected a new commit")
+	}
+	fp := &fakeProvider{rounds: [][]llm.Event{{reply}, {reply}}}
+	ag := New(fp, tools, nil)
+	done := lastEvent(t, ag.Run(context.Background(), append(history, userMsg("after restart")...), RunOpts{GitWatch: true}))
+	want := prompts.Reminder(prompts.NoticeGitChanged(prompts.GitStatus(newer.Repo, newer.Branch, newer.Head, newer.Dirty)))
+	if len(done.Turn) != 3 || done.Turn[1].Text() != want || done.Turn[1].Origin != llm.OriginReminder {
+		t.Fatalf("new Git state not reported after a saved resolution: %+v", done.Turn)
+	}
+	// Both reminders now exist. The most recent one wins after another restart.
+	ag.NewSession()
+	done = lastEvent(t, ag.Run(context.Background(), append(done.History, userMsg("same HEAD")...), RunOpts{GitWatch: true}))
+	if len(done.Turn) != 2 {
+		t.Fatalf("ignored latest Git state: %+v", done.Turn)
+	}
+}
+
+func TestGitStatusRestoresAfterCompaction(t *testing.T) {
+	cwd := initGitRepo(t)
+	tools, _ := tool.Builtin(cwd)
+	env := envsnap.Gather(cwd).Message()
+	reply := doneMsg(llm.Block{Kind: llm.BlockText, Text: "ok"})
+	fp := &fakeProvider{rounds: [][]llm.Event{{reply}}}
+	// Compaction can replace the last Git reminder while retaining the snapshot.
+	hist := append([]llm.Message{env, reminderMessage("summary without Git state")}, userMsg("after compact")...)
+	done := lastEvent(t, New(fp, tools, nil).Run(context.Background(), hist, RunOpts{GitWatch: true, SyntheticPrefix: 2}))
+	if len(done.Turn) != 3 || done.Turn[1].Text() != prompts.Reminder(prompts.NoticeGitCurrent(prompts.EnvGitStatus(env.Text()))) {
+		t.Fatalf("expected current Git status after compaction: %+v", done.Turn)
 	}
 }
 

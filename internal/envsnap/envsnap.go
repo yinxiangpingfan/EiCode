@@ -27,56 +27,67 @@ type Snapshot struct {
 // GitState git 仓库的可比较状态摘要;非 git 目录 Repo=false。
 type GitState struct {
 	Repo   bool
-	Branch string // 空仓库无提交时为 "(no commits yet)" 的语义,见 Gather
+	Branch string // 分支名，分离 HEAD 时为 HEAD
 	Head   string // 短 SHA;尚无提交时为空
 	Dirty  int    // 变更文件数(porcelain 行数)
 }
 
-// Same 报告两份状态是否一致(是否需要向模型补发变更)。
-func (g GitState) Same(other GitState) bool {
-	return g.Repo == other.Repo && g.Branch == other.Branch && g.Head == other.Head && g.Dirty == other.Dirty
-}
-
-// Gather 采集 cwd 的环境快照;git 探测失败按非仓库处理,不报错。
+// Gather 采集 cwd 的环境快照；未能确认的 Git 状态标记为未知。
 func Gather(cwd string) Snapshot {
 	return GatherContext(context.Background(), cwd)
 }
 
 // GatherContext lets the first turn cancel its Git probes from the TUI.
 func GatherContext(ctx context.Context, cwd string) Snapshot {
-	git := ProbeGitContext(ctx, cwd)
+	git, known := ProbeGitContext(ctx, cwd)
 	return Snapshot{
 		Cwd: cwd, OS: runtime.GOOS + "/" + runtime.GOARCH,
-		Date: time.Now().Format("2006-01-02 15:04"), Git: git, GitUnknown: ctx.Err() != nil,
+		Date: time.Now().Format("2006-01-02 15:04"), Git: git, GitUnknown: !known,
 	}
 }
 
-// ProbeGit 探测 cwd 的 git 状态;每条子命令 2s 超时,失败视为非仓库。
-func ProbeGit(cwd string) GitState {
+// ProbeGit reports the Git state and whether it could be established.
+func ProbeGit(cwd string) (GitState, bool) {
 	return ProbeGitContext(context.Background(), cwd)
 }
 
-// ProbeGitContext bounds each probe and also stops on turn cancellation.
-func ProbeGitContext(ctx context.Context, cwd string) GitState {
-	inside, err := runGitProbe(ctx, cwd, "rev-parse", "--is-inside-work-tree")
-	if err != nil || strings.TrimSpace(inside) != "true" {
-		return GitState{}
+// ProbeGitContext returns whether Git established the worktree status.
+func ProbeGitContext(ctx context.Context, cwd string) (GitState, bool) {
+	out, err := runGitProbe(ctx, cwd, "status", "--porcelain=v2", "--branch")
+	if err != nil {
+		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 128 {
+			line, _, _ := strings.Cut(string(exit.Stderr), "\n")
+			return GitState{}, line == "fatal: not a git repository (or any of the parent directories): .git" ||
+				line == "fatal: this operation must be run in a work tree"
+		}
+		return GitState{}, false
 	}
 	g := GitState{Repo: true}
-	branch, _ := runGitProbe(ctx, cwd, "rev-parse", "--abbrev-ref", "HEAD")
-	g.Branch = strings.TrimSpace(branch)
-	if g.Branch == "" {
-		g.Branch = "unnamed"
+	var oid string
+	for line := range strings.SplitSeq(strings.TrimSuffix(out, "\n"), "\n") {
+		switch {
+		case strings.HasPrefix(line, "# branch.head "):
+			g.Branch = strings.TrimPrefix(line, "# branch.head ")
+		case strings.HasPrefix(line, "# branch.oid "):
+			oid = strings.TrimPrefix(line, "# branch.oid ")
+		case line != "" && !strings.HasPrefix(line, "# "):
+			g.Dirty++
+		}
 	}
-	head, _ := runGitProbe(ctx, cwd, "rev-parse", "--short", "HEAD")
-	g.Head = strings.TrimSpace(head)
-	if out, _ := runGitProbe(ctx, cwd, "status", "--porcelain"); out != "" {
-		g.Dirty = len(strings.Split(strings.TrimRight(out, "\n"), "\n"))
+	if g.Branch == "" || oid == "" {
+		return GitState{}, false
 	}
-	if ctx.Err() != nil {
-		return GitState{}
+	if g.Branch == "(detached)" {
+		g.Branch = "HEAD"
 	}
-	return g
+	if oid != "(initial)" {
+		head, err := runGitProbe(ctx, cwd, "rev-parse", "--short", "--verify", "--end-of-options", oid)
+		if err != nil || strings.TrimSpace(head) == "" {
+			return GitState{}, false
+		}
+		g.Head = strings.TrimSpace(head)
+	}
+	return g, ctx.Err() == nil
 }
 
 // Message 渲染为对话首条 user 消息(Origin=env);文本由 prompts.EnvBlock 提供。
@@ -94,12 +105,13 @@ func runGitProbe(parent context.Context, cwd string, args ...string) (string, er
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", cwd}, args...)...)
+	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
 	cmd.WaitDelay = 100 * time.Millisecond
 	out, err := cmd.Output()
-	if err != nil {
-		return "", err
+	if ctx.Err() != nil {
+		return "", ctx.Err()
 	}
-	return string(out), nil
+	return string(out), err
 }
 
 // Summary 单行人类可读摘要(状态行/日志用)。

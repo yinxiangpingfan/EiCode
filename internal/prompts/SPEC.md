@@ -19,7 +19,7 @@ parent: eicode-arch
 ## 运行时补充消息（system-reminder）
 
 - `Reminder(text)` 统一包裹：`<system-reminder>` 标签 + 固定抬头（声明非用户输入、不直接回复）。
-- 注入时机与持久化归 `eicode-agent`；本包只维护文案：Plan 完整/精简指令（节奏见 agent SPEC）、git 变更补发文本、触顶收尾指令、上下文压缩边界提示（提醒如需文件细节请先 `read` 重新读取，勿凭摘要脑补）。
+- 注入时机与持久化归 `eicode-agent`。Git 状态在环境快照和系统补充消息中用同一格式描述；恢复时可从已持久化的快照或提醒提取状态，认得旧版提醒文案。
 
 ## 会话级上下文（Request.Prefix）
 

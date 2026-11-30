@@ -106,8 +106,9 @@ const outputText = `The user sees only your text output, not tool calls.
 
 // ────────────────────────────── 环境块模板 ──────────────────────────────
 
-// EnvGitUnknown marks a canceled Git probe in a saved environment snapshot.
-const EnvGitUnknown = "Git state: unknown (probe canceled)."
+const envGitUnknown = "Git state: unknown (probe unavailable)."
+const envGitNoRepo = "Is directory a git repo: no"
+const envGitPrefix = "Git: "
 
 // EnvBlock 渲染 <env> 环境快照文本(会话首条消息;对齐 Claude Code/opencode 的先例)。
 func EnvBlock(cwd, os, date string, isGit bool, branch, head string, dirty int, gitUnknown bool) string {
@@ -115,14 +116,33 @@ func EnvBlock(cwd, os, date string, isGit bool, branch, head string, dirty int, 
 	b.WriteString("<env>\n")
 	b.WriteString("Working directory: " + cwd + "\n")
 	if gitUnknown {
-		b.WriteString(EnvGitUnknown + "\n")
+		b.WriteString(envGitUnknown + "\n")
 	} else if isGit {
-		b.WriteString("Git: " + gitRepoDetails(branch, head, dirty) + "\n")
+		b.WriteString(envGitPrefix + GitStatus(isGit, branch, head, dirty) + "\n")
 	} else {
-		b.WriteString("Is directory a git repo: no\n")
+		b.WriteString(envGitNoRepo + "\n")
 	}
 	b.WriteString("Platform: " + os + "\n")
 	b.WriteString("Today's date: " + date + "\n")
 	b.WriteString("</env>")
 	return b.String()
+}
+
+// EnvGitStatus extracts the Git field of a saved snapshot, or empty if unknown.
+func EnvGitStatus(snapshot string) string {
+	if !strings.HasPrefix(snapshot, "<env>\n") {
+		return ""
+	}
+	platform := strings.LastIndex(snapshot, "\nPlatform: ")
+	if platform < 0 {
+		return ""
+	}
+	field := snapshot[strings.LastIndexByte(snapshot[:platform], '\n')+1 : platform]
+	if field == envGitNoRepo {
+		return gitNoWorktree
+	}
+	if status, ok := strings.CutPrefix(field, envGitPrefix); ok {
+		return status
+	}
+	return ""
 }

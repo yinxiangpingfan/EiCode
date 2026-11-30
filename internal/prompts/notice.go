@@ -28,32 +28,49 @@ const NoticePlanFull = `Plan mode is active. The user wants a plan, not executio
 // NoticePlanMinimal Plan 模式精简提醒(其余轮次)。
 const NoticePlanMinimal = `Plan mode is still active: read-only exploration only, deliver a plan as your final Markdown answer, do not implement or modify anything.`
 
+const (
+	gitStateChanged        = "The git state of the working directory has changed: now "
+	gitStateCurrent        = "The current Git status of the working directory is: "
+	legacyGitStateChanged  = "The git state of the working directory has changed since the environment snapshot: now "
+	legacyGitStateResolved = "The environment snapshot did not establish the git state of the working directory. The current status is: "
+	gitNoticeSuffix        = ". Re-check files with read/glob/grep before relying on remembered contents."
+	gitNoWorktree          = "not in a Git worktree"
+)
+
 // NoticeGitChanged reports the current Git status without rewriting the snapshot.
-func NoticeGitChanged(repo bool, branch, head string, dirty int) string {
-	return gitStateNotice("The git state of the working directory has changed since the environment snapshot: now ", repo, branch, head, dirty)
+func NoticeGitChanged(status string) string {
+	return gitStateChanged + status + gitNoticeSuffix
 }
 
-const gitStateResolved = "The environment snapshot did not establish the git state of the working directory. The current status is: "
-
-// NoticeGitResolved fills in the missing Git status after an interrupted probe.
-func NoticeGitResolved(repo bool, branch, head string, dirty int) string {
-	return gitStateNotice(gitStateResolved, repo, branch, head, dirty)
+// NoticeGitCurrent supplies the status when there is no usable baseline in history.
+func NoticeGitCurrent(status string) string {
+	return gitStateCurrent + status + gitNoticeSuffix
 }
 
-// IsGitResolution identifies the previously emitted status for an unknown snapshot.
-func IsGitResolution(reminder string) bool {
-	return strings.HasPrefix(reminder, "<system-reminder>\n"+reminderHeader+"\n\n"+gitStateResolved)
-}
-
-func gitStateNotice(prefix string, repo bool, branch, head string, dirty int) string {
-	status := "not in a Git worktree"
-	if repo {
-		status = gitRepoDetails(branch, head, dirty)
+// GitReminderStatus extracts the baseline from a saved EiCode Git reminder.
+// A recognized reminder without a complete status has no usable baseline.
+func GitReminderStatus(reminder string) (status string, recognized bool) {
+	body, ok := strings.CutPrefix(reminder, "<system-reminder>\n"+reminderHeader+"\n\n")
+	if !ok {
+		return "", false
 	}
-	return prefix + status + ". Re-check files with read/glob/grep before relying on remembered contents."
+	for _, prefix := range []string{gitStateChanged, gitStateCurrent, legacyGitStateChanged, legacyGitStateResolved} {
+		if value, ok := strings.CutPrefix(body, prefix); ok {
+			value, ok = strings.CutSuffix(value, gitNoticeSuffix+"\n</system-reminder>")
+			if !ok || strings.Contains(value, "\n") {
+				return "", true
+			}
+			return value, true
+		}
+	}
+	return "", false
 }
 
-func gitRepoDetails(branch, head string, dirty int) string {
+// GitStatus renders the status shared by the environment snapshot and reminders.
+func GitStatus(repo bool, branch, head string, dirty int) string {
+	if !repo {
+		return gitNoWorktree
+	}
 	if head == "" {
 		head = "no commits yet"
 	}

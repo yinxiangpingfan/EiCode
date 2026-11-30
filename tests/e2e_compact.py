@@ -200,6 +200,17 @@ def contents(body):
     return [m["content"] for m in body["messages"] if m["role"] == "tool"]
 
 
+def is_git_reminder(text):
+    return text.startswith("<system-reminder>\n") and any(
+        phrase in text.lower() for phrase in ("git state of the working directory", "git status of the working directory")
+    )
+
+
+def git_reminders(turn):
+    return [block["text"] for msg in turn["messages"] if msg.get("origin") == "reminder"
+            for block in msg["blocks"] if block["kind"] == "text" and is_git_reminder(block["text"])]
+
+
 class CompactE2E(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -296,16 +307,14 @@ class CompactE2E(unittest.TestCase):
             self.assertEqual(self.model.requests[-1]["messages"].count(message(prompt)), 1)
 
     def test_cancel_first_preparation_preserves_first_plan_reminder(self):
-        git = shutil.which("git")
-        if git is None:
-            self.skipTest("Git is required for the slow-probe fixture")
-        subprocess.run([git, "init", "-q", self.project], check=True)
+        git = self.init_git_project()
+        (self.project / "unsaved.txt").write_text("untracked change\n")
         marker = self.home / "git-status-started"
+        allow_status = self.home / "allow-git-status"
         wrapper = self.home / "git"
-        quoted_marker = shlex.quote(str(marker))
         wrapper.write_text("#!/bin/sh\n"
-                           f'if [ "$3" = status ] && [ ! -f {quoted_marker} ]; then\n'
-                           f"  touch {quoted_marker}\n  exec sleep 30\nfi\n"
+                           f'if [ "$3" = status ] && [ ! -f {shlex.quote(str(allow_status))} ]; then\n'
+                           f"  touch {shlex.quote(str(marker))}\n  exec sleep 30\nfi\n"
                            f'exec {shlex.quote(git)} "$@"\n')
         wrapper.chmod(0o700)
         with self.launch(extra_env={"PATH": f"{self.home}{os.pathsep}{os.environ['PATH']}"}) as term:
@@ -320,11 +329,81 @@ class CompactE2E(unittest.TestCase):
             self.assertEqual(rows[-2]["user"], "CANCEL-DURING-GIT")
             self.assertEqual(rows[-1]["end"], "canceled")
             self.assertIn("Git state: unknown", rows[1]["message"]["blocks"][0]["text"])
-            self.turn(term, "FIRST-ACTUAL-PLAN-REQUEST")
+
+            timed_out = self.turn(term, "FIRST-ACTUAL-PLAN-REQUEST")
+            self.assertEqual(git_reminders(timed_out), [], "timed-out probe must not say the worktree is clean")
             self.assertEqual(len(self.model.requests), 1)
-            contents = [m["content"] for m in self.model.requests[-1]["messages"]]
-            self.assertTrue(any("Plan mode is active." in text for text in contents))
-            self.assertTrue(any("current status is: branch" in text for text in contents))
+            messages = self.model.requests[-1]["messages"]
+            self.assertTrue(any("Plan mode is active." in m["content"] for m in messages))
+            self.assertFalse(any(is_git_reminder(m["content"]) for m in messages))
+
+            allow_status.touch()
+            resolved = self.turn(term, "GIT-AVAILABLE-AGAIN")
+            status, = git_reminders(resolved)
+            self.assertIn("1 file(s) changed", status)
+            self.assertIn(message(status), self.model.requests[-1]["messages"])
+            self.assertEqual(self.records()[1], rows[1], "the original snapshot must not be rewritten")
+
+    def init_git_project(self):
+        git = shutil.which("git")
+        if git is None:
+            self.skipTest("Git is required for the probe fixture")
+        subprocess.run([git, "init", "-q", self.project], check=True)
+        self.git(git, "config", "user.email", "fixture@example.test")
+        self.git(git, "config", "user.name", "EiCode fixture")
+        self.git(git, "config", "status.showUntrackedFiles", "normal")
+        self.git(git, "commit", "--allow-empty", "-qm", "initial")
+        return git
+
+    def git(self, executable, *args):
+        return subprocess.check_output([executable, "-C", self.project, *args], text=True).strip()
+
+    def test_restored_session_detects_git_head_change(self):
+        git = self.init_git_project()
+        with self.launch() as term:
+            self.turn(term, "SNAPSHOT-BEFORE-GIT-CHANGE")
+            self.git(git, "commit", "--allow-empty", "-qm", "reported before exit")
+            old_head = self.git(git, "rev-parse", "--short", "HEAD")
+            old_status, = git_reminders(self.turn(term, "STORE-HEAD-BEFORE-EXIT"))
+            self.assertIn(old_head, old_status)
+
+        self.git(git, "commit", "--allow-empty", "-qm", "changed while exited")
+        new_head = self.git(git, "rev-parse", "--short", "HEAD")
+        with self.launch(restored=True) as term:
+            new_status, = git_reminders(self.turn(term, "GIT-HEAD-AFTER-RESTART"))
+            self.assertIn(new_head, new_status)
+            self.assertNotIn(old_head, new_status)
+            messages = self.model.requests[-1]["messages"]
+            self.assertIn(message(old_status), messages)
+            self.assertIn(message(new_status), messages)
+            self.assertEqual(git_reminders(self.turn(term, "GIT-HEAD-UNCHANGED")), [])
+
+    def test_resume_uses_new_rename_with_stale_index_and_large_archive(self):
+        with self.launch() as term:
+            self.turn(term, "QUESTION-WITH-TITLE")
+            archive, = self.archives()
+            index = archive.with_suffix(".meta.json")
+            term.send("/rename OLD-TITLE-FROM-INDEX")
+            term.wait_for(lambda: b"OLD-TITLE-FROM-INDEX" in term.screen, "indexed rename")
+            stale_index = index.read_bytes()
+            meta = json.loads(stale_index)
+            self.assertEqual(meta["title"], "OLD-TITLE-FROM-INDEX")
+            self.assertEqual(meta["archive_size"], archive.stat().st_size)
+            term.send("/rename NEW-TITLE-FROM-ARCHIVE")
+            term.wait_for(lambda: json.loads(index.read_bytes())["title"] == "NEW-TITLE-FROM-ARCHIVE",
+                          "persisted newer rename")
+
+        # Emulate an archive that advanced without its index, beyond the preview limit.
+        index.write_bytes(stale_index)
+        with archive.open("a") as out:
+            out.write(json.dumps({"type": "turn", "user": "large record", "padding": "x" * (256 << 10)}) + "\n")
+        before = archive.read_bytes()
+        with self.launch(restored=True) as term:
+            term.send("/resume")
+            term.wait_for(lambda: b"NEW-TITLE-FROM-ARCHIVE" in term.screen, "newer title in resume list")
+            self.assertNotIn(b"OLD-TITLE-FROM-INDEX", term.screen)
+            self.assertEqual(len(self.model.requests), 1)
+            self.assertEqual(archive.read_bytes(), before)
 
     def test_l1_request_view_and_original_jsonl(self):
         self.parallel_fixture()

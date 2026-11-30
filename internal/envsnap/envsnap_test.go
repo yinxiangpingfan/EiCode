@@ -2,7 +2,9 @@ package envsnap
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -48,12 +50,27 @@ func TestCanceledSnapshotLeavesGitUnknown(t *testing.T) {
 	}
 }
 
+func TestFailedGitProbeIsUnknown(t *testing.T) {
+	dir := initRepo(t)
+	bin := t.TempDir()
+	// Git uses exit 128 for both a non-worktree and other fatal errors.
+	wrapper := "#!/bin/sh\nprintf '# branch.oid (initial)\\n# branch.head main\\n'\nprintf 'fatal: unable to read index\\n' >&2\nexit 128\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	snap := Gather(dir)
+	if text := snap.Message().Text(); !snap.GitUnknown || !strings.Contains(text, "Git state: unknown") {
+		t.Fatalf("failed probe supplied a status: %s", text)
+	}
+}
+
 // git 探测:仓库识别、HEAD、脏计数。
 func TestProbeGit(t *testing.T) {
 	dir := initRepo(t)
 
-	g := ProbeGit(dir)
-	if !g.Repo {
+	g, known := ProbeGit(dir)
+	if !known || !g.Repo || g.Branch == "" {
 		t.Fatal("应为 git 仓库")
 	}
 	if g.Head != "" {
@@ -63,24 +80,27 @@ func TestProbeGit(t *testing.T) {
 	if err := exec.Command("sh", "-c", "cd "+dir+" && echo hi > a.txt && git add a.txt && git commit -qm init").Run(); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	g = ProbeGit(dir)
-	if g.Head == "" || g.Branch == "" {
+	g, known = ProbeGit(dir)
+	if !known || g.Head == "" || g.Branch == "" {
 		t.Fatalf("HEAD/分支缺失: %+v", g)
 	}
 
 	if err := exec.Command("sh", "-c", "cd "+dir+" && echo x >> a.txt && echo y > b.txt").Run(); err != nil {
 		t.Fatal(err)
 	}
-	g2 := ProbeGit(dir)
-	if g2.Dirty != 2 || g2.Same(g) {
+	g2, known := ProbeGit(dir)
+	if !known || g2.Dirty != 2 || g2 == g {
 		t.Fatalf("脏状态/变化检测不符: %+v vs %+v", g2, g)
 	}
-	if !g2.Same(ProbeGit(dir)) {
+	if g3, known := ProbeGit(dir); !known || g3 != g2 {
 		t.Fatal("同状态两次探测应一致")
 	}
 
-	// 非 git 目录
-	if ProbeGit(t.TempDir()).Repo {
-		t.Fatal("临时目录不应是仓库")
+	if nonRepo, known := ProbeGit(t.TempDir()); !known || nonRepo.Repo {
+		t.Fatal("临时目录应明确识别为非仓库")
+	}
+	git(t, dir, "checkout", "--detach", "-q")
+	if detached, known := ProbeGit(dir); !known || detached.Branch != "HEAD" || detached.Head != g.Head {
+		t.Fatalf("分离 HEAD 探测不符: %+v", detached)
 	}
 }

@@ -131,7 +131,6 @@ type preparedTurn struct {
 	user       llm.Message
 	history    []llm.Message
 	opts       agent.RunOpts
-	git        *envsnap.GitState
 	archiveErr error
 }
 
@@ -476,9 +475,6 @@ func (c *ChatApp) startTurn(ctx context.Context, user llm.Message, opts agent.Ru
 				if err := session.AppendEnv(snap.Message()); err != nil {
 					logx.Dev().Info("环境快照写入失败", "err", err.Error())
 				}
-				if !snap.GitUnknown {
-					prep.git = &snap.Git
-				}
 			}
 			prep.archiveErr = session.StartFirstPrompt(user.Text())
 			prep.history, prep.opts.RawOffset, prep.opts.SyntheticPrefix = session.ModelHistory()
@@ -495,9 +491,6 @@ func (c *ChatApp) onTurnPrepared(prep preparedTurn) {
 	if prep.archiveErr != nil {
 		logx.Dev().Info("会话归档创建失败", "err", prep.archiveErr.Error())
 		c.notice("本次对话只保存在内存，退出后无法恢复。")
-	}
-	if prep.git != nil {
-		c.agent.SetGitBaseline(*prep.git)
 	}
 	if prep.ctx.Err() != nil {
 		c.onEvent(agent.Event{Kind: agent.EventTurnDone, End: agent.EndCanceled, Turn: []llm.Message{prep.user}})

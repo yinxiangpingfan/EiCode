@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"eicode/internal/compact"
-	"eicode/internal/envsnap"
 	"eicode/internal/llm"
 	"eicode/internal/logx"
 	"eicode/internal/perm"
@@ -324,12 +323,8 @@ func (a *Agent) unregisterApproval(id string) {
 	a.approvalsMu.Unlock()
 }
 
-// EnableGitWatch 开启 git 变更探测(首次探测只建立基线)。
+// EnableGitWatch 开启 git 变更探测。
 func (a *Agent) EnableGitWatch() { a.git.setEnabled(true) }
-
-// SetGitBaseline 以给定状态初始化 git 基线(新会话用环境快照时的状态;
-// 缺省时首次探测建立基线,不补发)。
-func (a *Agent) SetGitBaseline(g envsnap.GitState) { a.git.setBaseline(g) }
 
 // Run 跑完整一轮:history 末条应为用户输入。
 // 事件流以携带终止原因的 TurnDone 结束并关闭;ctx 取消 = 停止派发后续工作,

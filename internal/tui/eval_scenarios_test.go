@@ -14,6 +14,7 @@ import (
 	tui "github.com/grindlemire/go-tui"
 
 	"eicode/internal/agent"
+	"eicode/internal/envsnap"
 	"eicode/internal/llm"
 	"eicode/internal/prompts"
 	"eicode/internal/store"
@@ -105,11 +106,6 @@ func TestEvalB5PlanCadenceSixTurns(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer session.Close()
-	envMsg := llm.Message{Role: llm.RoleUser, Origin: llm.OriginEnv,
-		Blocks: []llm.Block{{Kind: llm.BlockText, Text: "<env>\nWorking directory: " + cwd + "\n</env>"}}}
-	if err := session.AppendEnv(envMsg); err != nil {
-		t.Fatal(err)
-	}
 
 	p := &scriptProvider{reply: "计划如下"}
 	c := New(agent.New(p, builtinRegistry(t, cwd), nil), session, nil, 0)
@@ -169,9 +165,9 @@ func TestEvalB6GitChangeKeepsSnapshot(t *testing.T) {
 
 	p := &scriptProvider{reply: "看到变更"}
 	ag := agent.New(p, tools, nil)
-	envText := "<env>\nGit: branch main @ " + head0 + ", clean\n</env>"
+	env := envsnap.Gather(cwd).Message()
 	hist := []llm.Message{
-		{Role: llm.RoleUser, Origin: llm.OriginEnv, Blocks: []llm.Block{{Kind: llm.BlockText, Text: envText}}},
+		env,
 		{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "第一问"}}},
 	}
 	drainAgent(t, ag.Run(context.Background(), hist, agent.RunOpts{GitWatch: true, CacheKey: "k"}))
@@ -187,7 +183,7 @@ func TestEvalB6GitChangeKeepsSnapshot(t *testing.T) {
 		llm.Message{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "现在的 git 状态?"}}})
 	done := drainAgent(t, ag.Run(context.Background(), hist, agent.RunOpts{GitWatch: true, CacheKey: "k"}))
 
-	if done.History[0].Text() != envText {
+	if done.History[0].Text() != env.Text() {
 		t.Fatalf("首条 env 快照不得被改写:\n%q", done.History[0].Text())
 	}
 	last := p.requests[len(p.requests)-1]

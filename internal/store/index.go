@@ -283,10 +283,11 @@ func loadItem(a archiveCandidate) (ListItem, bool) {
 	m := a.header
 	it := ListItem{Archive: a.path, ID: m.ID, Cwd: m.Cwd, Provider: m.Provider, Model: m.Model, LastActiveAt: a.info.ModTime()}
 	it.CreatedAt, _ = time.Parse(time.RFC3339, m.StartedAt)
-	var customTitle string
+	var cachedRename string
+	var indexedSize int64
 	if side := readMeta(a.path); side != nil && side.ID == m.ID && side.Cwd == m.Cwd {
 		if side.TitleSource == TitleCustom {
-			customTitle = side.Title
+			cachedRename, indexedSize = side.Title, side.ArchiveSize
 		}
 		exact := side.ArchiveSize == a.info.Size() && side.ArchiveMtime.Equal(a.info.ModTime())
 		legacy := side.ArchiveSize == 0 && side.ArchiveMtime.IsZero()
@@ -301,23 +302,30 @@ func loadItem(a archiveCandidate) (ListItem, bool) {
 			return it, false
 		}
 	}
-	first, renamed, count, complete, empty := lightRead(a)
+	preview := lightRead(a)
+	renameAfterIndex := indexedSize > 0 && preview.renameOffset >= indexedSize
 	switch {
-	case !complete && customTitle != "":
-		// A prefix can contain an older rename than the sidecar.
-		it.Title = customTitle
-	case renamed != "":
-		it.Title = renamed
+	case preview.renamed != "" && (preview.complete || cachedRename == "" || renameAfterIndex):
+		it.Title = preview.renamed
+	case !preview.complete && cachedRename != "":
+		it.Title = cachedRename
 	case it.Title == "":
-		it.Title = titleOf(first)
+		it.Title = titleOf(preview.first)
 	}
-	it.MessageCount = max(it.MessageCount, count)
-	return it, empty
+	it.MessageCount = max(it.MessageCount, preview.count)
+	return it, preview.empty
+}
+
+type archivePreview struct {
+	first, renamed  string
+	renameOffset    int64
+	count           int
+	complete, empty bool
 }
 
 // lightRead scans committed records up to the preview limit. Only actual EOF
 // confirms the scan is complete or that an archive has no saved conversation.
-func lightRead(a archiveCandidate) (first, renamed string, count int, complete, empty bool) {
+func lightRead(a archiveCandidate) (p archivePreview) {
 	f, err := os.Open(a.path)
 	if err != nil {
 		return
@@ -325,10 +333,11 @@ func lightRead(a archiveCandidate) (first, renamed string, count int, complete, 
 	defer f.Close()
 	limit := &io.LimitedReader{R: f, N: indexPreviewLimit}
 	r := bufio.NewReaderSize(limit, archiveHeaderLimit)
-	m, _, err := readArchiveHeader(r)
+	m, headerLen, err := readArchiveHeader(r)
 	if err != nil || m != a.header {
 		return
 	}
+	offset := int64(headerLen)
 	var saved, pending bool
 	for {
 		line, err := r.ReadBytes('\n')
@@ -338,9 +347,12 @@ func lightRead(a archiveCandidate) (first, renamed string, count int, complete, 
 				var next [1]byte
 				_, err = f.Read(next[:])
 			}
-			complete = err == io.EOF
-			return first, renamed, count, complete, complete && !saved
+			p.complete = err == io.EOF
+			p.empty = p.complete && !saved
+			return
 		}
+		start := offset
+		offset += int64(len(line))
 		var head struct {
 			Type string `json:"type"`
 		}
@@ -351,13 +363,13 @@ func lightRead(a archiveCandidate) (first, renamed string, count int, complete, 
 		case "rename":
 			var rec renameJSON
 			if json.Unmarshal(line, &rec) == nil && rec.Title != "" {
-				renamed = rec.Title
+				p.renamed, p.renameOffset = rec.Title, start
 			}
 		case "first_prompt":
 			var rec firstPromptJSON
 			if !saved && json.Unmarshal(line, &rec) == nil && strings.TrimSpace(rec.User) != "" {
-				first, saved, pending = rec.User, true, true
-				count++
+				p.first, saved, pending = rec.User, true, true
+				p.count++
 			}
 		case "turn":
 			var rec turnJSON
@@ -366,21 +378,21 @@ func lightRead(a archiveCandidate) (first, renamed string, count int, complete, 
 			}
 			saved = true
 			if pending {
-				if completesIndexedPrompt(rec, first) {
-					count--
+				if completesIndexedPrompt(rec, p.first) {
+					p.count--
 				}
 				pending = false
 			}
 			if len(rec.Messages) == 0 {
-				count++
+				p.count++
 				if len(rec.Blocks) > 0 {
-					count++
+					p.count++
 				}
 			} else {
-				count += len(rec.Messages)
+				p.count += len(rec.Messages)
 			}
-			if first == "" {
-				first = turnUserText(rec)
+			if p.first == "" {
+				p.first = turnUserText(rec)
 			}
 		}
 	}

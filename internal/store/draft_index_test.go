@@ -150,18 +150,20 @@ func TestDraftIndexFallbackRenameRespectsScanCompleteness(t *testing.T) {
 	const oldTitle, newTitle = "older rename", "latest rename"
 	latest := recordLine(t, renameJSON{Type: "rename", Title: newTitle}) + "\n"
 	for _, tc := range []struct {
-		name   string
-		size   int
-		stale  bool
-		source string
-		cached string
-		want   string
+		name             string
+		size             int
+		stale            bool
+		renameAfterIndex bool
+		source           string
+		cached           string
+		want             string
 	}{
-		{"partial legacy custom", indexPreviewLimit + len(latest), false, TitleCustom, newTitle, newTitle},
-		{"partial stale custom", indexPreviewLimit + len(latest), true, TitleCustom, newTitle, newTitle},
-		{"partial legacy generated", indexPreviewLimit + len(latest), false, TitleGenerated, "generated title", oldTitle},
-		{"complete legacy custom", 0, false, TitleCustom, oldTitle, newTitle},
-		{"complete at limit", indexPreviewLimit, false, TitleCustom, oldTitle, newTitle},
+		{"partial legacy custom", indexPreviewLimit + len(latest), false, false, TitleCustom, newTitle, newTitle},
+		{"partial stale custom", indexPreviewLimit + len(latest), true, false, TitleCustom, newTitle, newTitle},
+		{"partial rename after stale custom index", indexPreviewLimit, true, true, TitleCustom, oldTitle, newTitle},
+		{"partial legacy generated", indexPreviewLimit + len(latest), false, false, TitleGenerated, "generated title", oldTitle},
+		{"complete legacy custom", 0, false, false, TitleCustom, oldTitle, newTitle},
+		{"complete at limit", indexPreviewLimit, false, false, TitleCustom, oldTitle, newTitle},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setup(t)
@@ -172,7 +174,9 @@ func TestDraftIndexFallbackRenameRespectsScanCompleteness(t *testing.T) {
 				pad := tc.size - len(archiveText(t, path)) - len(latest)
 				appendArchive(t, path, strings.Repeat(" ", pad-1)+"\n")
 			}
-			appendArchive(t, path, latest)
+			if !tc.renameAfterIndex {
+				appendArchive(t, path, latest)
+			}
 			m := SessionMeta{ID: "renamed", Cwd: cwd, Title: tc.cached, TitleSource: tc.source,
 				Summary: "cached summary", MessageCount: 1, TurnCount: 1}
 			wantSummary := m.Summary
@@ -182,8 +186,13 @@ func TestDraftIndexFallbackRenameRespectsScanCompleteness(t *testing.T) {
 					t.Fatal(err)
 				}
 				m.ArchiveSize, m.ArchiveMtime = info.Size(), info.ModTime()
-				appendArchive(t, path, "\n")
 				wantSummary = ""
+			}
+			if tc.renameAfterIndex {
+				appendArchive(t, path, latest)
+			}
+			if tc.stale {
+				appendArchive(t, path, "\n")
 			}
 			if err := writeMeta(path, m); err != nil {
 				t.Fatal(err)
