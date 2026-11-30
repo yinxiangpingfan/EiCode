@@ -8,7 +8,7 @@ parent: eicode-arch
 
 ## 职责
 
-`internal/prompts` 是内置模型文案的唯一维护入口：稳定系统提示词（按模块优先级拼接）、工具说明与参数说明、运行时补充消息文案（Plan 节奏提醒、git 变更、触顶收尾）、环境快照的 `<env>` 文本模板、工具结果中内置的错误、状态及恢复提示。文案随二进制编译，没有运行时加载或覆盖。
+`internal/prompts` 是内置模型文案的唯一维护入口：稳定系统提示词（按模块优先级拼接）、工具说明与参数说明、运行时补充消息文案（Plan 节奏提醒、git 变更、触顶收尾）、会话级上下文文案（AGENTS.md 指令块、记忆索引块）、自动记忆提取与会话摘要提示词、环境快照的 `<env>` 文本模板、工具结果中内置的错误、状态及恢复提示。文案随二进制编译，没有运行时加载或覆盖。
 
 ## 稳定系统提示词
 
@@ -20,6 +20,19 @@ parent: eicode-arch
 
 - `Reminder(text)` 统一包裹：`<system-reminder>` 标签 + 固定抬头（声明非用户输入、不直接回复）。
 - 注入时机与持久化归 `eicode-agent`；本包只维护文案：Plan 完整/精简指令（节奏见 agent SPEC）、git 变更补发文本、触顶收尾指令、上下文压缩边界提示（提醒如需文件细节请先 `read` 重新读取，勿凭摘要脑补）。
+
+## 会话级上下文（Request.Prefix）
+
+- `ContextInstructions(body)` 包裹展开后的 `AGENTS.md` 指令正文：抬头声明来源、优先级（项目级覆盖用户级；用户当前请求最高）与边界（不授予工具权限）；正文由 `eicode-instructions` 渲染，含 `<instructions_problems>`（被拒引用）与 `<instructions_truncated>`（预算截断）。
+- `ContextMemoryIndex(project, user, omitted)` 包裹两个作用域的 `MEMORY.md` 索引：抬头声明它是背景参考而非指令、不覆盖指令与用户请求、按需读取条目正文；`ContextMemoryOmitted(n)` 是索引超预算的省略提示。索引内容由 `eicode-memory` 生成。
+
+## 自动记忆提取提示词
+
+- `MemoryExtractSystem` / `MemoryExtractUser(notesList, conversation, trusted)`：一次独立、无工具的请求，模型只输出 JSON 变更数组；四类 type 独自决定作用域，`feedback` 可跨项目但须保留适用条件，未信任项目不发 project/reference 变更，没值得记的就返回 `[]`，禁止存凭证/日志/大段代码。
+
+## 会话摘要提示词
+
+- `SessionSummarySystem` / `SessionSummaryUser(text)`：为会话列表生成短标题与一段语义摘要，固定「Title: … + 空行 + 摘要」形状；`ParseSessionSummary` 容忍围栏与无前缀（首行当标题，否则全文当摘要）。只发过滤凭证后的有界正文。
 
 ## 上下文压缩提示词
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"eicode/internal/instructions"
 	"eicode/internal/llm"
@@ -13,16 +14,19 @@ import (
 	"eicode/internal/store"
 )
 
-// contextSource 实现 agent.ContextSource:每个模型请求前组装会话级前缀——
-// AGENTS.md 指令块(项目级在前、用户级在后;项目级受 /trust 门槛)与记忆索引。
-// 内容只在请求里出现,不进历史、不参与压缩;续聊读到的是磁盘最新版。
+// contextSource assembles request-only context from session snapshots.
 type contextSource struct {
-	projectKey string       // 工作树根(store.ProjectKey)
-	engine     *perm.Engine // 信任状态来源(可为 nil:视为未信任)
-	userDir    string       // 用户数据目录(~/.eicode),空 = 用户级指令不加载
+	projectKey string
+	engine     *perm.Engine
+	userDir    string
 	mem        *memory.Store
-	extractor  *memory.Extractor // 可为 nil(未启用提取)
-	trusted    func() bool       // 可覆盖的信任判定(测试用);nil 时用 engine.Trusted()
+	extractor  *memory.Extractor
+	trusted    func() bool // overrides the engine in tests
+
+	mu                        sync.Mutex
+	userRules, projectRules   *instructions.Bundle
+	userNotes, projectNotes   []memory.Note
+	userLoaded, projectLoaded bool
 }
 
 func newContextSource(projectKey string, engine *perm.Engine) *contextSource {
@@ -34,8 +38,15 @@ func newContextSource(projectKey string, engine *perm.Engine) *contextSource {
 	return c
 }
 
-// SetMemoryStore 注入记忆仓库(测试或非标准布局)。
-func (c *contextSource) SetMemoryStore(s *memory.Store) { c.mem = s }
+// NewSession refreshes both instruction sources and the enabled memory indexes.
+func (c *contextSource) NewSession() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.userRules, c.projectRules = nil, nil
+	c.userNotes, c.projectNotes = nil, nil
+	c.userLoaded, c.projectLoaded = false, false
+	c.loadSnapshot(c.isTrusted(), c.MemoryEnabled())
+}
 
 func (c *contextSource) isTrusted() bool {
 	if c.trusted != nil {
@@ -60,52 +71,71 @@ func (c *contextSource) MemorySetEnabled(on bool) error {
 	if err := c.mem.SetEnabled(on); err != nil {
 		return err
 	}
-	if !on && c.extractor != nil {
+	if c.extractor != nil {
 		c.extractor.Reset()
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.userNotes, c.projectNotes = nil, nil
+	c.userLoaded, c.projectLoaded = false, false
 	return nil
 }
 
-// MemoryClear 清空作用域;清空后提取器丢弃未处理轮次(不补采清空前的历史)。
-func (c *contextSource) MemoryClear(scope string) (string, error) {
+func (c *contextSource) memoryScopes(scope string) ([]memory.Scope, error) {
 	if c.mem == nil {
-		return "", errors.New("记忆未装配")
+		return nil, errors.New("记忆未装配")
 	}
-	var descs []string
-	clear := func(sc memory.Scope) error {
-		dir := c.mem.Dir(sc)
-		if dir == "" {
-			return nil
-		}
-		if err := c.mem.Clear(sc); err != nil {
-			return err
-		}
-		descs = append(descs, dir)
-		return nil
+	if (scope == "project" || scope == "all") && !c.isTrusted() {
+		return nil, errors.New("项目尚未信任，使用 /trust 后可清空项目记忆")
 	}
 	switch scope {
 	case "all":
-		if err := clear(memory.ScopeProject); err != nil {
-			return "", err
-		}
-		if err := clear(memory.ScopeUser); err != nil {
-			return "", err
-		}
+		return []memory.Scope{memory.ScopeProject, memory.ScopeUser}, nil
 	case "user":
-		if err := clear(memory.ScopeUser); err != nil {
-			return "", err
-		}
+		return []memory.Scope{memory.ScopeUser}, nil
 	case "project":
-		if err := clear(memory.ScopeProject); err != nil {
-			return "", err
-		}
+		return []memory.Scope{memory.ScopeProject}, nil
 	default:
-		return "", fmt.Errorf("作用域 %q 不合法", scope)
+		return nil, fmt.Errorf("作用域 %q 不合法", scope)
+	}
+}
+
+func (c *contextSource) MemoryClearTarget(scope string) (string, error) {
+	scopes, err := c.memoryScopes(scope)
+	if err != nil {
+		return "", err
+	}
+	dirs := make([]string, 0, len(scopes))
+	for _, sc := range scopes {
+		dirs = append(dirs, c.mem.Dir(sc))
+	}
+	return strings.Join(dirs, "、"), nil
+}
+
+// MemoryClear 清空目标笔记并使在途提取作废。
+func (c *contextSource) MemoryClear(scope string) (string, error) {
+	scopes, err := c.memoryScopes(scope)
+	if err != nil {
+		return "", err
 	}
 	if c.extractor != nil {
 		c.extractor.Reset()
 	}
-	return strings.Join(descs, ", "), nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var dirs []string
+	for _, sc := range scopes {
+		if err := c.mem.Clear(sc); err != nil {
+			return strings.Join(dirs, "、"), err
+		}
+		dirs = append(dirs, c.mem.Dir(sc))
+		if sc == memory.ScopeProject {
+			c.projectNotes, c.projectLoaded = nil, true
+		} else {
+			c.userNotes, c.userLoaded = nil, true
+		}
+	}
+	return strings.Join(dirs, "、"), nil
 }
 
 // MemoryReport /memory 报告:开关、两个作用域的目录、条目与路径。
@@ -140,33 +170,86 @@ func (c *contextSource) MemoryReport() string {
 	return sb.String()
 }
 
-// Context 组装请求前缀:指令块 → 记忆索引。没有内容时返回 nil。
-func (c *contextSource) Context() []llm.Message {
-	var out []llm.Message
-	b := instructions.LoadDirs(c.projectKey, c.userDir, c.isTrusted())
-	if text := prompts.ContextInstructions(b.Render()); text != "" {
-		out = append(out, llm.Message{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: text}}})
+// loadSnapshot is called with mu held. Project context can first load when trust is granted.
+func (c *contextSource) loadSnapshot(trusted, enabled bool) {
+	if c.userRules == nil {
+		c.userRules = instructions.LoadDirs("", c.userDir, false)
 	}
-	if text := c.memoryIndex(); text != "" {
-		out = append(out, llm.Message{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: text}}})
+	if trusted && c.projectRules == nil {
+		c.projectRules = instructions.LoadDirs(c.projectKey, "", true)
 	}
-	return out
+	if !enabled {
+		return
+	}
+	if !c.userLoaded {
+		c.userNotes, _ = c.mem.Notes(memory.ScopeUser)
+		c.userLoaded = true
+	}
+	if trusted && !c.projectLoaded {
+		c.projectNotes, _ = c.mem.Notes(memory.ScopeProject)
+		c.projectLoaded = true
+	}
 }
 
-// memoryIndex 两个作用域的索引(项目级需已信任),两级合计受同一预算;关闭时为空。
-func (c *contextSource) memoryIndex() string {
-	if c.mem == nil || !c.mem.Enabled() {
-		return ""
+func (c *contextSource) index(trusted bool) (project, user string, omitted int) {
+	var notes []memory.Note
+	if trusted {
+		notes = c.projectNotes
 	}
-	userNotes, _ := c.mem.Notes(memory.ScopeUser)
-	var projNotes []memory.Note
-	if c.isTrusted() {
-		projNotes, _ = c.mem.Notes(memory.ScopeProject)
+	return memory.CombinedIndex(notes, c.userNotes, memory.MaxIndexLines, memory.MaxIndexBytes)
+}
+
+// canReadMemory restricts the tool to notes advertised in the active request prefix.
+func (c *contextSource) canReadMemory(scope memory.Scope, name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	trusted := c.isTrusted()
+	if !c.MemoryEnabled() || (scope == memory.ScopeProject && !trusted) {
+		return false
 	}
-	projBody, userBody, omitted := memory.CombinedIndex(projNotes, userNotes, memory.MaxIndexLines, memory.MaxIndexBytes)
-	hint := ""
-	if omitted > 0 {
-		hint = prompts.ContextMemoryOmitted(omitted)
+	project, user, _ := c.index(trusted)
+	var notes []memory.Note
+	var lines int
+	switch scope {
+	case memory.ScopeProject:
+		notes, lines = c.projectNotes, strings.Count(project, "\n")
+	case memory.ScopeUser:
+		notes, lines = c.userNotes, strings.Count(user, "\n")
 	}
-	return prompts.ContextMemoryIndex(projBody, userBody, hint)
+	for _, n := range notes[:min(lines, len(notes))] {
+		if n.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// Context returns the instruction and memory messages in request order.
+func (c *contextSource) Context() []llm.Message {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	trusted, enabled := c.isTrusted(), c.MemoryEnabled()
+	c.loadSnapshot(trusted, enabled)
+	var out []llm.Message
+	appendText := func(text string) {
+		if text != "" {
+			out = append(out, llm.Message{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: text}}})
+		}
+	}
+	var projectRules *instructions.Bundle
+	if trusted {
+		projectRules = c.projectRules
+	}
+	appendText(prompts.ContextInstructions(instructions.Combine(projectRules, c.userRules).Render()))
+	if enabled {
+		project, user, omitted := c.index(trusted)
+		if project != "" || user != "" || omitted > 0 {
+			hint := ""
+			if omitted > 0 {
+				hint = prompts.ContextMemoryOmitted(omitted)
+			}
+			appendText(prompts.ContextMemoryIndex(project, user, hint))
+		}
+	}
+	return out
 }

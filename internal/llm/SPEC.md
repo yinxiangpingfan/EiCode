@@ -22,9 +22,10 @@ status: draft
 - `Stream` 返回的 error 仅指请求未能建立(网络/构造失败);流中错误走 Error 事件。事件发送不随 ctx 丢弃(上层必消费到关闭,终止前的部分消息与错误必须送达)。
 - **响应完整性与结束信号**：Anthropic 以 `message_stop` 确认完成，Chat Completions 接受 `[DONE]` 或非空 `finish_reason`，Responses 以 `response.completed` 确认完成。EOF 缺少对应信号时标为 `Truncated`，不把已聚合的参数当作可执行调用。完成标记不等于显式结束；显式信号取 Anthropic `message_delta.delta.stop_reason` 或 Chat Completions `finish_reason`，模型报告截断（如 `max_tokens`、`length`、`response.incomplete`）也为 `Truncated`。执行和历史保留的判定归 `eicode-agent`。
 - **System 指令**:`Request.System` 经各家原生接口传递——anthropic 顶层 `system` 字段、chat 首条 `role:"system"` 消息、responses 顶层 `instructions`;不进持久化历史。上层保证其为稳定文本(见架构「提示词分层与缓存拓扑」)。
+- **会话级前缀 `Request.Prefix`**:AGENTS.md 指令块与记忆索引等会话级上下文。三家适配器统一经 `WithPrefix(prefix, history)` 拼装——历史首条若是 `<env>`(Origin=env)则前缀紧跟其后,否则前缀在最前;入参切片不被修改。前缀消息不占原始历史下标、不参与 L1/L2 压缩、不持久化(由 `eicode-agent` 每个请求前现取)。
 - **前缀缓存**:anthropic 请求体顶层带 `cache_control:{type:"ephemeral"}`(自动模式,断点由服务端管理,不逐块打断点);openaichat 与 openairesponses 在 `Request.CacheKey` 非空时附 `prompt_cache_key`(会话 id,提高自动前缀缓存的命中路由;空则不发字段)。
 - **Usage 口径统一**:InputTokens = 计费输入总量——anthropic 为 input+cache_read+cache_creation,OpenAI 系为 prompt_tokens(已含缓存命中);CachedTokens = 缓存读命中(anthropic `cache_read_input_tokens`;chat 端 `prompt_tokens_details.cached_tokens`,DeepSeek 官方端点无此字段时取 `prompt_cache_hit_tokens`);CacheWriteTokens = anthropic `cache_creation_input_tokens`(OpenAI 系为 0)。
-- **Message.Origin**:系统注入类消息的来源标记(env/reminder),仅用于持久化与展示区分,不参与任何协议编码(对 wire 透明)。
+- **Message.Origin**:系统注入类消息的来源标记(env/reminder/context),仅用于持久化与展示区分,不参与任何协议编码(对 wire 透明)。`context` 标记 `Request.Prefix` 里的会话级上下文消息(不入历史)。
 - **工具调用在适配器内聚合**:参数 JSON 碎片(input_json_delta / delta.tool_calls / function_call_arguments.delta)按 id/index 拼接,拼完随 Done 的 Message 以 ToolUse 块交付;不新增事件种类。
 - **上下文重建按思考块三段式政策**(架构决策,源码级对齐 pi):anthropic 带签名 thinking 全量回传、无签名降级文本块、redacted_thinking 原样(Signature 载 data);openaichat 剔除思考文本,DeepSeek 端点(base_url 含 deepseek)工具轮 assistant 消息补 `reasoning_content:""`;openairesponses 剔除明文思考,thinking 块 Signature 存 encrypted reasoning item JSON,回传剥 `rs_` id、无 encrypted_content 且 summary 无文本的跳过。
 - ToolResult 以 user 消息块表示;openaichat 转为 role:"tool" 消息(紧跟 assistant tool_calls),openairesponses 转 function_call_output item。

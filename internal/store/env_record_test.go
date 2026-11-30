@@ -55,3 +55,33 @@ func TestEnvRecordRoundtrip(t *testing.T) {
 		t.Fatalf("真实用户输入应无 Origin: %+v", s2.History[1])
 	}
 }
+
+func TestRecoveredEnvironmentSnapshotIsNotDuplicatedAtStartup(t *testing.T) {
+	setup(t)
+	cwd := t.TempDir()
+	p := writeArchive(t, archiveDir(t, cwd), cwd, "empty-prefix", turnLine(t, toolCall("dangling")))
+	s := openFixture(t, cwd, "")
+	assertModelTexts(t, s)
+	env := userText("recovered env")
+	env.Origin = llm.OriginEnv
+	if err := s.AppendEnv(env); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AppendTurn(Turn{User: "resumed"}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = openFixture(t, cwd, "")
+	// The startup check sees the first raw message, which is still quarantined.
+	if s.History[0].Origin == llm.OriginEnv {
+		t.Fatal("recovery replaced a raw transcript message")
+	}
+	before := archiveText(t, p)
+	if err := s.AppendEnv(env); err != nil {
+		t.Fatal(err)
+	}
+	assertModelTexts(t, s, "recovered env", "resumed")
+	if archiveText(t, p) != before {
+		t.Fatal("startup appended an extra snapshot")
+	}
+}

@@ -168,6 +168,19 @@ func TestBudgetTruncatesUserBeforeProject(t *testing.T) {
 	}
 }
 
+func TestInstructionEntryCannotEscapeRoot(t *testing.T) {
+	proj, outside := t.TempDir(), t.TempDir()
+	target := filepath.Join(outside, "outside.md")
+	writeFile(t, target, "outside-fixture")
+	if err := os.Symlink(target, filepath.Join(proj, FileName)); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	bundle := LoadDirs(proj, "", true)
+	if strings.Contains(bundle.Render(), "outside-fixture") || len(bundle.Problems) == 0 {
+		t.Fatal("escaped entry should be ignored and reported")
+	}
+}
+
 func TestEmptyWhenNoFiles(t *testing.T) {
 	b := LoadDirs(t.TempDir(), t.TempDir(), true)
 	if !b.IsEmpty() || b.Render() != "" || b.HasProjectFile() {

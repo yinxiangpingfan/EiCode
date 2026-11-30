@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -36,7 +37,8 @@ func (f *fakeProv) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		close(ch)
 		return ch, nil
 	}
-	ch <- llm.Event{Kind: llm.EventTextDelta, Text: reply}
+	m := llm.Message{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText, Text: reply}}}
+	ch <- llm.Event{Kind: llm.EventDone, Message: &m}
 	close(ch)
 	return ch, nil
 }
@@ -161,30 +163,49 @@ func TestExtractorUntrustedDropsProjectChanges(t *testing.T) {
 	}
 }
 
-// 清空发生在提取期间:版本不一致,结果作废(ErrStale),不覆盖用户的清空。
-func TestExtractorStaleAfterClear(t *testing.T) {
-	s := New(t.TempDir(), t.TempDir())
-	p := &fakeProv{reply: `[{"op":"add","type":"user","name":"x","description":"d","body":"b"}]`}
-	e := NewExtractor(s, p, "m", nil)
-	done := make(chan struct{})
-	var gotErr error
-	e.onDone = func(applied int, err error) {
-		gotErr = err
-		close(done)
-	}
-	// 在 extract 取版本之后、提交之前清空:用 onDone 前的钩子难插入,改为在 Stream 中清空。
-	p.streamHook = func() { _ = s.Clear(ScopeUser) }
-	e.Start()
-	defer e.Stop()
-	for i := 0; i < 5; i++ {
-		e.ObserveTurn(turn(i, "u", "a"))
-	}
-	waitDone(t, done)
-	if !errors.Is(gotErr, ErrStale) {
-		t.Fatalf("清空后应返回 ErrStale, got %v", gotErr)
-	}
-	if _, err := s.ReadByName(ScopeUser, "x"); err == nil {
-		t.Fatal("过期结果不应落盘")
+func TestExtractorStaleAfterResetByOtherStore(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reset func(*Store) error
+	}{
+		{"clear-user", func(s *Store) error { return s.Clear(ScopeUser) }},
+		{"clear-project", func(s *Store) error { return s.Clear(ScopeProject) }},
+		{"disable-enable", func(s *Store) error {
+			if err := s.SetEnabled(false); err != nil {
+				return err
+			}
+			return s.SetEnabled(true)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStore(t)
+			p := &fakeProv{reply: `[{"op":"add","type":"user","name":"x","description":"d","body":"b"}]`}
+			e := NewExtractor(s, p, "m", nil)
+			e.SetTrusted(true)
+			var resetErr error
+			p.streamHook = func() { resetErr = tc.reset(New(s.userDir, s.projDir)) }
+			done := make(chan error, 1)
+			e.onDone = func(_ int, err error) { done <- err }
+			for i := 0; i < Trigger; i++ {
+				e.ObserveTurn(turn(i, "old", "old answer"))
+			}
+			e.Drain()
+			waitDone(t, e.stopped)
+			if resetErr != nil {
+				t.Fatalf("reset while provider was running: %v", resetErr)
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrStale) {
+					t.Fatalf("extraction returned %v", err)
+				}
+			default:
+				t.Fatal("extraction did not complete")
+			}
+			if _, err := s.ReadByName(ScopeUser, "x"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("stale proposal wrote a note: %v", err)
+			}
+		})
 	}
 }
 
@@ -236,6 +257,144 @@ func TestExtractorFailureKeepsNotes(t *testing.T) {
 	e.mu.Unlock()
 	if n != 5 {
 		t.Fatalf("失败后轮次应保留待下次, got %d", n)
+	}
+}
+
+func TestExtractorIdleDrainReturnsImmediately(t *testing.T) {
+	e := NewExtractor(newStore(t), &fakeProv{}, "m", nil)
+	start := time.Now()
+	e.Drain()
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("idle drain took %s", elapsed)
+	}
+	waitDone(t, e.stopped)
+}
+
+func TestExtractorDrainProcessesPartialBatch(t *testing.T) {
+	s := newStore(t)
+	p := &fakeProv{reply: `[{"op":"add","type":"user","name":"saved-on-exit","description":"d","body":"b"}]`}
+	e := NewExtractor(s, p, "m", nil)
+	e.ObserveTurn(turn(1, "u", "a"))
+	e.Drain()
+	if p.count() != 1 {
+		t.Fatalf("wanted one final extraction, got %d", p.count())
+	}
+	if _, err := s.ReadByName(ScopeUser, "saved-on-exit"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type slowProvider struct {
+	started chan context.Context
+	release chan struct{}
+}
+
+func (*slowProvider) Name() string { return "slow" }
+
+func (p *slowProvider) Stream(ctx context.Context, _ llm.Request) (<-chan llm.Event, error) {
+	p.started <- ctx
+	<-p.release
+	m := llm.Message{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText,
+		Text: `[{"op":"add","type":"user","name":"late","description":"d","body":"b"}]`}}}
+	out := make(chan llm.Event, 1)
+	out <- llm.Event{Kind: llm.EventDone, Message: &m}
+	close(out)
+	return out, nil
+}
+
+func TestExtractorDrainCancelsLateResponse(t *testing.T) {
+	s := newStore(t)
+	p := &slowProvider{started: make(chan context.Context, 1), release: make(chan struct{})}
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(p.release) }) }
+	t.Cleanup(unblock)
+	e := NewExtractor(s, p, "m", nil)
+	defer e.Stop()
+	e.Start()
+	for i := 0; i < Trigger; i++ {
+		e.ObserveTurn(turn(i, "u", "a"))
+	}
+	var ctx context.Context
+	select {
+	case ctx = <-p.started:
+	case <-time.After(time.Second):
+		t.Fatal("provider never started")
+	}
+	drained := make(chan struct{})
+	go func() {
+		e.drain(25 * time.Millisecond)
+		close(drained)
+	}()
+	waitDone(t, drained)
+	if ctx.Err() == nil {
+		t.Fatal("drain did not cancel the provider")
+	}
+	unblock()
+	waitDone(t, e.stopped)
+	if _, err := s.ReadByName(ScopeUser, "late"); err == nil {
+		t.Fatal("late result wrote a note")
+	}
+}
+
+func TestExtractorDrainCancelsProcessLockWait(t *testing.T) {
+	s := newStore(t)
+	p := &slowProvider{started: make(chan context.Context, 1), release: make(chan struct{})}
+	e := NewExtractor(s, p, "m", nil)
+	defer e.Stop()
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(p.release) }) }
+	t.Cleanup(unblock)
+	e.Start()
+	for i := 0; i < Trigger; i++ {
+		e.ObserveTurn(turn(i, "u", "a"))
+	}
+	select {
+	case <-p.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("provider never started")
+	}
+	peer := startMemoryPeer(t, s, ScopeUser, "hold", "", "")
+	if got := peer.read(t); got != "ready" {
+		t.Fatal(got)
+	}
+	unblock()
+	e.drain(40 * time.Millisecond)
+	select {
+	case <-e.stopped:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("exit did not cancel the contested commit")
+	}
+	if _, err := s.ReadByName(ScopeUser, "late"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("late result wrote a note: %v", err)
+	}
+}
+
+func TestExtractorDiscardsQueuedTurnsAfterExternalReset(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reset func(*Store) error
+	}{
+		{"clear", func(s *Store) error { return s.Clear(ScopeUser) }},
+		{"disable-enable", func(s *Store) error {
+			if err := s.SetEnabled(false); err != nil {
+				return err
+			}
+			return s.SetEnabled(true)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStore(t)
+			p := &fakeProv{reply: `[]`}
+			e := NewExtractor(s, p, "m", nil)
+			e.ObserveTurn(turn(0, "old", "old answer"))
+			if err := tc.reset(New(s.userDir, s.projDir)); err != nil {
+				t.Fatal(err)
+			}
+			e.Drain()
+			if p.count() != 0 {
+				t.Fatal("a pre-reset turn was submitted to the model")
+			}
+		})
 	}
 }
 

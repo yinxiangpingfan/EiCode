@@ -1,0 +1,320 @@
+// index.go 会话索引:每个会话一个小型 meta sidecar(JSON),供列表展示不必扫描 JSONL 正文。
+// meta 是派生数据,可随时从 JSONL 重建;缺失或过期时按需补建,列表先用本地回退信息。
+// 后台语义摘要由上层(cmd)生成后经 UpdateSummary 写入;本地标题取首条用户消息。
+package store
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"eicode/internal/filelock"
+)
+
+const (
+	metaName     = ".meta.json"
+	metaLockName = ".meta.lock"
+	metaLockWait = time.Second
+)
+
+// TitleSource 标题来源。
+const (
+	TitleFirstInput = "first_input" // 本地:首条用户消息
+	TitleGenerated  = "generated"   // 后台模型生成
+	TitleCustom     = "custom"      // 用户 /rename
+)
+
+// SessionMeta sidecar 内容。
+type SessionMeta struct {
+	ID           string    `json:"id"`
+	Title        string    `json:"title"`
+	TitleSource  string    `json:"title_source"`
+	Summary      string    `json:"summary,omitempty"`
+	MessageCount int       `json:"message_count"`
+	CreatedAt    time.Time `json:"created_at"`
+	LastActiveAt time.Time `json:"last_active_at"`
+	Archive      string    `json:"archive"` // JSONL 绝对路径
+	Cwd          string    `json:"cwd,omitempty"`
+	Provider     string    `json:"provider,omitempty"`
+	Model        string    `json:"model,omitempty"`
+	// SummaryTurns counts the archived turn records when the request began.
+	SummaryTurns int `json:"summary_turns,omitempty"`
+}
+
+// ListItem 列表展示用的一行。
+type ListItem struct {
+	ID           string
+	Title        string
+	Summary      string
+	MessageCount int
+	LastActiveAt time.Time
+	CreatedAt    time.Time
+	Archive      string
+	Cwd          string
+	Provider     string
+	Model        string
+	HasMeta      bool // false = 从 JSONL 回退读取
+}
+
+// metaPath 会话 JSONL 对应的 sidecar 路径。
+func metaPath(archive string) string {
+	return strings.TrimSuffix(archive, ".jsonl") + metaName
+}
+
+// writeMeta 原子写 sidecar。
+func writeMeta(archive string, m SessionMeta) error {
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(metaPath(archive), raw, 0o600)
+}
+
+// readMeta 读 sidecar;不存在或损坏返回 nil。
+func readMeta(archive string) *SessionMeta {
+	raw, err := os.ReadFile(metaPath(archive))
+	if err != nil {
+		return nil
+	}
+	var m SessionMeta
+	if json.Unmarshal(raw, &m) != nil || m.ID == "" {
+		return nil
+	}
+	return &m
+}
+
+// atomicWriteFile 先写临时文件再 rename。
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, perm); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+func withMetaLock(archive string, update func(*os.Root) error) error {
+	dir, err := os.OpenRoot(filepath.Dir(archive))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), metaLockWait)
+	defer cancel()
+	lock, err := filelock.Open(ctx, dir, metaLockName)
+	if err != nil {
+		return fmt.Errorf("获取会话元数据锁: %w", err)
+	}
+	defer lock.Close()
+	return update(dir)
+}
+
+// writeMetaLocked is called with the session mutex and archive writer lock held.
+func (s *Session) writeMetaLocked() error {
+	return withMetaLock(s.path, func(_ *os.Root) error {
+		m := readMeta(s.path)
+		if m == nil || m.ID != s.ID || m.Cwd != s.archiveCwd {
+			m = &SessionMeta{ID: s.ID, CreatedAt: s.StartedAt, TitleSource: TitleFirstInput}
+		}
+		m.ID, m.Archive, m.Cwd, m.Provider, m.Model = s.ID, s.path, s.archiveCwd, s.Provider, s.Model
+		m.MessageCount = len(s.History)
+		m.LastActiveAt = time.Now()
+		if s.customTitle != "" {
+			m.Title, m.TitleSource = s.customTitle, TitleCustom
+		} else if m.TitleSource != TitleCustom && m.TitleSource != TitleGenerated {
+			if t := s.firstUserText(); t != "" {
+				m.Title, m.TitleSource = titleOf(t), TitleFirstInput
+			}
+		}
+		return writeMeta(s.path, *m)
+	})
+}
+
+// firstUserText 首条真实用户输入(跳过 env/reminder/context)。
+func (s *Session) firstUserText() string {
+	for _, msg := range s.History {
+		if msg.Role == "user" && msg.Origin == "" {
+			return msg.Text()
+		}
+	}
+	return ""
+}
+
+// titleOf 取首行、压缩空白、截到 60 个 rune。
+func titleOf(t string) string {
+	t = strings.TrimSpace(t)
+	if i := strings.IndexByte(t, '\n'); i >= 0 {
+		t = t[:i]
+	}
+	t = strings.Join(strings.Fields(t), " ")
+	r := []rune(t)
+	if len(r) > 60 {
+		t = string(r[:60]) + "…"
+	}
+	return t
+}
+
+// UpdateSummary merges a background result into the current sidecar.
+func UpdateSummary(archive, title, summary string, turns int) error {
+	original, err := os.Lstat(archive)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !original.Mode().IsRegular() {
+		return nil
+	}
+	return withMetaLock(archive, func(dir *os.Root) error {
+		current, err := dir.Lstat(filepath.Base(archive))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(original, current) {
+			return nil
+		}
+		m := readMeta(archive)
+		if m == nil || turns <= m.SummaryTurns {
+			return nil
+		}
+		if m.TitleSource != TitleCustom && title != "" {
+			m.Title, m.TitleSource = title, TitleGenerated
+		}
+		m.Summary, m.SummaryTurns = summary, turns
+		return writeMeta(archive, *m)
+	})
+}
+
+// Rename 追加一条可回放的 rename 记录并更新 sidecar;重建 meta 时不丢。
+func (s *Session) Rename(title string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return nil
+	}
+	s.customTitle = title
+	if s.file == nil {
+		return s.writeErr
+	}
+	line, err := json.Marshal(renameJSON{Type: "rename", TS: time.Now().Format(time.RFC3339), Title: title})
+	if err != nil {
+		return err
+	}
+	if err := s.appendRecords(append(append(s.beginAppend(), line...), '\n')); err != nil {
+		return err
+	}
+	return s.writeMetaLocked()
+}
+
+type renameJSON struct {
+	Type  string `json:"type"`
+	TS    string `json:"ts"`
+	Title string `json:"title"`
+}
+
+// List returns the project's verified archives in descending activity order.
+// A healthy index supplies the presentation fields without reading turn records.
+func List(cwd string) ([]ListItem, error) {
+	root, err := Root()
+	if err != nil {
+		return nil, err
+	}
+	candidates, err := archives(root, cwd)
+	if err != nil {
+		return nil, err
+	}
+	var items []ListItem
+	for _, a := range candidates {
+		items = append(items, loadItem(a))
+	}
+	sort.SliceStable(items, func(i, j int) bool { return items[i].LastActiveAt.After(items[j].LastActiveAt) })
+	return items, nil
+}
+
+func loadItem(a archiveCandidate) ListItem {
+	m := a.header
+	it := ListItem{Archive: a.path, ID: m.ID, Cwd: m.Cwd, Provider: m.Provider, Model: m.Model, LastActiveAt: a.info.ModTime()}
+	it.CreatedAt, _ = time.Parse(time.RFC3339, m.StartedAt)
+	if side := readMeta(a.path); side != nil && side.ID == m.ID && side.Cwd == m.Cwd {
+		it.Title, it.Summary, it.MessageCount, it.HasMeta = side.Title, side.Summary, side.MessageCount, true
+		if side.LastActiveAt.After(it.LastActiveAt) {
+			it.LastActiveAt = side.LastActiveAt
+		}
+		if it.Title != "" {
+			return it
+		}
+	}
+	first, count := lightRead(a)
+	it.Title, it.MessageCount = titleOf(first), max(it.MessageCount, count)
+	return it
+}
+
+// lightRead is a bounded fallback for the first real user text. Identity comes
+// from the header, and no unterminated record can supply list text.
+func lightRead(a archiveCandidate) (first string, count int) {
+	f, err := os.Open(a.path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	r := bufio.NewReaderSize(io.LimitReader(f, 256<<10), archiveHeaderLimit)
+	m, _, err := readArchiveHeader(r)
+	if err != nil || m != a.header {
+		return
+	}
+	for {
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var tj turnJSON
+		if json.Unmarshal(line, &tj) != nil || tj.Type != "turn" {
+			continue
+		}
+		if len(tj.Messages) == 0 {
+			count++
+			if len(tj.Blocks) > 0 {
+				count++
+			}
+			if tj.User != "" {
+				return tj.User, count
+			}
+			continue
+		}
+		count += len(tj.Messages)
+		for _, mj := range tj.Messages {
+			if mj.Role == "user" && mj.Origin == "" {
+				for _, b := range mj.Blocks {
+					if b.Kind == "text" && b.Text != "" {
+						return b.Text, count
+					}
+				}
+			}
+		}
+	}
+}

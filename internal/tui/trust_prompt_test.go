@@ -15,6 +15,7 @@ type fakeContext struct {
 	toggles    []bool
 }
 
+func (f *fakeContext) NewSession()                  {}
 func (f *fakeContext) HasProjectInstructions() bool { return f.hasProject }
 func (f *fakeContext) MemoryEnabled() bool          { return f.enabled }
 func (f *fakeContext) MemoryReport() string         { return "report" }
@@ -23,6 +24,7 @@ func (f *fakeContext) MemorySetEnabled(on bool) error {
 	f.enabled = on
 	return nil
 }
+func (f *fakeContext) MemoryClearTarget(scope string) (string, error) { return scope + "/memory", nil }
 func (f *fakeContext) MemoryClear(scope string) (string, error) {
 	f.cleared = append(f.cleared, scope)
 	return scope + " cleared", nil

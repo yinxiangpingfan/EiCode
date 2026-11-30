@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -142,8 +143,26 @@ const none = await describeTool("mcp__nope");
 return { ns, t, s, none: none === undefined, all: ALL_TOOLS.length, names: ALL_TOOLS.map(x => x.name) };
 `, &fakeCaller{})
 	out := res.Text
+	_, result, ok := strings.Cut(out, "\nOutput:\n")
+	if res.IsError || !ok {
+		t.Fatalf("发现脚本应返回结果:\n%s", out)
+	}
+	var discovery struct {
+		Namespace struct{ Tools []string } `json:"ns"`
+		Names     []string                 `json:"names"`
+	}
+	if err := json.Unmarshal([]byte(result), &discovery); err != nil {
+		t.Fatalf("发现结果不可解析: %v\n%s", err, out)
+	}
+	wantNames := []string{"mcp__coffee__menu", "mcp__coffee__order_coffee"}
+	for _, names := range [][]string{discovery.Namespace.Tools, discovery.Names} {
+		slices.Sort(names)
+		if !slices.Equal(names, wantNames) {
+			t.Fatalf("工具列表 %v，期望 %v", names, wantNames)
+		}
+	}
 	for _, want := range []string{
-		`"name": "mcp__coffee"`, `"tools": [`, `"mcp__coffee__menu",`, `"mcp__coffee__order_coffee"`,
+		`"name": "mcp__coffee"`,
 		`"instructions": "Order coffee.\nOpen 9-5."`, `"description": "楼下咖啡店"`,
 		`"signature": "declare function mcp__coffee__menu(args: Record<string, unknown>): Promise<string>"`,
 		`"name": "mcp__coffee__menu"`, `"description": "List drinks with prices"`,

@@ -79,7 +79,7 @@ func main() {
 	// 未信任时留待 /trust 后再加载。
 	mcpSpecs := mcp.SpecsFromConfig(cfg)
 	if projectTrusted(engine) {
-		if pm, err := config.LoadMCPServers(projectMCPPath(cwd)); err != nil {
+		if pm, err := config.LoadMCPServers(projectMCPPath(projectKey)); err != nil {
 			fmt.Fprintf(os.Stderr, "警告: %v(已忽略项目级 MCP 声明)\n", err)
 		} else if pm != nil {
 			mcpSpecs = mcp.SpecsOf(config.MergeMCP(&cfg.MCP, pm))
@@ -110,7 +110,7 @@ func main() {
 	// 自动记忆:按需读取工具(只读、Plan 可用)+ 后台提取器(每 5 轮一次,退出最多等 3 秒)。
 	// 项目级记忆只在项目已信任时读写;未信任时不提取也不注入仓库里的记忆。
 	if ctxSrc.mem != nil {
-		if err := tools.Register(memory.NewTool(ctxSrc.mem, ctxSrc.mem.Enabled)); err != nil {
+		if err := tools.Register(memory.NewTool(ctxSrc.mem, ctxSrc.canReadMemory)); err != nil {
 			die(err)
 		}
 		ctxSrc.extractor = memory.NewExtractor(ctxSrc.mem, provider, cfg.Model, nil)
@@ -125,8 +125,10 @@ func main() {
 	})
 	session, err := store.Open(cwd, provider.Name(), cfg.Model)
 	if err != nil {
-		// 降级为内存会话,提示一次
 		fmt.Fprintf(os.Stderr, "警告: %v\n", err)
+	}
+	if session == nil {
+		die(err)
 	}
 	defer session.Close()
 	// 环境快照:历史为空(新会话)或旧格式会话缺快照时,生成并持久化为首条消息;
@@ -140,7 +142,7 @@ func main() {
 	}
 
 	app := tui.New(ag, session, engine, cfg.MaxModelCalls)
-	app.SetMCP(mcpAdapter{m: mcpMgr, project: projectMCPPath(cwd), engine: engine})
+	app.SetMCP(mcpAdapter{m: mcpMgr, project: projectMCPPath(projectKey), engine: engine})
 	// 未信任但工作树根有 AGENTS.md:启动时提示一次;项目级 MCP 声明的路径也按工作树根。
 	app.SetContext(ctxSrc)
 	app.SetTrustHook(func(trusted bool) {
@@ -148,6 +150,10 @@ func main() {
 			ctxSrc.extractor.SetTrusted(trusted)
 		}
 	})
+	// 会话列表/恢复与后台语义摘要(可经 session_summary.enabled 关闭;与自动记忆无关)。
+	app.SetSessions(sessionController{cwd: cwd, provider: provider.Name(), model: cfg.Model})
+	sum := newSummarizer(provider, cfg.Model, func() bool { return cfg.SessionSummary.IsEnabled() })
+	app.SetSummaryHook(sum.Kick)
 	if ctxSrc.extractor != nil {
 		app.SetTurnObserver(func(sessionID string, seq int, user, assistant string) {
 			ctxSrc.extractor.ObserveTurn(memory.Turn{ID: sessionID + "-" + strconv.Itoa(seq), UserText: user, AssistantText: assistant})

@@ -82,7 +82,7 @@ var fileTools = map[string]bool{
 
 // readOnlyTools 只读内置工具(不改变任何状态);MCP 工具的只读性来自服务端标注,见 ToolMeta。
 var readOnlyTools = map[string]bool{
-	"read": true, "glob": true, "grep": true,
+	"read": true, "glob": true, "grep": true, "memory": true,
 }
 
 // channelTools 通道工具:自身不产生副作用,实际动作在其内部调用处逐次判定;

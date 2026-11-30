@@ -5,6 +5,7 @@ package instructions
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -102,11 +103,28 @@ func HasProjectFile(dir string) bool {
 	return dir != "" && regularFile(filepath.Join(dir, FileName))
 }
 
-// LoadDirs 与 Load 相同,但显式给出两个入口目录(测试或非标准布局)。
+// LoadDirs 加载指定目录的指令，项目级受信任门槛限制。
 func LoadDirs(projectDir, userDir string, trusted bool) *Bundle {
 	b := &Bundle{}
 	b.loadProject(projectDir, trusted)
 	b.loadUserFrom(userDir)
+	b.enforceBudget()
+	return b
+}
+
+// Combine 合并独立加载的快照，按项目级优先应用总预算。
+func Combine(project, user *Bundle) *Bundle {
+	b := &Bundle{}
+	if project != nil {
+		b.Project, b.projectFileExists = project.Project, project.projectFileExists
+		b.Problems = append(b.Problems, project.Problems...)
+		b.Truncated = project.Truncated
+	}
+	if user != nil {
+		b.User = user.User
+		b.Problems = append(b.Problems, user.Problems...)
+		b.Truncated = b.Truncated || user.Truncated
+	}
 	b.enforceBudget()
 	return b
 }
@@ -139,27 +157,47 @@ func (b *Bundle) loadUserFrom(dir string) {
 
 // expand 读取入口并展开 @include;base 是允许引用的范围(项目级=工作树根,用户级=用户数据目录)。
 func (b *Bundle) expand(entry string, project bool, base string) *Source {
-	// base 与被引用文件都要解析符号链接后再比较,否则 /var → /private/var 这类系统链接会造成误判。
-	if rb, err := realpath(base); err == nil {
-		base = rb
+	resolvedBase, err := realpath(base)
+	if err != nil {
+		b.problem(entry, 0, "", "无法定位指令目录")
+		return nil
 	}
-	entry = resolveBest(entry)
-	s := &Source{Path: entry, Project: project}
-	seen := map[string]bool{}
-	b.walk(entry, base, 0, s, seen)
+	resolvedEntry, err := realpath(entry)
+	if err != nil || !withinBase(resolvedEntry, resolvedBase) {
+		b.problem(entry, 0, "", "指令文件不在允许目录内")
+		return nil
+	}
+	root, err := os.OpenRoot(resolvedBase)
+	if err != nil {
+		b.problem(entry, 0, "", "无法打开指令目录")
+		return nil
+	}
+	defer root.Close()
+	s := &Source{Path: resolvedEntry, Project: project}
+	b.walk(root, resolvedEntry, 0, s, map[string]bool{})
 	return s
 }
 
 // walk 递归展开一个文件;depth 为已发生的跳转次数。
-func (b *Bundle) walk(path, base string, depth int, s *Source, seen map[string]bool) {
+func (b *Bundle) walk(root *os.Root, path string, depth int, s *Source, seen map[string]bool) {
 	if seen[path] {
-		return // 循环引用:静默跳过
+		return
 	}
 	seen[path] = true
-	raw, err := os.ReadFile(path)
+	rel, err := filepath.Rel(root.Name(), path)
+	if err != nil {
+		b.problem(path, 0, "", "指令路径无效")
+		return
+	}
+	raw, err := readInstruction(root, rel)
 	if err != nil {
 		b.problem(path, 0, "", "读取失败: "+err.Error())
 		return
+	}
+	if len(raw) > MaxBytes {
+		b.Truncated = true
+		end := strings.LastIndexByte(string(raw[:MaxBytes]), '\n')
+		raw = raw[:end+1]
 	}
 	lines := strings.Split(strings.TrimSuffix(decodeText(raw), "\n"), "\n")
 	for i, line := range lines {
@@ -169,7 +207,7 @@ func (b *Bundle) walk(path, base string, depth int, s *Source, seen map[string]b
 			continue
 		}
 		ref := m[1]
-		target, reason := resolveInclude(path, base, ref)
+		target, reason := resolveInclude(path, root.Name(), ref)
 		if reason != "" {
 			b.problem(path, i+1, ref, reason)
 			continue
@@ -178,8 +216,24 @@ func (b *Bundle) walk(path, base string, depth int, s *Source, seen map[string]b
 			b.problem(path, i+1, ref, fmt.Sprintf("嵌套超过 %d 层", MaxIncludeDepth))
 			continue
 		}
-		b.walk(target, base, depth+1, s, seen)
+		b.walk(root, target, depth+1, s, seen)
 	}
+}
+
+func readInstruction(root *os.Root, rel string) ([]byte, error) {
+	info, err := root.Stat(rel)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("不是普通文件")
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, MaxBytes+1))
 }
 
 func (b *Bundle) problem(path string, n int, ref, reason string) {
@@ -218,25 +272,13 @@ func resolveInclude(current, base, ref string) (target, reason string) {
 }
 
 func withinBase(path, base string) bool {
-	c := filepath.Clean(path)
-	bc := filepath.Clean(base)
-	if c == bc {
-		return true
-	}
-	return strings.HasPrefix(c, bc+string(os.PathSeparator))
+	rel, err := filepath.Rel(base, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
 // realpath 解析符号链接(含中间目录);文件须存在。
 func realpath(path string) (string, error) {
 	return filepath.EvalSymlinks(path)
-}
-
-// resolveBest 尽力解析符号链接,失败时原样返回。
-func resolveBest(path string) string {
-	if r, err := realpath(path); err == nil {
-		return r
-	}
-	return path
 }
 
 func regularFile(path string) bool {
@@ -247,15 +289,6 @@ func regularFile(path string) bool {
 func decodeText(raw []byte) string {
 	// 去掉 UTF-8 BOM。
 	return strings.TrimPrefix(string(raw), "\uFEFF")
-}
-
-// userDirOrEmpty 用户数据目录 ~/.eicode;不可确定时返回空串(跳过用户级)。
-func userDirOrEmpty() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(home, ".eicode")
 }
 
 // enforceBudget 两级合计超过 MaxBytes 时截断用户级内容(项目级优先保留);

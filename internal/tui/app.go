@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -102,8 +103,13 @@ type ChatApp struct {
 	pendingMemory bool                                                        // /memory 报告后等待单键操作(on/off/clear/取消)
 	confirmClear  string                                                      // 清空的二次确认作用域(空 = 未在确认)
 	turnObserver  func(sessionID string, turnSeq int, user, assistant string) // 自动记忆观察者
-	turnSeq       int                                                         // 本会话已观察的轮次序号(记忆去重用)
+	turnSeq       int                                                         // 轮次序号在进程内递增，切换会话不会重用
 	trustHook     func(trusted bool)                                          // /trust 后的通知
+	sessions      SessionController                                           // 可为 nil:未装配
+	summaryHook   func(archive string, turns int, firstUser, recent string)   // 后台摘要触发器(可为 nil)
+	timeGapNoted  bool                                                        // 本次打开已提示过时间跨度
+	summaryTurns  int                                                         // 本会话已完成轮次数(摘要节奏用)
+	firstUser     string                                                      // 首条用户文本(摘要用)
 }
 
 // loginResult 一次 /mcp login 的结局(经 loginDone 交回界面线程)。
@@ -115,6 +121,7 @@ type loginResult struct {
 // ContextController 会话级上下文来源(AGENTS.md 指令、记忆索引)的 TUI 侧视图;
 // 由 cmd 用 contextSource 适配,TUI 不依赖 instructions/memory 包。
 type ContextController interface {
+	NewSession()
 	// HasProjectInstructions 工作树根存在 AGENTS.md(不论是否信任)。
 	HasProjectInstructions() bool
 	// MemoryEnabled 自动记忆是否开启。
@@ -123,12 +130,19 @@ type ContextController interface {
 	MemoryReport() string
 	// MemorySetEnabled 开关自动记忆(关闭立即停止提取与注入)。
 	MemorySetEnabled(on bool) error
-	// MemoryClear 清空指定作用域(all/user/project),返回描述。
+	// MemoryClearTarget 校验作用域并返回确认时显示的目录。
+	MemoryClearTarget(scope string) (string, error)
+	// MemoryClear 清空已确认的作用域。
 	MemoryClear(scope string) (string, error)
 }
 
-// SetContext 注入会话级上下文来源。
-func (c *ChatApp) SetContext(src ContextController) { c.ctx = src }
+// SetContext 注入会话级上下文来源并加载启动时的快照。
+func (c *ChatApp) SetContext(src ContextController) {
+	c.ctx = src
+	if src != nil {
+		src.NewSession()
+	}
+}
 
 func New(a *agent.Agent, session *store.Session, engine *perm.Engine, maxModelCalls int) *ChatApp {
 	if maxModelCalls <= 0 {
@@ -250,6 +264,10 @@ func (c *ChatApp) LoadHistory() {
 	for _, t := range pending {
 		t.Interrupted = true
 	}
+	if ok, why := c.session.Recovered(); ok {
+		c.notice("会话容错恢复:" + why)
+	}
+	c.maybeTimeGapNotice()
 	if n := len(c.chat.entries); n > 0 {
 		c.setStatus(fmt.Sprintf("已恢复会话,共 %d 条", n))
 	}
@@ -362,6 +380,9 @@ func (c *ChatApp) handleSubmit(text string) {
 	history = append(history, user)
 	ctx, cancel := context.WithCancel(context.Background())
 	c.user, c.cancel, c.canceling = text, cancel, false
+	if c.firstUser == "" {
+		c.firstUser = text
+	}
 	mode := c.mode
 	if mode == perm.ModePlan {
 		c.planTurns++
@@ -440,13 +461,7 @@ func (c *ChatApp) command(cmd string) {
 			logx.Dev().Info("环境快照写入失败", "err", err.Error())
 		}
 		c.chat = transcript{follow: true}
-		c.totals = llm.Usage{}
-		c.mode = c.defaultMode()
-		c.planTurns = 0
-		c.turnSeq = 0
-		if c.agent != nil {
-			c.agent.NewSession() // 系统提示词里的 server 段按当前状态重新生成
-		}
+		c.resetSessionState()
 		c.setStatus("已开启新会话")
 	case "/plan":
 		c.mode = perm.ModePlan
@@ -468,6 +483,10 @@ func (c *ChatApp) command(cmd string) {
 	default:
 		fields := strings.Fields(cmd)
 		switch fields[0] {
+		case "/resume":
+			c.resumeCommand(strings.TrimSpace(strings.TrimPrefix(cmd, "/resume")))
+		case "/rename":
+			c.renameCommand(strings.TrimSpace(strings.TrimPrefix(cmd, "/rename")))
 		case "/mode":
 			if len(fields) == 2 {
 				if m, ok := perm.ParseMode(fields[1]); ok {
@@ -493,7 +512,7 @@ func (c *ChatApp) command(cmd string) {
 				c.setStatus("用法: /mcp 查看;或 /mcp login|logout <server>")
 			}
 		default:
-			c.setStatus(fmt.Sprintf("未知命令 %s(可用:/new /plan /build /mode /trust /mcp /compact /exit)", cmd))
+			c.setStatus(fmt.Sprintf("未知命令 %s(可用:/new /resume /rename /plan /build /mode /trust /memory /mcp /compact /exit)", cmd))
 		}
 	}
 }
@@ -520,6 +539,167 @@ func (c *ChatApp) skipTrustPrompt() {
 	c.setStatus("已跳过信任;项目级 AGENTS.md、权限配置与 MCP 声明继续忽略(/trust 可随时信任)")
 }
 
+// SessionController 会话列表与切换的 TUI 侧视图;由 cmd 用 store 适配。
+type SessionController interface {
+	// Sessions 列出当前项目的会话(按最后活跃倒序)。
+	Sessions() []store.ListItem
+	// Resume 按 ID 切换到指定会话;成功返回新会话与恢复提示。
+	Resume(id string) (*store.Session, string, error)
+	// Delete 删除指定会话的归档与 meta(需已确认)。
+	Delete(id string) error
+}
+
+// SetSessions 注入会话列表来源。
+func (c *ChatApp) SetSessions(sc SessionController) { c.sessions = sc }
+
+// SetSummaryHook 注入后台摘要触发器(轮次结束后调用;可为 nil)。
+func (c *ChatApp) SetSummaryHook(fn func(archive string, turns int, firstUser, recent string)) {
+	c.summaryHook = fn
+}
+
+// sessionsReport /resume 的报告文本。
+func (c *ChatApp) sessionsReport() string {
+	if c.sessions == nil {
+		return "会话列表未装配"
+	}
+	items := c.sessions.Sessions()
+	if len(items) == 0 {
+		return "没有历史会话"
+	}
+	var sb strings.Builder
+	sb.WriteString("历史会话(最近活跃在前;/resume <序号或ID> 恢复,/rename <标题> 改名):\n")
+	for i, it := range items {
+		mark := "  "
+		if c.session != nil && it.ID == c.session.ID {
+			mark = "* "
+		}
+		title := it.Title
+		if title == "" {
+			title = "(无标题)"
+		}
+		fmt.Fprintf(&sb, "%s%2d. %s  · %s · %d 条 · %s\n", mark, i+1, it.ID[:min(6, len(it.ID))], title, it.MessageCount, it.LastActiveAt.Format("01-02 15:04"))
+		if it.Summary != "" {
+			s := it.Summary
+			if r := []rune(s); len(r) > 80 {
+				s = string(r[:80]) + "…"
+			}
+			fmt.Fprintf(&sb, "      %s\n", s)
+		}
+	}
+	return sb.String()
+}
+
+// resumeCommand /resume [序号|ID]:无参列出;有参切换。
+func (c *ChatApp) resumeCommand(arg string) {
+	if c.sessions == nil {
+		c.setStatus("会话列表未装配")
+		return
+	}
+	if arg == "" {
+		c.notice(c.sessionsReport())
+		c.setStatus("/resume <序号或ID> 恢复;当前会话标 *")
+		return
+	}
+	items := c.sessions.Sessions()
+	var id string
+	if n, err := strconv.Atoi(arg); err == nil && n >= 1 && n <= len(items) {
+		id = items[n-1].ID
+	} else {
+		for _, it := range items {
+			if it.ID == arg || strings.HasPrefix(it.ID, arg) {
+				id = it.ID
+				break
+			}
+		}
+	}
+	if id == "" {
+		c.setStatus("没有匹配的会话: " + arg)
+		return
+	}
+	if c.session != nil && id == c.session.ID {
+		c.setStatus("已是当前会话")
+		return
+	}
+	s, msg, err := c.sessions.Resume(id)
+	if err != nil {
+		c.setStatus("恢复失败: " + err.Error())
+		return
+	}
+	c.switchSession(s, msg)
+}
+
+// switchSession 切到另一个会话对象:重载历史、重建压缩状态与估算基线。
+func (c *ChatApp) switchSession(s *store.Session, msg string) {
+	if c.session != nil {
+		c.session.Close()
+	}
+	c.session = s
+	c.resetSessionState()
+	c.LoadHistory()
+	if msg != "" {
+		c.notice(msg)
+	}
+	c.setStatus(fmt.Sprintf("已切换到会话 %s,共 %d 条", s.ID[:min(6, len(s.ID))], len(c.chat.entries)))
+}
+
+func (c *ChatApp) resetSessionState() {
+	c.totals = llm.Usage{}
+	c.planTurns, c.summaryTurns, c.firstUser = 0, 0, ""
+	c.mode = c.defaultMode()
+	c.timeGapNoted = false
+	if c.ctx != nil {
+		c.ctx.NewSession()
+	}
+	if c.agent != nil {
+		c.agent.NewSession()
+		if c.agent.Compactor() != nil {
+			c.agent.Compactor().RestoreL1Decisions(c.session.L1Decisions())
+		}
+	}
+}
+
+// maybeTimeGapNotice 距上次活跃超过阈值时,提示一次时间跨度(仅在恢复/切换后)。
+func (c *ChatApp) maybeTimeGapNotice() {
+	const gap = 24 * time.Hour
+	if c.session == nil || c.sessions == nil || c.timeGapNoted {
+		return
+	}
+	for _, it := range c.sessions.Sessions() {
+		if it.ID == c.session.ID {
+			if d := time.Since(it.LastActiveAt); d > gap {
+				c.notice(fmt.Sprintf("这个会话上次活动于 %s(%s 前)。", it.LastActiveAt.Format("2006-01-02 15:04"), humanDur(d)))
+				c.timeGapNoted = true
+			}
+			return
+		}
+	}
+}
+
+// renameCommand /rename <标题>。
+func (c *ChatApp) renameCommand(title string) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		c.setStatus("用法: /rename <标题>")
+		return
+	}
+	if err := c.session.Rename(title); err != nil {
+		c.setStatus("改名失败: " + err.Error())
+		return
+	}
+	c.setStatus("已改名: " + title)
+}
+
+func humanDur(d time.Duration) string {
+	switch {
+	case d < time.Hour:
+		return fmt.Sprintf("%d 分钟", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%d 小时", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%d 天", int(d.Hours()/24))
+	}
+}
+
 // SetTurnObserver 注入轮次观察者(自动记忆提取器):每个已完成且正常结束的轮次,
 // 交付用户原文与最终助手正文(不含工具、图片、思考)。nil = 不观察。
 func (c *ChatApp) SetTurnObserver(obs func(sessionID string, turnSeq int, user, assistant string)) {
@@ -528,6 +708,23 @@ func (c *ChatApp) SetTurnObserver(obs func(sessionID string, turnSeq int, user, 
 
 // SetTrustHook 注入信任变化回调(/trust 后通知记忆提取器项目级可写)。
 func (c *ChatApp) SetTrustHook(fn func(trusted bool)) { c.trustHook = fn }
+
+// maybeSummarize 触发后台会话摘要:两轮可用正文后首次,此后每新增十个完成轮次最多一次。
+// 列表、打开与恢复不触发;只在轮次结束后调用。
+func (c *ChatApp) maybeSummarize(ev agent.Event) {
+	if c.summaryHook == nil || ev.End != agent.EndDone && ev.End != agent.EndCapped {
+		return
+	}
+	c.summaryTurns++
+	if c.summaryTurns < 2 || (c.summaryTurns-2)%10 != 0 {
+		return
+	}
+	recent := c.user
+	if ev.Message != nil {
+		recent += "\n" + ev.Message.Text()
+	}
+	c.summaryHook(c.session.Archive(), c.session.ArchivedTurns(), c.firstUser, recent)
+}
 
 // observeMemory 轮次结束后通知观察者;请求/协议错误或取消的轮次不计入。
 func (c *ChatApp) observeMemory(ev agent.Event) {
@@ -570,10 +767,16 @@ func (c *ChatApp) handleMemoryKey(r rune) bool {
 		c.setStatus("已关闭自动记忆:不再提取也不引用已有笔记(文件保留,可用 /memory 查看或清空)")
 	case 'c', 'u', 'a':
 		scope := map[rune]string{'c': "project", 'u': "user", 'a': "all"}[r]
-		if c.confirmClear != scope { // 二次确认:再按一次同一键
+		if c.confirmClear != scope {
+			target, err := c.ctx.MemoryClearTarget(scope)
+			if err != nil {
+				c.confirmClear = ""
+				c.setStatus(err.Error())
+				return true
+			}
 			c.confirmClear = scope
 			c.pendingMemory = true
-			c.setStatus("确认清空 " + scope + " 记忆?再按一次同一键确认,其他键取消")
+			c.setStatus("将清空 " + target + " 中的记忆。再按一次同一键确认")
 			return true
 		}
 		c.confirmClear = ""
@@ -744,6 +947,9 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 		saveErr := c.saveTurn(ev)
 		c.finishStream()
 		c.observeMemory(ev)
+		if saveErr == nil {
+			c.maybeSummarize(ev)
+		}
 		c.totals.InputTokens += ev.Usage.InputTokens
 		c.totals.OutputTokens += ev.Usage.OutputTokens
 		c.totals.CachedTokens += ev.Usage.CachedTokens
@@ -851,6 +1057,7 @@ func (c *ChatApp) saveTurn(ev agent.Event) error {
 }
 
 func (c *ChatApp) Run() error {
+	defer func() { _ = c.session.Close() }()
 	app, err := newTerminalApp(tui.WithRootComponent(c), tui.WithMouse())
 	if err != nil {
 		return err
@@ -908,7 +1115,7 @@ func (c *ChatApp) Run() error {
 					continue
 				}
 			}
-			if key, ok := ev.(tui.KeyEvent); ok && c.turn == nil && c.pendingTrust {
+			if key, ok := ev.(tui.KeyEvent); ok && c.turn == nil && typed.Len() == 0 && c.pendingTrust {
 				if r, insert := inputRune(key); insert && c.handleTrustKey(r) {
 					app.Render()
 					continue

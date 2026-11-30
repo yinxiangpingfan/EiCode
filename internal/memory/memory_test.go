@@ -212,6 +212,289 @@ func TestChangeValid(t *testing.T) {
 	}
 }
 
+func TestStoreRejectsSymlinkDirectories(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		scope Scope
+		base  bool
+	}{
+		{"user-memory", ScopeUser, false},
+		{"user-data", ScopeUser, true},
+		{"project-memory", ScopeProject, false},
+		{"project-dot-eicode", ScopeProject, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New(filepath.Join(t.TempDir(), ".eicode"), t.TempDir())
+			link, target := s.Dir(tc.scope), t.TempDir()
+			outside := target
+			if tc.base {
+				link = filepath.Dir(link)
+				outside = filepath.Join(target, "memory")
+			}
+			ty := TypeUser
+			if tc.scope == ScopeProject {
+				ty = TypeProject
+			}
+			fixture := Note{Name: "outside", Type: ty, Description: "d", Body: "outside body"}.Render()
+			writeMemoryFixture(t, filepath.Join(outside, "outside.md"), fixture)
+			writeMemoryFixture(t, filepath.Join(outside, IndexName), []byte("outside index"))
+			if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			if notes, problems := s.Notes(tc.scope); len(notes) != 0 || len(problems) == 0 {
+				t.Fatalf("notes=%v problems=%v", notes, problems)
+			}
+			if _, err := s.ReadByName(tc.scope, "outside"); err == nil {
+				t.Fatal("ReadByName opened a symlink directory")
+			}
+			if v := s.Version(tc.scope); v != 0 {
+				t.Fatalf("Version returned %d for symlink directory", v)
+			}
+			if err := s.RebuildIndex(tc.scope); err == nil {
+				t.Fatal("RebuildIndex opened a symlink directory")
+			}
+			if err := s.Clear(tc.scope); err == nil {
+				t.Fatal("Clear opened a symlink directory")
+			}
+			expected := map[Scope]uint64{tc.scope: 1}
+			if n, _, err := s.Apply(expected, []Change{{Op: "add", Type: ty, Name: "new-note", Description: "d", Body: "b"}}); n != 0 || err == nil {
+				t.Fatalf("Apply returned n=%d err=%v", n, err)
+			}
+			checkMemoryFixture(t, filepath.Join(outside, "outside.md"), fixture)
+			checkMemoryFixture(t, filepath.Join(outside, IndexName), []byte("outside index"))
+			if _, err := os.Lstat(filepath.Join(outside, "new-note.md")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("outside write: %v", err)
+			}
+		})
+	}
+}
+
+func TestClearOnlyRemovesScopedNotes(t *testing.T) {
+	s := newStore(t)
+	dir := s.Dir(ScopeProject)
+	files := map[string][]byte{
+		"mine.md":       Note{Name: "mine", Type: TypeProject, Body: "project fact"}.Render(),
+		"docs.md":       Note{Name: "docs", Type: TypeReference, Body: "reference"}.Render(),
+		IndexName:       []byte("derived index"),
+		"wrong-type.md": Note{Name: "wrong-type", Type: TypeUser, Body: "user only"}.Render(),
+		"wrong-name.md": Note{Name: "other-name", Type: TypeProject, Body: "mismatched"}.Render(),
+		"Upper.md":      Note{Name: "upper", Type: TypeProject, Body: "invalid file name"}.Render(),
+		"plain.md":      []byte("unrelated markdown"),
+		"bad-end.md":    []byte("---\nname: bad-end\ntype: project\n---not-a-delimiter\nbody\n"),
+		".gitkeep":      nil,
+		"unrelated.txt": []byte("unrelated data"),
+	}
+	for name, raw := range files {
+		writeMemoryFixture(t, filepath.Join(dir, name), raw)
+	}
+	nested := filepath.Join("nested.md", "nested-note.md")
+	files[nested] = Note{Name: "nested-note", Type: TypeProject, Body: "not a direct child"}.Render()
+	writeMemoryFixture(t, filepath.Join(dir, nested), files[nested])
+
+	notes, problems := s.Notes(ScopeProject)
+	if len(notes) != 2 || notes[0].Name != "docs" || notes[1].Name != "mine" || len(problems) != 5 {
+		t.Fatalf("notes=%v problems=%v", notes, problems)
+	}
+	got, err := s.ReadByName(ScopeProject, "mine")
+	if err != nil || got.Scope != ScopeProject || got.Type != TypeProject || got.Path != filepath.Join(dir, "mine.md") {
+		t.Fatalf("note=%v err=%v", got, err)
+	}
+	for _, name := range []string{"wrong-type", "wrong-name", "upper", "plain", "bad-end", "nested", "memory"} {
+		if note, err := s.ReadByName(ScopeProject, name); err == nil {
+			t.Fatalf("accepted %q: %v", name, note)
+		}
+	}
+	if err := s.SetEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Clear(ScopeProject); err != nil {
+		t.Fatal(err)
+	}
+	for name, raw := range files {
+		path := filepath.Join(dir, name)
+		switch name {
+		case "docs.md", "mine.md", IndexName:
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s survived clear: %v", name, err)
+			}
+		default:
+			checkMemoryFixture(t, path, raw)
+		}
+	}
+}
+
+func TestStoreLeavesSymlinkEntriesIntact(t *testing.T) {
+	s := newStore(t)
+	dir := s.Dir(ScopeProject)
+	outside := filepath.Join(t.TempDir(), "linked.md")
+	fixture := Note{Name: "linked", Type: TypeProject, Body: "outside body"}.Render()
+	writeMemoryFixture(t, outside, fixture)
+	inside := filepath.Join("nested", "inside.md")
+	writeMemoryFixture(t, filepath.Join(dir, inside), Note{Name: "inside", Type: TypeProject, Body: "nested body"}.Render())
+	links := map[string]string{"linked.md": outside, "inside.md": inside, "dangling.md": "missing.md", IndexName: outside}
+	for name, target := range links {
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if notes, problems := s.Notes(ScopeProject); len(notes) != 0 || len(problems) != 3 {
+		t.Fatalf("notes=%v problems=%v", notes, problems)
+	}
+	for _, name := range []string{"linked", "inside", "dangling"} {
+		if note, err := s.ReadByName(ScopeProject, name); err == nil {
+			t.Fatalf("read symlink %q: %v", name, note)
+		}
+	}
+	if err := s.RebuildIndex(ScopeProject); err == nil {
+		t.Fatal("rebuilt a symlink index")
+	}
+	expected := map[Scope]uint64{ScopeProject: s.Version(ScopeProject)}
+	n, skipped, err := s.Apply(expected, []Change{
+		{Op: "update", Type: TypeProject, Name: "linked", Description: "d", Body: "b"},
+		{Op: "delete", Type: TypeProject, Name: "inside", Reason: "fixture"},
+		{Op: "add", Type: TypeProject, Name: "dangling", Description: "d", Body: "b"},
+		{Op: "add", Type: TypeProject, Name: "good", Description: "d", Body: "b"},
+	})
+	if n != 1 || len(skipped) != 3 || err != nil {
+		t.Fatalf("n=%d skipped=%v err=%v", n, skipped, err)
+	}
+	if err := s.Clear(ScopeProject); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range links {
+		if got, err := os.Readlink(filepath.Join(dir, name)); err != nil || got != target {
+			t.Errorf("link %q changed: target=%q err=%v", name, got, err)
+		}
+	}
+	checkMemoryFixture(t, outside, fixture)
+}
+
+func TestApplyRequiresEveryTouchedScopeVersion(t *testing.T) {
+	s := newStore(t)
+	expected := map[Scope]uint64{ScopeUser: s.Version(ScopeUser)}
+	changes := []Change{
+		{Op: "add", Type: TypeUser, Name: "user", Description: "d", Body: "b"},
+		{Op: "add", Type: TypeProject, Name: "project", Description: "d", Body: "b"},
+	}
+	for _, projectVersion := range []uint64{0, expected[ScopeUser]} {
+		if projectVersion != 0 {
+			expected[ScopeProject] = projectVersion
+		}
+		if n, _, err := s.Apply(expected, changes); n != 0 || !errors.Is(err, ErrStale) {
+			t.Fatalf("project version %d: n=%d err=%v", projectVersion, n, err)
+		}
+	}
+	for _, sc := range []Scope{ScopeProject, ScopeUser} {
+		if _, err := os.Lstat(s.Dir(sc)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("Apply created %s scope: %v", sc, err)
+		}
+	}
+}
+
+func TestApplyRequiresMatchingTypeForUpdateAndDelete(t *testing.T) {
+	s := newStore(t)
+	for _, tc := range []struct {
+		scope Scope
+		ty    Type
+	}{
+		{ScopeProject, TypeProject}, {ScopeUser, TypeUser},
+	} {
+		writeMemoryFixture(t, filepath.Join(s.Dir(tc.scope), "duplicate.md"), Note{Name: "duplicate", Type: tc.ty, Body: "old"}.Render())
+	}
+	expected := map[Scope]uint64{ScopeUser: s.Version(ScopeUser), ScopeProject: s.Version(ScopeProject)}
+	n, skipped, err := s.Apply(expected, []Change{
+		{Op: "delete", Name: "duplicate", Reason: "outdated"},
+		{Op: "delete", Type: TypeProject, Name: "duplicate", Reason: "outdated"},
+	})
+	if n != 0 || len(skipped) != 1 || err != nil {
+		t.Fatalf("untyped delete: n=%d skipped=%v err=%v", n, skipped, err)
+	}
+	n, skipped, err = s.Apply(expected, []Change{
+		{Op: "update", Type: TypeFeedback, Name: "duplicate", Description: "d", Body: "overwrite"},
+		{Op: "delete", Type: TypeReference, Name: "duplicate", Reason: "outdated"},
+		{Op: "delete", Type: TypeProject, Name: "duplicate", Reason: "outdated"},
+	})
+	if n != 1 || len(skipped) != 2 || err != nil {
+		t.Fatalf("typed changes: n=%d skipped=%v err=%v", n, skipped, err)
+	}
+	if _, err := s.ReadByName(ScopeProject, "duplicate"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("project note survived: %v", err)
+	}
+	if got, err := s.ReadByName(ScopeUser, "duplicate"); err != nil || got.Body != "old" || got.Type != TypeUser {
+		t.Fatalf("user note changed: note=%v err=%v", got, err)
+	}
+}
+
+func TestApplyDetectsDiskEditsDuringExtraction(t *testing.T) {
+	for _, viaStore := range []bool{false, true} {
+		name := "manual"
+		if viaStore {
+			name = "second-store"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := newStore(t)
+			path := filepath.Join(s.Dir(ScopeUser), "note.md")
+			note := Note{Name: "note", Type: TypeUser, Description: "d", Body: "old"}
+			writeMemoryFixture(t, path, note.Render())
+			expected := map[Scope]uint64{ScopeUser: s.Version(ScopeUser)}
+			note.Body = "new"
+			if viaStore {
+				other := New(s.userDir, s.projDir)
+				n, skipped, err := other.Apply(map[Scope]uint64{ScopeUser: other.Version(ScopeUser)}, []Change{
+					{Op: "update", Type: note.Type, Name: note.Name, Description: note.Description, Body: note.Body},
+				})
+				if n != 1 || len(skipped) != 0 || err != nil {
+					t.Fatalf("second store: n=%d skipped=%v err=%v", n, skipped, err)
+				}
+			} else {
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeMemoryFixture(t, path, note.Render())
+				if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			n, _, err := s.Apply(expected, []Change{{Op: "delete", Type: TypeUser, Name: "note", Reason: "outdated"}})
+			if n != 0 || !errors.Is(err, ErrStale) {
+				t.Fatalf("n=%d err=%v", n, err)
+			}
+			checkMemoryFixture(t, path, note.Render())
+		})
+	}
+}
+
+func TestApplyRespectsExternalDisable(t *testing.T) {
+	s := newStore(t)
+	expected := map[Scope]uint64{ScopeUser: s.Version(ScopeUser)}
+	writeMemoryFixture(t, s.SettingsPath(), []byte("enabled: false\n"))
+	n, _, err := s.Apply(expected, []Change{{Op: "add", Type: TypeUser, Name: "note", Description: "d", Body: "b"}})
+	if n != 0 || !errors.Is(err, ErrDisabled) {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+}
+
+func writeMemoryFixture(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkMemoryFixture(t *testing.T, path string, want []byte) {
+	t.Helper()
+	if got, err := os.ReadFile(path); err != nil || string(got) != string(want) {
+		t.Fatalf("%s: got %q err=%v, want %q", path, got, err, want)
+	}
+}
+
 func itoa(i int) string {
 	if i == 0 {
 		return "0"

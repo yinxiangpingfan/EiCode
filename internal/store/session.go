@@ -3,19 +3,16 @@
 package store
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -54,12 +51,20 @@ type Session struct {
 	Provider  string
 	Model     string
 
-	path        string
-	file        *os.File // nil = 内存降级模式
-	writeErr    error    // failed append ends disk recording for this session
-	History     []llm.Message
-	decisions   []compact.L1Decision
-	compactions []Compact // 压缩记录(回放后按时间序;完整 History 不受影响)
+	path          string
+	projectDir    string   // directory for new sessions from the startup cwd
+	archiveCwd    string   // original cwd from the archive header
+	file          *os.File // non-nil while holding the archive writer lock
+	writeErr      error    // failed append ends disk recording for this session
+	History       []llm.Message
+	archivedTurns int
+	decisions     []compact.L1Decision
+	compactions   []Compact
+
+	recoveryState
+	customTitle string // /rename 的手工标题(可回放,重建 meta 不丢)
+	recovered   bool   // 本次打开经历过容错恢复(有坏行/截断/半行),供 TUI 提示
+	recoveryMsg string // 提示文本
 }
 
 // wire 类型(JSONL 行)
@@ -231,40 +236,79 @@ type Compact struct {
 	After    int
 	KeptFrom int
 	Messages []llm.Message
+
+	unverified bool // coordinates could not be established at the record boundary
+	dividerAt  int  // corresponding index in the displayed transcript
 }
 
-// Compactions 本次会话已发生的压缩记录(回放后按时间序)。
+// Compactions returns checkpoints with verified divider positions in History.
 func (s *Session) Compactions() []Compact {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]Compact(nil), s.compactions...)
+	var out []Compact
+	for _, c := range s.compactions {
+		if !c.unverified {
+			c.KeptFrom = c.dividerAt
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
-// ModelHistory projects the complete transcript through its latest valid checkpoint.
-// rawOffset translates a projected suffix index back to a raw transcript index.
+// ModelHistory returns the playable conversation projected through the latest
+// valid checkpoint. rawOffset maps the suffix back to stable indices in the
+// playable conversation, which equal History's indices for healthy archives.
 func (s *Session) ModelHistory() (messages []llm.Message, rawOffset, syntheticPrefix int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	view := s.History
+	if s.playable != nil {
+		view = make([]llm.Message, len(s.playable))
+		for i, raw := range s.playable {
+			view[i] = s.History[raw]
+		}
+	}
 	head := 0
-	if len(s.History) > 0 && s.History[0].Origin == llm.OriginEnv {
+	if len(view) > 0 && view[0].Origin == llm.OriginEnv {
 		head = 1
 	}
-	for i := len(s.compactions) - 1; i >= 0; i-- {
+	for i := len(s.compactions) - 1; i >= s.compactionStart; i-- {
 		c := s.compactions[i]
-		if c.KeptFrom < head || c.KeptFrom > len(s.History) || len(c.Messages) == 0 {
+		if c.unverified || c.KeptFrom < head || c.KeptFrom > len(view) || len(c.Messages) == 0 {
 			continue
 		}
-		if c.KeptFrom < len(s.History) && beginsToolResult(s.History[c.KeptFrom]) {
+		if c.KeptFrom < len(view) && beginsToolResult(view[c.KeptFrom]) || danglingToolBlock(c.Messages) != "" {
 			continue
 		}
 		prefix := head + len(c.Messages)
-		out := make([]llm.Message, 0, prefix+len(s.History)-c.KeptFrom)
-		out = append(out, s.History[:head]...)
+		out := make([]llm.Message, 0, prefix+len(view)-c.KeptFrom)
+		out = append(out, view[:head]...)
 		out = append(out, c.Messages...)
-		out = append(out, s.History[c.KeptFrom:]...)
+		out = append(out, view[c.KeptFrom:]...)
 		return out, c.KeptFrom - prefix, prefix
 	}
-	return append([]llm.Message(nil), s.History...), 0, 0
+	return append([]llm.Message(nil), view...), 0, 0
+}
+
+// Recovered 报告本次打开是否经历过容错恢复,以及提示文本。
+func (s *Session) Recovered() (bool, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.recovered, s.recoveryMsg
+}
+
+// Archive 会话 JSONL 的路径(内存降级会话为空)。
+func (s *Session) Archive() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.path
+}
+
+// RawHistoryLen 原始历史长度(含被截断出模型视图的部分)。
+func (s *Session) RawHistoryLen() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.History)
 }
 
 func beginsToolResult(m llm.Message) bool {
@@ -298,7 +342,8 @@ func encodeCompact(c Compact) ([]byte, error) {
 func (s *Session) AppendCompact(c Compact) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.compactions = append(s.compactions, c)
+	prefix := s.beginAppend()
+	s.rememberCompact(c)
 	if s.file == nil {
 		return s.writeErr
 	}
@@ -306,7 +351,7 @@ func (s *Session) AppendCompact(c Compact) error {
 	if err != nil {
 		return s.stopWriting(fmt.Errorf("序列化 compact 失败: %w", err))
 	}
-	return s.appendRecords(append(line, '\n'))
+	return s.appendRecords(append(append(prefix, line...), '\n'))
 }
 
 // Root 返回 EiCode 数据根目录 ~/.eicode。
@@ -360,53 +405,52 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
-// Open 打开 cwd 所属项目的最近会话;没有则新建。项目标识取 ProjectKey(工作树根)。
-// 返回的 Session 始终可用;文件层失败时降级为内存会话,错误仅作摘要提示。
-func Open(cwd, provider, model string) (*Session, error) {
-	root, err := Root()
-	if err != nil {
-		return nil, err
-	}
-	dir := filepath.Join(root, "projects", encodeCwd(ProjectKey(cwd)))
-	if s := loadLatest(dir, cwd, provider, model); s != nil {
-		logx.Usage().Info("会话恢复", "session", s.ID, "turns", len(s.History)/2)
-		return s, nil
-	}
-	return create(dir, cwd, provider, model)
-}
-
 // create 新建会话文件并写入 meta 行。
 func create(dir, cwd, provider, model string) (*Session, error) {
 	s := &Session{
-		ID:        newID(),
-		StartedAt: time.Now(),
-		Cwd:       cwd,
-		Provider:  provider,
-		Model:     model,
+		ID:         newID(),
+		StartedAt:  time.Now(),
+		Cwd:        cwd,
+		Provider:   provider,
+		Model:      model,
+		projectDir: dir,
+	}
+	physical, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return s, fmt.Errorf("无法确认会话目录: %w", err)
+	}
+	s.archiveCwd, err = filepath.Abs(physical)
+	if err != nil {
+		return s, err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		s.path = ""
-		s.file = nil
 		return s, fmt.Errorf("会话目录创建失败(降级为内存会话): %w", err)
 	}
-	name := fmt.Sprintf("session-%s-%s.jsonl", time.Now().Format("20060102-150405"), s.ID)
+	name := fmt.Sprintf("session-%s-%s.jsonl", s.StartedAt.Format("20060102-150405"), s.ID)
 	path := filepath.Join(dir, name)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		return s, fmt.Errorf("会话文件创建失败(降级为内存会话): %w", err)
 	}
+	if err := lockArchive(f); err != nil {
+		f.Close()
+		return s.readOnly(err)
+	}
 	meta, err := json.Marshal(metaJSON{
 		Type: "meta", ID: s.ID, StartedAt: s.StartedAt.Format(time.RFC3339),
-		Cwd: cwd, Provider: provider, Model: model, Version: Version,
+		Cwd: s.archiveCwd, Provider: provider, Model: model, Version: Version,
 	})
-	if err == nil {
-		_, err = f.Write(append(meta, '\n'))
+	if err != nil {
+		f.Close()
+		return s, fmt.Errorf("序列化会话 meta 失败: %w", err)
 	}
+	header := append(meta, '\n')
+	_, err = f.Write(header)
 	if err != nil {
 		f.Close()
 		return s, fmt.Errorf("会话 meta 写入失败(降级为内存会话): %w", err)
 	}
-	s.path, s.file = path, f
+	s.path, s.file, s.archiveEnd = path, f, int64(len(header))
 	logx.Usage().Info("会话开始", "session", s.ID, "cwd", cwd, "provider", provider, "model", model)
 	return s, nil
 }
@@ -419,21 +463,22 @@ func (s *Session) NewFile() error {
 		s.file.Close()
 		s.file = nil
 	}
-	root, err := Root()
-	if err != nil {
-		s.resetMemory()
-		return err
+	dir := s.projectDir
+	if dir == "" {
+		var err error
+		dir, err = ProjectDir(ProjectKey(s.Cwd))
+		if err != nil {
+			s.resetMemory()
+			return err
+		}
 	}
-	dir := filepath.Join(root, "projects", encodeCwd(s.Cwd))
 	n, err := create(dir, s.Cwd, s.Provider, s.Model)
+	s.resetMemory()
 	if err != nil {
-		s.resetMemory()
 		return err
 	}
-	s.ID, s.StartedAt, s.path, s.file, s.History = n.ID, n.StartedAt, n.path, n.file, nil
-	s.compactions = nil
-	s.decisions = nil
-	s.writeErr = nil
+	s.ID, s.StartedAt, s.path, s.file = n.ID, n.StartedAt, n.path, n.file
+	s.projectDir, s.archiveCwd, s.archiveEnd = n.projectDir, n.archiveCwd, n.archiveEnd
 	return nil
 }
 
@@ -466,19 +511,15 @@ func (s *Session) AppendTurn(t Turn) error {
 		tj.Blocks = append(tj.Blocks, toBlockJSON(b))
 	}
 
-	// 历史更新：原文和检查点分别保留
-	s.compactions = append(s.compactions, t.Compactions...)
-	s.decisions = append(s.decisions, t.L1Decisions...)
-	if len(t.Messages) > 0 {
-		s.History = append(s.History, t.Messages...)
-	} else {
-		s.History = append(s.History, llm.Message{
-			Role:   llm.RoleUser,
-			Blocks: []llm.Block{{Kind: llm.BlockText, Text: t.User}},
-		})
-		if len(t.Blocks) > 0 {
-			s.History = append(s.History, llm.Message{Role: llm.RoleAssistant, Blocks: t.Blocks})
-		}
+	prefix := s.beginAppend()
+	msgs := t.Messages
+	if len(msgs) == 0 {
+		msgs = legacyMessages(t.User, t.Blocks)
+	}
+	s.addMessages(msgs)
+	s.rememberDecisions(t.L1Decisions)
+	for _, c := range t.Compactions {
+		s.rememberCompact(c)
 	}
 
 	status := "ok"
@@ -505,7 +546,7 @@ func (s *Session) AppendTurn(t Turn) error {
 	if err != nil {
 		return s.stopWriting(fmt.Errorf("序列化 turn 失败: %w", err))
 	}
-	data := append(line, '\n')
+	data := append(append(prefix, line...), '\n')
 	for _, c := range t.Compactions {
 		line, err := encodeCompact(c)
 		if err != nil {
@@ -513,7 +554,21 @@ func (s *Session) AppendTurn(t Turn) error {
 		}
 		data = append(append(data, line...), '\n')
 	}
-	return s.appendRecords(data)
+	if err := s.appendRecords(data); err != nil {
+		return err
+	}
+	s.archivedTurns++
+	if err := s.writeMetaLocked(); err != nil {
+		logx.Dev().Info("写入会话元数据失败", "err", err.Error())
+	}
+	return nil
+}
+
+// ArchivedTurns returns the saved turn count including turns replayed on resume.
+func (s *Session) ArchivedTurns() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.archivedTurns
 }
 
 // AppendEnv 追加环境快照记录并置入历史(应在任何 turn 之前调用;会话首条)。
@@ -521,7 +576,15 @@ func (s *Session) AppendTurn(t Turn) error {
 func (s *Session) AppendEnv(msg llm.Message) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.History = append(s.History, msg)
+	// A recovered archive may have its environment snapshot after quarantined
+	// raw messages. Avoid persisting it again when startup checks History[0].
+	for i := 0; i < s.playableLen(); i++ {
+		if s.History[s.playableIndex(i)].Origin == llm.OriginEnv {
+			return nil
+		}
+	}
+	prefix := s.beginAppend()
+	s.addMessages([]llm.Message{msg})
 	if s.file == nil {
 		return s.writeErr
 	}
@@ -529,15 +592,27 @@ func (s *Session) AppendEnv(msg llm.Message) error {
 	if err != nil {
 		return s.stopWriting(fmt.Errorf("序列化 env 失败: %w", err))
 	}
-	return s.appendRecords(append(line, '\n'))
+	return s.appendRecords(append(append(prefix, line...), '\n'))
 }
 
-// appendRecords is called with the session lock held. Once a write fails,
-// stop appending: later turns have indices that refer to the in-memory transcript.
+// appendRecords is called with the session lock and the archive writer lock.
+// A failed append ends disk recording because later indices include memory-only messages.
 func (s *Session) appendRecords(data []byte) error {
+	info, err := s.file.Stat()
+	if err != nil {
+		return s.stopWriting(fmt.Errorf("读取会话文件状态失败: %w", err))
+	}
+	current, err := os.Lstat(s.path)
+	if err != nil {
+		return s.stopWriting(fmt.Errorf("无法确认会话文件路径: %w", err))
+	}
+	if info.Size() != s.archiveEnd || !os.SameFile(info, current) {
+		return s.stopWriting(fmt.Errorf("会话文件已在外部改变，后续记录仅保存在内存"))
+	}
 	if _, err := s.file.Write(data); err != nil {
 		return s.stopWriting(fmt.Errorf("写入会话文件失败，后续记录仅保存在内存: %w", err))
 	}
+	s.archiveEnd += int64(len(data))
 	return nil
 }
 
@@ -569,141 +644,10 @@ func (s *Session) resetMemory() {
 	s.StartedAt = time.Now()
 	s.path = ""
 	s.History = nil
+	s.archivedTurns = 0
 	s.compactions = nil
 	s.decisions = nil
 	s.writeErr = nil
-}
-
-// loadLatest 读取目录里最新的会话文件;不可解析则返回 nil(交给 create)。
-func loadLatest(dir, cwd, provider, model string) *Session {
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
-	var names []string
-	for _, e := range ents {
-		if !e.IsDir() && strings.HasPrefix(e.Name(), "session-") && strings.HasSuffix(e.Name(), ".jsonl") {
-			names = append(names, e.Name())
-		}
-	}
-	if len(names) == 0 {
-		return nil
-	}
-	sort.Sort(sort.Reverse(sort.StringSlice(names))) // 文件名含时间戳,字典序即时间序
-
-	path := filepath.Join(dir, names[0])
-	s := &Session{Cwd: cwd, path: path, History: nil}
-	if !s.replay() {
-		return nil
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return nil
-	}
-	s.file = f
-	// meta 缺失/损坏但内容可解析:补齐内存字段
-	if s.ID == "" {
-		s.ID = strings.TrimSuffix(strings.TrimPrefix(names[0], "session-"), ".jsonl")
-	}
-	if s.Provider == "" {
-		s.Provider = provider
-	}
-	if s.Model == "" {
-		s.Model = model
-	}
-	return s
-}
-
-// replay 逐行重建会话元数据与历史;结构损坏即放弃恢复(返回 false)。
-func (s *Session) replay() bool {
-	f, err := os.Open(s.path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	lines := bufio.NewReader(f)
-	for {
-		raw, err := lines.ReadString('\n')
-		if err == io.EOF && len(raw) == 0 {
-			return true
-		}
-		if err != nil && err != io.EOF {
-			return false
-		}
-		line := strings.TrimSpace(raw)
-		if line == "" {
-			continue
-		}
-		var head struct {
-			Type string `json:"type"`
-		}
-		if err := json.Unmarshal([]byte(line), &head); err != nil || head.Type == "" {
-			return false
-		}
-		switch head.Type {
-		case "meta":
-			var m metaJSON
-			if err := json.Unmarshal([]byte(line), &m); err != nil {
-				return false
-			}
-			s.ID = m.ID
-			if t, err := time.Parse(time.RFC3339, m.StartedAt); err == nil {
-				s.StartedAt = t
-			}
-			s.Cwd = m.Cwd
-			s.Provider = m.Provider
-			s.Model = m.Model
-		case "env":
-			var ej envJSON
-			if err := json.Unmarshal([]byte(line), &ej); err != nil {
-				return false
-			}
-			s.History = append(s.History, fromMsgJSON(ej.Message))
-		case "compact":
-			// 检查点独立于完整历史，在构建请求时应用。
-			var cj compactJSON
-			if err := json.Unmarshal([]byte(line), &cj); err != nil {
-				return false
-			}
-			c := Compact{Trigger: cj.Trigger, Summary: cj.Summary, Before: cj.Before, After: cj.After, KeptFrom: cj.KeptFrom}
-			if t, err := time.Parse(time.RFC3339, cj.TS); err == nil {
-				c.TS = t
-			}
-			for _, mj := range cj.Messages {
-				c.Messages = append(c.Messages, fromMsgJSON(mj))
-			}
-			s.compactions = append(s.compactions, c)
-		case "turn":
-			var tj turnJSON
-			if err := json.Unmarshal([]byte(line), &tj); err != nil {
-				return false
-			}
-			s.decisions = append(s.decisions, tj.L1Decisions...)
-			if len(tj.Messages) > 0 {
-				// 新格式:本轮全部消息交换照原序重建
-				for _, mj := range tj.Messages {
-					s.History = append(s.History, fromMsgJSON(mj))
-				}
-				continue
-			}
-			// 旧格式:user + assistant(blocks)
-			var blocks []llm.Block
-			for _, b := range tj.Blocks {
-				k := llm.BlockText
-				if b.Kind == "thinking" {
-					k = llm.BlockThinking
-				}
-				blocks = append(blocks, llm.Block{Kind: k, Text: b.Text})
-			}
-			s.History = append(s.History, llm.Message{
-				Role:   llm.RoleUser,
-				Blocks: []llm.Block{{Kind: llm.BlockText, Text: tj.User}},
-			})
-			if len(blocks) > 0 {
-				s.History = append(s.History, llm.Message{Role: llm.RoleAssistant, Blocks: blocks})
-			}
-		default:
-			return false // 未知记录类型:格式不认识,不盲目覆盖
-		}
-	}
+	s.recoveryState = recoveryState{}
+	s.customTitle, s.recovered, s.recoveryMsg = "", false, ""
 }

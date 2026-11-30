@@ -14,7 +14,7 @@ Four note types — the type alone decides where a note lives:
 Operations:
 - {"op":"add","type":...,"name":"lower-kebab-case","description":"one line","body":"..."} — create a note. Do not create a note that has the same meaning as an existing one; update it instead.
 - {"op":"update","type":...,"name":"existing-name","description":"...","body":"..."} — change an existing note when the information evolved. name must match an existing note.
-- {"op":"delete","name":"existing-name","reason":"why it is no longer valid"} — only when a note is clearly outdated or was explicitly corrected. Never delete a note that is merely absent from the conversation.
+- {"op":"delete","type":...,"name":"existing-name","reason":"why it is no longer valid"} — use the exact type and name from the supplied list. Delete only when the note is clearly outdated or was explicitly corrected.
 
 Rules:
 - Most turns contain nothing worth remembering ("add a function", "done"). When in doubt, return [].

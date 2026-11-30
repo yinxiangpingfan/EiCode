@@ -13,19 +13,23 @@ status: draft
 ## 模块图
 
 ```
-cmd/eicode ──> internal/config, internal/logx, internal/llm/<adapters>, internal/tool, internal/perm, internal/compact, internal/agent, internal/mcp, internal/codemode, internal/store, internal/tui
+cmd/eicode ──> internal/config, internal/logx, internal/llm/<adapters>, internal/tool, internal/perm, internal/compact, internal/agent, internal/mcp, internal/codemode, internal/store, internal/tui, internal/instructions, internal/memory
 internal/tui ──> internal/agent(事件与会话入口)、internal/compact(仅 token 估算)、internal/perm(档位/信任)、internal/store、internal/llm(仅类型)
 internal/agent ──> internal/llm、internal/tool、internal/perm、internal/compact、internal/logx、internal/prompts
 internal/store ──> internal/llm、internal/logx、internal/compact(仅决策记录类型)
 internal/compact ──> internal/llm、internal/prompts、internal/logx
 internal/perm ──> internal/tool(仅受限校验导出)、internal/prompts
 internal/tool ──> internal/llm(仅 ToolDef 类型)、internal/prompts
+internal/instructions ──> 标准库(工作树根与信任由 cmd 传入)
+internal/memory ──> internal/llm(Provider/Request)、internal/tool(Tool 类型,按需读取工具)、internal/prompts、internal/logx
 internal/mcp ──> go-sdk/mcp、internal/config(类型)、internal/tool(Tool 类型与参数预检)、internal/logx
 internal/codemode ──> goja、internal/tool(Tool/NestedCaller/参数预检)、internal/prompts
 internal/llm/<adapters> ──> internal/llm(接口与 SSE 解析)、internal/config(类型)、internal/logx
 ```
 
 MCP 与 codemode 的方向铁律:agent/tui/perm/store 不 import mcp/codemode。cmd 是唯一同时认识它们的地方——工具目录、server 摘要、嵌套调用执行入口、权限元信息都由 cmd 用适配器注入;TUI 只认 `MCPController` 接口,agent 只认 `MCPSource`/`ToolExecutor`,codemode 只认 `Catalog` 与 ctx 里的 `tool.NestedCaller`。
+
+指令与记忆的方向铁律:agent/tui 不 import instructions/memory——TUI 只认 `ContextController`/`SessionController`/`TurnObserver`,agent 只认 `ContextSource`(每请求前现取 `[]llm.Message`),全部由 cmd 的 `contextSource` 适配;记忆的 `memory` 工具经 `Registry.Register` 挂进工具表,tool 包不认识 memory。
 
 依赖方向铁律:**TUI 不 import 具体适配器**,由 `cmd/eicode` 按 `config.provider` 装配——新增后端只动 `internal/llm/` 且不改 TUI。
 
@@ -77,6 +81,8 @@ log:
 max_model_calls: 100    # 每次用户请求的模型调用上限(正整数)
 context_window: 0       # 可选:覆写模型上下文窗口(0 = 查内置表,未知默认 200k)
 max_output_tokens: 0    # 可选:覆写模型最大输出上限(0 = 查内置表,未知默认 32k)
+session_summary:        # 会话列表的后台语义摘要(默认开启;与自动记忆开关无关)
+  enabled: true
 ```
 
 - 位置 `~/.eicode/config.yaml`,`--config` 可覆盖;`EICODE_API_KEY` 环境变量覆盖 api_key。
@@ -88,17 +94,24 @@ max_output_tokens: 0    # 可选:覆写模型最大输出上限(0 = 查内置表
 ```
 ~/.eicode/
   config.yaml
+  AGENTS.md             # 用户级手写指令(eicode-instructions)
+  memory.yaml           # 自动记忆开关与版本(eicode-memory)
+  memory/               # 用户级自动记忆:user、feedback(每条一个 .md + MEMORY.md 索引)
   mcp-auth.json          # MCP 的 OAuth 令牌与动态注册结果(0600,按 server 分条,自动刷新)
   logs/eicode.log        # 使用日志(info,全局):启动/会话/每轮耗时与 tokens/错误摘要
   logs/dev.log           # 开发日志(全局):HTTP 摘要、SSE 原始事件;级别 log.dev 控制
-  projects/<cwd编码>/<session-<hhmmss>-<rand>.jsonl   # 按项目分组,对齐 Claude Code 先例
-  projects/<cwd编码>/tool-results/         # 超过 50KB 的工具结果完整落盘(对齐 Claude Code/Cursor),只读工具可读
+  projects/<项目标识>/<session-<hhmmss>-<rand>.jsonl   # 按项目分组,对齐 Claude Code 先例
+  projects/<项目标识>/<session-…>.meta.json            # 派生的会话索引(列表不扫正文;可重建)
+  projects/<项目标识>/tool-results/         # 超过 50KB 的工具结果完整落盘(对齐 Claude Code/Cursor),只读工具可读
   (系统临时目录)/eicode/images/             # 工具结果里图片的临时副本(供用户打开;图片本体内联在会话文件里)
+<工作树根>/
+  AGENTS.md             # 项目级手写指令(受 /trust 门槛)
+  .eicode/memory/       # 项目级自动记忆:project、reference(项目可 .gitignore 或提交)
 ```
 
-- 会话文件首行 `meta`(session id、时间、cwd、provider、model、版本),之后每轮一行:`user 文本 + assistant blocks + usage + 耗时 + 错误(如有)`。会话文件即使用记录。
+- 会话文件首行 `meta`(session id、时间、cwd、provider、model、版本),之后每轮一行:`user 文本 + assistant blocks + usage + 耗时 + 错误(如有)`。会话文件即使用记录。容错回放、单写入者和会话元数据合并见 `eicode-store`。记忆文件的跨进程提交与清空见 `eicode-memory`。
 - 日志按大小轮转(10MB × 3);TUI 模式一律写文件。
-- 恢复策略:启动加载**当前项目(cwd)**最近会话继续;`/new` 开新会话。cwd 编码规则:非字母数字字符替换为 `-`(如 `/Users/x/foo` → `-Users-x-foo`),日志目录不分项目。
+- 恢复策略:启动加载**当前项目**最近会话继续;`/new` 开新会话;`/resume` 列出或切换。项目标识取 Git 工作树根(`ProjectKey`),从仓库内任意子目录启动与仓库根共用会话目录、信任标记与项目级配置;非字母数字字符替换为 `-`(如 `/Users/x/foo` → `-Users-x-foo`),子目录的旧归档在通过所属工作树核验后继续可用，原文件保持原位。日志目录不分项目。
 
 ## TUI(internal/tui,go-tui)
 
@@ -118,6 +131,7 @@ GSX 描述全屏布局，go-tui 主线程处理键鼠、Agent 增量及视口渲
 
 - **可缓存通道**:稳定系统提示词(六模块按优先级拼接,与模式无关)+ 会话级 `<mcp_servers>` 段(首个请求前按当时已就绪的 MCP server 生成一次,会话内恒定,`/new` 重建;排在稳定模块之后,跨会话只有相同的前缀部分复用缓存)+ 工具表(内置工具声明不随模式裁剪、描述字节级一致;配置了 MCP server 时多一个 `codemode` 工具,`exposure: direct` 的远端工具随目录就绪注册)。
 - **对话通道**(追加式增长):环境快照消息(会话首条,`internal/envsnap` 采集,`<env>` 块;会话内不变)→ 对话历史 → 运行时补充消息(agent 注入的 `<system-reminder>`,user 角色持久入历史:Plan 节奏提醒、git 变更补发、MCP server 新增/移除、触顶收尾)。
+- **会话级前缀**通过 `Request.Prefix` 在 `<env>` 之后依次提供 `AGENTS.md` 指令和 `MEMORY.md` 索引。使用会话快照维持请求前缀稳定，信任、开关和清空可以改变后续请求中的可见内容。生命周期见 `eicode-instructions` 与 `eicode-memory`。
 - **缓存落地**:anthropic 请求顶层 `cache_control`(自动模式);openai 两协议附 `prompt_cache_key`=会话 id;DeepSeek 端点另按 `prompt_cache_hit_tokens` 读缓存命中。模式切换不重建缓存;MCP server 的新增/移除经补充消息告知(系统提示词段在会话内不变)。
 - **上下文管理与压缩**(`internal/compact`,详见 `eicode-compact`):每次 API 请求前按序执行两层——**L1 预防层**(单条工具结果 >50KB 由工具层写盘仅留头 2KB+尾 1KB 短预览与路径;单条消息内全部 `tool_result` 合计 >100KB 时按体积降序依次写盘——**决策冻结模式**:原始历史永不修改,按原始消息和块位置冻结替换决策,随轮次落盘并在恢复会话时复用,已冻结结果的请求内容保持字节一致,有利于复用 Prompt Cache)→ **L2 兜底层**(按上次真实 `InputTokens` + 新增消息估算,达 `contextWindow - min(maxOutput, 32k) - 20k` 或遇 API 超限错误时触发;关闭 Tools 与 Thinking 调主模型生成 `<analysis>` 草稿 + 9 段 `<summary>`,丢弃草稿)。压缩后上下文按 `<env>` → 9 段摘要 → 边界提示 → 最多 5 个成功读取的历史文件快照 → 保留近期原文(10k token 或至少 5 条消息,手动 `/compact` 与自动统一)→ 后续新消息拼装;会话 JSONL 追加式记录 `compact` 节点不删旧历史,TUI 渲染压缩分割线;自动压缩连续失败 3 次熔断。
 
@@ -143,5 +157,9 @@ GSX 描述全屏布局，go-tui 主线程处理键鼠、Agent 增量及视口渲
 - **MCP 工具的权限基线**:default/strict 一律询问(服务端自报的 readOnlyHint 不可信,只用于 plan 档分类放行);`auto_approve` 是配置里按 server 的显式放行,排在显式 deny/ask 规则之后;`codemode` 是通道工具不单独询问,内部每次调用逐次判定;规则支持 `mcp__<server>__*` 工具名通配。
 - **启动过程永不弹浏览器**:SDK 传输层遇 401 会调用 OAuth 的 Authorize,eicode 包装成只在 `/mcp login` 发起的那次连接放行,其余归为「需要登录」。
 - **项目级 mcp.yaml 复用权限的信任门槛**:`command` 就是任意代码,只该由显式 `/trust` 或重启(已信任)触发;「始终允许」审批虽然也落信任标记,但不顺带加载它。
-- **两层上下文管理与压缩**(2026-11,调研 pi / OpenCode / Claude Code / ZCode 后定稿):先做 L1(工具结果落盘短预览 + 单消息 100KB 合计预算)与 L2(9 段结构化 LLM 摘要 + 边界提示 + 最多 5 个成功读取的历史文件快照 + 保留 10k/5 条近期原文),暂不引入 L1.5 Microcompact 以保前缀缓存稳定;触发水位采用固定预留 `contextWindow - min(maxOutput, 32k) - 20k`(未知模型默认 200k/32k),避免固定百分比在 1M 大窗口下浪费上下文;会话 JSONL 追加独立 `compact` 记录,以 `messages` 保存替换消息,以 `kept_from` 指向完整原始会话的 0 基绝对消息下标。续聊按 `<env>`、最新有效检查点的替换消息、原始历史的保留后缀拼装;没有有效检查点的旧会话沿用完整历史。TUI 始终读取完整转录。
-- **L1 采用决策冻结而非历史改写**:按原始会话的消息下标和块下标标识每次工具结果,重复 `tool_use_id` 不共用决策。替换预览(含写盘失败时的截断)和不替换决策均可冻结,以可选 `l1_decisions` 随 `turn` 追加,恢复后不因压缩移位或磁盘状态变化而重新决定。旧轮次没有该字段时照常读取,没有已保存决策的位置按当前规则首次判定。
+- **两层上下文管理与压缩**(2026-11,调研 pi / OpenCode / Claude Code / ZCode 后定稿):先做 L1(工具结果落盘短预览 + 单消息 100KB 合计预算)与 L2(9 段结构化 LLM 摘要 + 边界提示 + 最多 5 个成功读取的历史文件快照 + 保留 10k/5 条近期原文),暂不引入 L1.5 Microcompact 以保前缀缓存稳定;触发水位采用固定预留 `contextWindow - min(maxOutput, 32k) - 20k`(未知模型默认 200k/32k),避免固定百分比在 1M 大窗口下浪费上下文;独立检查点的坐标与容错由 `eicode-store` 定义，TUI 保留完整转录。
+- **L1 采用决策冻结而非历史改写**:按可回放序列中的消息与块下标冻结决定,重复 `tool_use_id` 不共用决策。替换预览(含写盘失败时的截断)和不替换决策均可冻结,以可选 `l1_decisions` 随 `turn` 追加,恢复后不因压缩移位或磁盘状态变化而重新决定。旧轮次没有该字段时照常读取,没有已保存决策的位置按当前规则首次判定。
+- **手写指令与记忆索引独立于系统提示词与转录**。`Request.Prefix` 保持内置指令的字节稳定，并允许打开会话时刷新工作树指令和记忆索引，存储与压缩共享同一历史坐标。
+- **项目以 Git 工作树为单位**。同一工作树的子目录共用项目配置与项目级上下文。会话归属以实际工作树验证，独立 worktree 分别信任。
+- **自动记忆:type 独自决定作用域,长期 feedback 可跨项目**:用户要求「纠正反馈跟人走」,故 `user`/`feedback` 存用户级、`project`/`reference` 存项目级,不做「项目专属 feedback」的额外作用域——改为要求正文保留适用条件,避免把仓库约定误当通用规则。项目记忆放进仓库 `<工作树根>/.eicode/memory/`(用户选择,可团队共享),EiCode 不改 `.gitignore`、不提交。索引而非正文注入(200 行/25 KiB),正文经只读 `memory` 工具按需读取。去重交给模型，程序负责字段校验、作用域路由与并发提交校验（见 `eicode-memory`）。
+- **容错续聊保留会话 ID**。对话继续追加在原归档，独占写入下记录恢复边界和新的可回放序列坐标。TUI 可以查看原本的转录，模型只接收安全的投影，meta sidecar 继续提供列表展示字段。

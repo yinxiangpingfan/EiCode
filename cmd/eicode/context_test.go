@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"eicode/internal/memory"
 	"eicode/internal/perm"
 )
 
@@ -102,5 +104,79 @@ func TestContextSourceEngineTrustFlips(t *testing.T) {
 	if !strings.Contains(strings.Join(ctxTexts(src), "\n"), "project rules") {
 		t.Fatal("信任后应立即加载项目指令")
 	}
+}
 
+func TestInstructionSnapshotRefreshesOnlyOnSessionOpen(t *testing.T) {
+	project, user := t.TempDir(), t.TempDir()
+	path := filepath.Join(user, "AGENTS.md")
+	writeFile(t, path, "initial-user-rule")
+	writeFile(t, filepath.Join(project, "AGENTS.md"), "project-rule")
+	trusted := false
+	src := &contextSource{projectKey: project, userDir: user, trusted: func() bool { return trusted }}
+	src.NewSession()
+	writeFile(t, path, "next-user-rule")
+	trusted = true
+	got := strings.Join(ctxTexts(src), "\n")
+	if !strings.Contains(got, "initial-user-rule") || !strings.Contains(got, "project-rule") || strings.Contains(got, "next-user-rule") {
+		t.Fatalf("trust should add just the project snapshot: %s", got)
+	}
+	src.NewSession()
+	got = strings.Join(ctxTexts(src), "\n")
+	if !strings.Contains(got, "next-user-rule") || strings.Contains(got, "initial-user-rule") {
+		t.Fatalf("opening a session should reload the user snapshot: %s", got)
+	}
+}
+
+func TestProjectMemoryTrustAppliesToClearAndTool(t *testing.T) {
+	project, user := t.TempDir(), t.TempDir()
+	ms := memory.New(user, project)
+	notePath := filepath.Join(ms.Dir(memory.ScopeProject), "project-note.md")
+	writeFile(t, notePath, string((memory.Note{Type: memory.TypeProject, Name: "project-note", Description: "fixture topic", Body: "project body"}).Render()))
+	trusted := false
+	src := &contextSource{projectKey: project, userDir: user, mem: ms, trusted: func() bool { return trusted }}
+	tool := memory.NewTool(ms, src.canReadMemory)
+	read := func(arg string) string {
+		t.Helper()
+		result, err := tool.Execute(context.Background(), []byte(arg))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.Content
+	}
+	for _, scope := range []string{"project", "all"} {
+		if _, err := src.MemoryClear(scope); err == nil {
+			t.Fatalf("untrusted %s clear succeeded", scope)
+		}
+	}
+	if _, err := os.Stat(notePath); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(ctxTexts(src), "\n"); strings.Contains(got, "project-note") {
+		t.Fatalf("untrusted index exposed project note: %s", got)
+	}
+	for _, arg := range []string{`{"scope":"project","name":"project-note"}`, `{"name":"project-note"}`} {
+		if strings.Contains(read(arg), "project body") {
+			t.Fatal("untrusted note visible through the tool")
+		}
+	}
+	trusted = true
+	if got := strings.Join(ctxTexts(src), "\n"); !strings.Contains(got, "project-note") || strings.Contains(got, "project body") {
+		t.Fatalf("trusted prefix should include only the index: %s", got)
+	}
+	if !strings.Contains(read(`{"scope":"project","name":"project-note"}`), "project body") {
+		t.Fatal("trusted note was not readable")
+	}
+	writeFile(t, filepath.Join(ms.Dir(memory.ScopeProject), "late-note.md"), string((memory.Note{Type: memory.TypeProject, Name: "late-note", Description: "next topic", Body: "late body"}).Render()))
+	if got := strings.Join(ctxTexts(src), "\n"); strings.Contains(got, "late-note") {
+		t.Fatal("new note changed the active index snapshot")
+	}
+	if strings.Contains(read(`{"scope":"project","name":"late-note"}`), "late body") {
+		t.Fatal("new note exposed outside active index")
+	}
+	if _, err := src.MemoryClear("project"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(ctxTexts(src), "\n"); strings.Contains(got, "project-note") {
+		t.Fatal("cleared note remained in index snapshot")
+	}
 }

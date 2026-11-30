@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -188,7 +189,7 @@ func (a *Agent) contextPrefix() []llm.Message {
 	if src == nil {
 		return nil
 	}
-	msgs := src.Context()
+	msgs := slices.Clone(src.Context())
 	for i := range msgs {
 		msgs[i].Origin = llm.OriginContext
 	}
@@ -429,6 +430,7 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 				if res := r.a.cmp.co.Compact(ctx, hist, compact.TriggerOverflow, r.prefixLen); res.OK {
 					hist = r.applyCompact(hist, &base, res)
 					req.History = r.a.cmp.co.ApplyL1At(hist, r.rawOffset)
+					req.Prefix = r.a.contextPrefix()
 					done, streamErr, err = r.streamOnce(ctx, req)
 				}
 			}

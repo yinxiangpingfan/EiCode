@@ -13,16 +13,16 @@ ReAct 循环与工具执行调度;对 TUI 只暴露事件 channel,不暴露 Prov
 
 ## 边界
 
-- 拥有：Run 循环（档位、轮数预算、终止语义）、工具分批调度与权限判定接入（`eicode-perm` 引擎:拒绝回灌/询问挂起/放行执行）、审批询问与应答路由、复合工具内部嵌套调用的判定/审批/执行与记录、对 TUI 的事件契约、系统提示词（稳定模块 + 会话级 MCP server 段）与运行时补充消息的注入（Plan 节奏、git 变更探测与补发、MCP server 变化、触顶收尾）、每次请求前调用 `eicode-compact` 执行两层压缩流水线（**L1 只生成请求视图；L2 只压缩模型上下文，完整会话保留原始消息**）、API 上下文超限时的响应式紧急压缩重试、手动压缩入口。
+- 拥有：Run 循环（档位、轮数预算、终止语义）、工具分批调度与权限判定接入（`eicode-perm` 引擎:拒绝回灌/询问挂起/放行执行）、审批询问与应答路由、复合工具内部嵌套调用的判定/审批/执行与记录、对 TUI 的事件契约、系统提示词（稳定模块 + 会话级 MCP server 段）与运行时补充消息的注入（Plan 节奏、git 变更探测与补发、MCP server 变化、触顶收尾）、会话级上下文来源（`ContextSource`,每请求前现取 → `Request.Prefix`）、每次请求前调用 `eicode-compact` 执行两层压缩流水线（**L1 只生成请求视图；L2 只压缩模型上下文，完整会话保留原始消息**）、API 上下文超限时的响应式紧急压缩重试、手动压缩入口。
 - 依赖：llm(Provider/消息类型/结束信号)、tool(Registry 与 NestedCaller)、compact(两层压缩与熔断)、logx、`eicode-prompts`(内置模型文案)、`eicode-envsnap`(环境采集与 git 探测)。不依赖 mcp/codemode:MCP server 摘要经 `MCPSource`、嵌套调用的执行入口经 `ToolExecutor` 由 cmd 注入。
 - 不做：权限判定语义(在 perm 引擎)、子 agent 委派、压缩算法与摘要策略细节(在 `eicode-compact`)、MCP 连接与脚本执行(在 mcp/codemode)。
 
 ## 上下文压缩接入
 
-- **原始会话与模型上下文**：store 保留完整原始消息；runner 从 `ModelHistory()` 返回的有效模型历史 `hist` 继续，L2 只在该模型历史中用摘要、边界提示和重注入消息替换旧段。`RunOpts.RawOffset` 使原始会话下标等于模型后缀下标加该偏移；`SyntheticPrefix` 标记 `<env>`（如有）和替换消息组成的模型前缀长度，后续压缩不会把该前缀当作近期原文。没有有效检查点的会话（包括只有旧版元数据的压缩记录）从完整历史开始，偏移和前缀长度均为零。
-- **L1 冻结决策**：只有每次请求的 `view` 应用 L1 工具结果短预览，`Turn` 和 `hist` 不受 L1 改写。决策按结果在完整原始会话的消息与块下标标识，不随模型上下文压缩而移位。TUI 把待保存的决策快照随 `turn` 的可选 `l1_decisions` 字段保存，并在 `AppendTurn` 成功返回后才确认该批。续聊首个请求前加载已保存的决策，新会话清空旧决策。旧记录缺少该字段时照常回放，未冻结的结果按当前规则首次判定。
+- store 保留完整转录。runner 从 `ModelHistory()` 继续，通过 `RunOpts.RawOffset` 将模型后缀映射到可回放序列的下标。`SyntheticPrefix` 标记 `<env>` 和替换消息的长度，L2 跳过已替换前缀。容错回放与坐标校验由 `eicode-store` 负责。
+- **L1 冻结决策**：只有每次请求的 `view` 应用 L1 工具结果短预览，`Turn` 和 `hist` 不受 L1 改写。决策按结果在可回放序列中的消息与块下标标识，不随上下文压缩而移位。TUI 把待保存的决策快照随 `turn` 的可选 `l1_decisions` 字段保存，并在 `AppendTurn` 成功返回后才确认该批。续聊首个请求前加载已保存的决策，新会话清空旧决策。旧记录缺少该字段时照常回放，未冻结的结果按当前规则首次判定。
 - **触发**：每次模型请求前执行 L1 → 估算（上次真实 `InputTokens` + 新增消息本地估算）→ 达阈值则 L2 自动压缩；API 报上下文超限错误时紧急压缩一次并重试同一请求（单次请求最多重试一次）；熔断后不再自动触发。
-- **事件**：`EventCompactPending`（即将紧急压缩）、`EventCompact`（自动/超限压缩成功，`compact.Result` 携带替换消息与原始会话的绝对 `KeptFrom`）、`EventCompactDone`（手动 `/compact` 的终止事件；成功时 `KeptFrom` 仍是模型视图下标，TUI 先换算为原始会话下标）。上层画压缩分割线，并把检查点保存为独立 `compact` 记录。轮中压缩移出模型上下文的本轮消息仍计入 `TurnDone.Turn`。
+- **事件**：`EventCompactPending`（即将紧急压缩）、`EventCompact`（自动/超限压缩成功，`compact.Result` 携带替换消息与可回放序列的绝对 `KeptFrom`）、`EventCompactDone`（手动 `/compact` 的终止事件；成功时 `KeptFrom` 仍是模型视图下标，TUI 先映射到可回放序列下标）。上层画压缩分割线，并把检查点保存为独立 `compact` 记录。轮中压缩移出模型上下文的本轮消息仍计入 `TurnDone.Turn`。
 
 ## 循环语义
 
@@ -33,6 +33,7 @@ ReAct 循环与工具执行调度;对 TUI 只暴露事件 channel,不暴露 Prov
   - 轮首注入(紧随本轮用户输入):Plan 节奏提醒(第 1 轮完整,此后每第 5 轮即 6/11…重复完整,其余精简,按 PlanTurns);git 变更补发(探测当前状态对比 Agent 上次已知基线,首次探测/`SetGitBaseline` 只建基线;变化才注入,并更新基线);MCP server 变化(对比已告知的 server→简介:新增、简介补全、移除,只告知变化的 server,系统提示词段不动)。
   - 触顶收尾:预算内末次请求且曾用工具时,历史末尾注入收尾补充消息且不带工具(不再拼入 System;从未用工具或预算为 1 的首次请求不附)。
   - 环境快照(envsnap 生成,Origin=env)由 cmd 层在会话缺快照时写入历史首条,agent 原样携带不改动。
+- cmd 的 `ContextSource` 在普通请求与超限重试前提供 `Request.Prefix`，适配器将其放在 `<env>` 之后。内容为 `eicode-instructions`、`eicode-memory` 管理的会话快照，独立于 `Turn`、L1、L2 和持久化。打开或切换会话时刷新快照，信任与记忆开关控制后续请求可见的内容。
 
 ## 嵌套调用
 

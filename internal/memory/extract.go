@@ -5,6 +5,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -22,18 +23,23 @@ type Extractor struct {
 	model   string
 	enabled func() bool
 
-	mu        sync.Mutex
-	trusted   bool                // 项目级是否可写(由 cmd 按 /trust 注入)
-	pending   []Turn              // 已完成、尚未提取的轮次
-	processed map[string]struct{} // 已处理的 turn 标识(去重)
-	inFlight  bool
-	wake      chan struct{}
-	stop      chan struct{}
-	stopped   chan struct{}
+	mu           sync.Mutex
+	trusted      bool
+	pending      []Turn
+	pendingReset resetStamp
+	processed    map[string]struct{}
+	generation   uint64
+	nextAttempt  int
+	activeCancel context.CancelFunc
+	draining     bool
+	drainUntil   time.Time
+	start        sync.Once
+	ctx          context.Context
+	cancel       context.CancelFunc
+	wake         chan struct{}
+	stopped      chan struct{}
 
-	// 测试钩子
-	now    func() time.Time
-	onDone func(applied int, err error)
+	onDone func(applied int, err error) // test observer
 }
 
 // Turn 一个待提取的对话轮(只有正文,不含工具/图片/思考/内部提示)。
@@ -55,15 +61,13 @@ const MaxInputBytes = 24 * 1024
 // MaxNotesInPrompt 提取请求里现有笔记摘要清单的条数上限。
 const MaxNotesInPrompt = 200
 
-// NewExtractor 构造;enabled 为 nil 时直接读 store 开关。
+// NewExtractor constructs a worker. enabled can supply an additional gate.
 func NewExtractor(s *Store, prov llm.Provider, model string, enabled func() bool) *Extractor {
+	ctx, cancel := context.WithCancel(context.Background())
 	e := &Extractor{
 		store: s, prov: prov, model: model, enabled: enabled,
-		processed: map[string]struct{}{}, wake: make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{}),
-		now: time.Now,
-	}
-	if e.enabled == nil {
-		e.enabled = s.Enabled
+		ctx: ctx, cancel: cancel, nextAttempt: Trigger,
+		processed: make(map[string]struct{}), wake: make(chan struct{}, 1), stopped: make(chan struct{}),
 	}
 	return e
 }
@@ -75,25 +79,31 @@ func (e *Extractor) SetTrusted(on bool) {
 	e.mu.Unlock()
 }
 
-// Start 启动后台 goroutine。
-func (e *Extractor) Start() { go e.loop() }
+// Start 启动后台提取。
+func (e *Extractor) Start() { e.start.Do(func() { go e.loop() }) }
 
-// Stop 取消在途提取并退出(强制退出路径)。
-func (e *Extractor) Stop() { close(e.stop) }
+// Stop 取消在途提取，可以重复调用。
+func (e *Extractor) Stop() { e.cancel() }
 
-// Drain 正常退出:补一次未处理轮次,最多等 ExitWait;超时不提交。
-func (e *Extractor) Drain() {
+// Drain 正常退出时尝试补提取，最多等待 ExitWait。
+func (e *Extractor) Drain() { e.drain(ExitWait) }
+
+func (e *Extractor) drain(wait time.Duration) {
+	defer e.Stop()
+	deadline := time.Now().Add(wait)
 	e.mu.Lock()
-	need := len(e.pending) > 0
-	e.mu.Unlock()
-	if need {
-		e.kick()
+	if !e.draining || deadline.Before(e.drainUntil) {
+		e.draining, e.drainUntil = true, deadline
 	}
+	e.mu.Unlock()
+	e.Start()
+	e.kick()
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
 	select {
 	case <-e.stopped:
-	case <-time.After(ExitWait):
-		e.Stop()
-		<-e.stopped
+	case <-e.ctx.Done():
+	case <-timer.C:
 	}
 }
 
@@ -110,6 +120,23 @@ func (e *Extractor) ObserveTurn(t Turn) {
 		return
 	}
 	e.mu.Lock()
+	if e.draining || e.ctx.Err() != nil {
+		e.mu.Unlock()
+		return
+	}
+	stamp, enabled, err := e.store.currentReset(e.trusted && e.store.Dir(ScopeProject) != "")
+	if err != nil {
+		e.mu.Unlock()
+		return
+	}
+	if !enabled || (e.enabled != nil && !e.enabled()) {
+		e.resetPending()
+		e.mu.Unlock()
+		return
+	}
+	if len(e.pending) > 0 && stamp != e.pendingReset {
+		e.resetPending()
+	}
 	if _, done := e.processed[t.ID]; done {
 		e.mu.Unlock()
 		return
@@ -120,71 +147,96 @@ func (e *Extractor) ObserveTurn(t Turn) {
 			return
 		}
 	}
+	e.pendingReset = stamp
 	e.pending = append(e.pending, t)
-	reach := len(e.pending) >= Trigger
+	reach := len(e.pending) >= e.nextAttempt
 	e.mu.Unlock()
 	if reach {
 		e.kick()
 	}
 }
 
-// Reset 丢弃全部未处理轮次(清空或关闭后,旧会话不再补采)。
+// Reset 丢弃待处理轮次并取消本次提取。
 func (e *Extractor) Reset() {
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.resetPending()
+}
+
+func (e *Extractor) resetPending() {
 	e.pending = nil
-	e.mu.Unlock()
+	e.nextAttempt = Trigger
+	e.generation++
+	if e.activeCancel != nil {
+		e.activeCancel()
+	}
 }
 
 func (e *Extractor) loop() {
 	defer close(e.stopped)
 	for {
 		select {
-		case <-e.stop:
+		case <-e.ctx.Done():
 			return
 		case <-e.wake:
-			if !e.enabled() {
-				e.mu.Lock()
-				e.pending = nil // 关闭期间的轮次不补采
-				e.mu.Unlock()
-				continue
+			if !e.runOnce() {
+				return
 			}
-			e.runOnce()
 		}
 	}
 }
 
-// runOnce 处理当前全部未处理轮次。
-func (e *Extractor) runOnce() {
+func (e *Extractor) runOnce() bool {
 	e.mu.Lock()
-	if e.inFlight {
+	if e.ctx.Err() != nil || (e.draining && !time.Now().Before(e.drainUntil)) {
 		e.mu.Unlock()
-		return
+		return false
+	}
+	if e.enabled != nil && !e.enabled() {
+		e.resetPending()
+	}
+	drainBatch := e.draining
+	if len(e.pending) == 0 || (!drainBatch && len(e.pending) < e.nextAttempt) {
+		e.mu.Unlock()
+		return !drainBatch
 	}
 	turns := append([]Turn(nil), e.pending...)
-	e.inFlight = true
-	trusted := e.trusted
+	generation, trusted, stamp := e.generation, e.trusted, e.pendingReset
+	ctx, cancel := context.WithTimeout(e.ctx, 2*time.Minute)
+	e.activeCancel = cancel
 	e.mu.Unlock()
 
-	applied, err := e.extract(turns, trusted)
+	applied, err := e.extract(ctx, turns, trusted, stamp)
+	cancel()
 
 	e.mu.Lock()
-	e.inFlight = false
-	if err == nil {
-		for _, t := range turns {
-			e.processed[t.ID] = struct{}{}
-		}
-		if len(e.pending) >= len(turns) {
+	e.activeCancel = nil
+	if generation == e.generation {
+		if err == nil || errors.Is(err, errReset) || errors.Is(err, ErrDisabled) {
+			for _, t := range turns {
+				e.processed[t.ID] = struct{}{}
+			}
 			e.pending = e.pending[len(turns):]
+			e.nextAttempt = Trigger
+		} else {
+			e.nextAttempt = len(turns) + Trigger
 		}
 	}
+	keepGoing := !e.draining || (!drainBatch && err == nil && len(e.pending) > 0)
+	needsWake := keepGoing && (e.draining || len(e.pending) >= e.nextAttempt)
 	e.mu.Unlock()
+
 	if e.onDone != nil {
 		e.onDone(applied, err)
 	}
+	if needsWake {
+		e.kick()
+	}
+	return keepGoing
 }
 
 // extract 一次独立请求 → 校验 → 版本比对 → 落盘。
-func (e *Extractor) extract(turns []Turn, trusted bool) (int, error) {
+func (e *Extractor) extract(ctx context.Context, turns []Turn, trusted bool, stamp resetStamp) (int, error) {
 	if e.prov == nil || len(turns) == 0 {
 		return 0, nil
 	}
@@ -192,35 +244,50 @@ func (e *Extractor) extract(turns []Turn, trusted bool) (int, error) {
 	if trusted && e.store.Dir(ScopeProject) != "" {
 		scopes = append(scopes, ScopeProject)
 	}
-	expected := map[Scope]uint64{}
-	for _, sc := range scopes {
-		expected[sc] = e.store.Version(sc)
+	snapshot, err := e.store.snapshot(ctx, scopes, true)
+	if err != nil {
+		return 0, err
+	}
+	if snapshot.reset != stamp {
+		return 0, errReset
 	}
 	req := llm.Request{
 		Model:   e.model,
 		System:  prompts.MemoryExtractSystem,
-		History: []llm.Message{{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: prompts.MemoryExtractUser(renderNotes(e.store, scopes), renderTurns(turns), trusted)}}}},
+		History: []llm.Message{{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: prompts.MemoryExtractUser(renderNotes(snapshot.notes, scopes), renderTurns(turns), trusted)}}}},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	stream, err := e.prov.Stream(ctx, req)
 	if err != nil {
 		return 0, err
 	}
-	agg := llm.NewAggregator()
-	var streamErr error
-	for ev := range stream {
-		switch ev.Kind {
-		case llm.EventTextDelta:
-			agg.AddText(ev.Text)
-		case llm.EventError:
-			streamErr = ev.Err
+	var done *llm.Message
+readStream:
+	for {
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case ev, ok := <-stream:
+			if !ok {
+				break readStream
+			}
+			switch ev.Kind {
+			case llm.EventError:
+				return 0, ev.Err
+			case llm.EventDone:
+				if ev.Partial || ev.Stop == llm.StopTruncated || ev.Stop == llm.StopToolUse {
+					return 0, fmt.Errorf("记忆提取响应未完整结束")
+				}
+				done = ev.Message
+			}
 		}
 	}
-	if streamErr != nil {
-		return 0, streamErr
+	if done == nil {
+		return 0, fmt.Errorf("记忆提取响应缺少终止消息")
 	}
-	changes, err := ParseChanges(agg.Message().Text())
+	changes, err := ParseChanges(done.Text())
 	if err != nil {
 		logx.Dev().Info("记忆提取结果不可解析", "err", err.Error())
 		return 0, err
@@ -228,15 +295,28 @@ func (e *Extractor) extract(turns []Turn, trusted bool) (int, error) {
 	if len(changes) == 0 {
 		return 0, nil
 	}
-	// 项目不可写时,拒绝项目级变更(不迁移到用户级)。
+	e.mu.Lock()
+	expired := e.draining && !time.Now().Before(e.drainUntil)
+	stillTrusted := e.trusted
+	e.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if expired || (e.enabled != nil && !e.enabled()) {
+		return 0, context.Canceled
+	}
+	if trusted && !stillTrusted {
+		return 0, errReset
+	}
+
 	var allowed []Change
 	for _, c := range changes {
-		if sc, ok := ScopeFor(c.Type); ok && sc == ScopeProject && !trusted {
+		if sc, ok := ScopeFor(c.Type); ok && sc == ScopeProject && (!trusted || !stillTrusted) {
 			continue
 		}
 		allowed = append(allowed, c)
 	}
-	applied, skipped, err := e.store.Apply(expected, allowed)
+	applied, skipped, err := e.store.apply(ctx, snapshot.versions, allowed, &stamp)
 	for _, s := range skipped {
 		logx.Dev().Info("记忆变更跳过", "why", s)
 	}
@@ -247,10 +327,10 @@ func (e *Extractor) extract(turns []Turn, trusted bool) (int, error) {
 }
 
 // renderNotes 现有笔记摘要清单(名称、类型、一句话描述),受条数上限。
-func renderNotes(s *Store, scopes []Scope) string {
+func renderNotes(byScope map[Scope][]Note, scopes []Scope) string {
 	var sb strings.Builder
 	for _, sc := range scopes {
-		notes, _ := s.Notes(sc)
+		notes := byScope[sc]
 		if len(notes) == 0 {
 			continue
 		}

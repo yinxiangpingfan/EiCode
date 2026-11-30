@@ -2,7 +2,6 @@ package store
 
 import (
 	"encoding/json"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,7 +23,7 @@ func setup(t *testing.T) string {
 
 func TestCreateAppendRestore(t *testing.T) {
 	root := setup(t)
-	cwd := "/Users/x/work/demo"
+	cwd := t.TempDir()
 
 	s1, err := Open(cwd, "anthropic", "claude-sonnet-4")
 	if err != nil {
@@ -52,6 +51,9 @@ func TestCreateAppendRestore(t *testing.T) {
 	}
 
 	// 重新打开:应恢复同一会话
+	if err := s1.Close(); err != nil {
+		t.Fatal(err)
+	}
 	s2, err := Open(cwd, "anthropic", "claude-sonnet-4")
 	if err != nil {
 		t.Fatalf("重开: %v", err)
@@ -67,36 +69,50 @@ func TestCreateAppendRestore(t *testing.T) {
 		t.Errorf("思考块应保留在会话记录: %+v", s2.History[1].Blocks)
 	}
 
-	// 文件落在按项目分组的目录
-	wantDir := filepath.Join(root, "projects", "-Users-x-work-demo")
-	ents, _ := os.ReadDir(wantDir)
-	if len(ents) != 1 || !strings.HasPrefix(ents[0].Name(), "session-") {
-		t.Fatalf("会话文件应按项目分组: %v", ents)
+	// 文件落在按项目分组的目录:JSONL、派生的 meta sidecar 和元数据锁。
+	wantDir := filepath.Join(root, "projects", encodeCwd(cwd))
+	ents, err := os.ReadDir(wantDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawJSONL, sawMeta, sawLock bool
+	for _, e := range ents {
+		switch {
+		case strings.HasPrefix(e.Name(), "session-") && strings.HasSuffix(e.Name(), ".jsonl"):
+			sawJSONL = true
+		case strings.HasSuffix(e.Name(), metaName):
+			sawMeta = true
+		case e.Name() == metaLockName && e.Type().IsRegular():
+			sawLock = true
+		}
+	}
+	if len(ents) != 3 || !sawJSONL || !sawMeta || !sawLock {
+		t.Fatalf("应有 JSONL、meta sidecar 与锁文件: %v", ents)
 	}
 }
 
 func TestPerProjectIsolation(t *testing.T) {
 	setup(t)
-	a, _ := Open("/p/alpha", "openai", "gpt-4o")
-	b, _ := Open("/p/beta", "openai", "gpt-4o")
-	defer a.Close()
-	defer b.Close()
-	a.AppendTurn(Turn{TS: time.Now(), User: "A 项目问题",
-		Blocks: []llm.Block{{Kind: llm.BlockText, Text: "A 回答"}}})
-
-	b2, _ := Open("/p/beta", "openai", "gpt-4o")
-	defer b2.Close()
-	if len(b2.History) != 0 {
-		t.Fatalf("B 项目不应看到 A 项目历史: %d", len(b2.History))
+	a := openFixture(t, t.TempDir(), "")
+	b := openFixture(t, t.TempDir(), "")
+	if err := a.AppendTurn(Turn{TS: time.Now(), User: "A 项目问题",
+		Blocks: []llm.Block{{Kind: llm.BlockText, Text: "A 回答"}}}); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+	b2 := openFixture(t, b.Cwd, "")
+	if b2.ID != b.ID || len(b2.History) != 0 {
+		t.Fatalf("B 项目应恢复自己的空会话: %s, %d", b2.ID, len(b2.History))
 	}
 }
 
 func TestNewFile(t *testing.T) {
 	setup(t)
-	s, _ := Open("/p/x", "anthropic", "m")
-	defer s.Close()
-	s.AppendTurn(Turn{TS: time.Now(), User: "q",
-		Blocks: []llm.Block{{Kind: llm.BlockText, Text: "a"}}})
+	s := openFixture(t, t.TempDir(), "")
+	if err := s.AppendTurn(Turn{TS: time.Now(), User: "q",
+		Blocks: []llm.Block{{Kind: llm.BlockText, Text: "a"}}}); err != nil {
+		t.Fatal(err)
+	}
 	oldID := s.ID
 	if err := s.NewFile(); err != nil {
 		t.Fatalf("NewFile: %v", err)
@@ -114,11 +130,15 @@ func TestEncodeCwd(t *testing.T) {
 
 func TestCorruptFallsBackToNew(t *testing.T) {
 	root := setup(t)
-	cwd := "/p/bad"
+	cwd := t.TempDir()
 	dir := filepath.Join(root, "projects", encodeCwd(cwd))
-	os.MkdirAll(dir, 0o755)
-	os.WriteFile(filepath.Join(dir, "session-20250101-000000-abc.jsonl"),
-		[]byte("not-json\n"), 0o600)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "session-20250101-000000-abc.jsonl")
+	if err := os.WriteFile(p, []byte("not-json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	s, err := Open(cwd, "anthropic", "m")
 	if err != nil {
@@ -128,8 +148,8 @@ func TestCorruptFallsBackToNew(t *testing.T) {
 	if len(s.History) != 0 || s.file == nil {
 		t.Fatalf("损坏会话应回退新会话: %d", len(s.History))
 	}
-	if s.ID == "abc" {
-		t.Fatalf("不应复用损坏会话 id")
+	if s.ID == "abc" || s.Archive() == p || archiveText(t, p) != "not-json\n" {
+		t.Fatal("archive without identity must be preserved intact")
 	}
 }
 
@@ -140,7 +160,8 @@ func TestTurnMessagesRoundTrip(t *testing.T) {
 	logx.Init(dir, "off")
 	defer func() { rootOverride = "" }()
 
-	s, err := Open("/proj/x", "anthropic", "claude")
+	cwd := t.TempDir()
+	s, err := Open(cwd, "anthropic", "claude")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +187,7 @@ func TestTurnMessagesRoundTrip(t *testing.T) {
 	s.Close()
 
 	// 重新打开:历史应含全部 4 条消息,块字段完整
-	s2, err := Open("/proj/x", "anthropic", "claude")
+	s2, err := Open(cwd, "anthropic", "claude")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,14 +224,10 @@ func TestLegacyTurnCompat(t *testing.T) {
 	defer func() { rootOverride = "" }()
 
 	// 手工构造一个旧格式会话文件
-	projDir := filepath.Join(dir, "projects", encodeCwd("/proj/legacy"))
-	os.MkdirAll(projDir, 0o755)
-	f, _ := os.Create(filepath.Join(projDir, "session-20250101-000000-abc123.jsonl"))
-	io.WriteString(f, `{"type":"meta","id":"abc123","started_at":"2025-01-01T00:00:00Z","cwd":"/proj/legacy","provider":"anthropic","model":"claude","version":"0.1.0"}`+"\n")
-	io.WriteString(f, `{"type":"turn","ts":"2025-01-01T00:00:01Z","user":"旧问题","blocks":[{"kind":"thinking","text":"旧思考"},{"kind":"text","text":"旧回答"}],"usage":{"input_tokens":1,"output_tokens":2,"cached_tokens":0,"elapsed_ms":10}}`+"\n")
-	f.Close()
-
-	s, err := Open("/proj/legacy", "anthropic", "claude")
+	cwd := t.TempDir()
+	writeArchive(t, archiveDir(t, cwd), cwd, "abc123",
+		`{"type":"turn","ts":"2025-01-01T00:00:01Z","user":"旧问题","blocks":[{"kind":"thinking","text":"旧思考"},{"kind":"text","text":"旧回答"}],"usage":{"input_tokens":1,"output_tokens":2,"cached_tokens":0,"elapsed_ms":10}}`)
+	s, err := Open(cwd, "anthropic", "claude")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,8 +250,7 @@ func TestLegacyTurnCompat(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Close()
-	s2, _ := Open("/proj/legacy", "anthropic", "claude")
-	defer s2.Close()
+	s2 := openFixture(t, cwd, "abc123")
 	if len(s2.History) != 4 {
 		t.Fatalf("混写应 4 条: %d", len(s2.History))
 	}
@@ -286,11 +302,9 @@ func TestPermEvidenceRoundTrip(t *testing.T) {
 }
 
 func TestToolResultSpillRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	s, err := create(dir, dir, "p", "m")
-	if err != nil {
-		t.Fatal(err)
-	}
+	setup(t)
+	cwd := t.TempDir()
+	s := openFixture(t, cwd, "")
 	tr := &llm.ToolResult{ToolID: "1", Name: "bash", Content: "head…tail", Spill: "/x/tool-results/bash-1.txt"}
 	if err := s.AppendTurn(Turn{TS: time.Now(), User: "u", Messages: []llm.Message{
 		{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockToolUse, ToolUse: &llm.ToolUse{ID: "1", Name: "bash", Input: json.RawMessage(`{}`)}}}},
@@ -298,7 +312,8 @@ func TestToolResultSpillRoundTrip(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	loaded := loadLatest(dir, dir, "p", "m")
+	s.Close()
+	loaded := openFixture(t, cwd, s.ID)
 	var got string
 	for _, m := range loaded.History {
 		for _, b := range m.Blocks {
@@ -313,11 +328,9 @@ func TestToolResultSpillRoundTrip(t *testing.T) {
 }
 
 func TestToolResultImagesRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	s, err := create(dir, dir, "p", "m")
-	if err != nil {
-		t.Fatal(err)
-	}
+	setup(t)
+	cwd := t.TempDir()
+	s := openFixture(t, cwd, "")
 	imgs := []llm.Image{{MIMEType: "image/png", Data: []byte("png-bytes"), Path: "/tmp/eicode/images/1.png"}}
 	if err := s.AppendTurn(Turn{TS: time.Now(), User: "u", Messages: []llm.Message{
 		{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockToolUse, ToolUse: &llm.ToolUse{ID: "1", Name: "codemode", Input: json.RawMessage(`{"code":"image(x)"}`)}}}},
@@ -325,7 +338,8 @@ func TestToolResultImagesRoundTrip(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	loaded := loadLatest(dir, dir, "p", "m")
+	s.Close()
+	loaded := openFixture(t, cwd, s.ID)
 	var got []llm.Image
 	for _, m := range loaded.History {
 		for _, b := range m.Blocks {

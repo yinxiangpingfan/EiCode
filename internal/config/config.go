@@ -45,6 +45,14 @@ type Log struct {
 	Dev string `yaml:"dev"` // off | info | debug,缺省 info
 }
 
+// SessionSummary 会话列表的后台语义摘要开关(与自动记忆开关无关)。
+type SessionSummary struct {
+	Enabled *bool `yaml:"enabled"` // nil = 默认开启
+}
+
+// IsEnabled 缺省开启。
+func (s SessionSummary) IsEnabled() bool { return s.Enabled == nil || *s.Enabled }
+
 // MCP MCP server 列表(mcp.servers),按名称映射。
 type MCP struct {
 	Servers map[string]*MCPServer `yaml:"servers"`
@@ -120,6 +128,9 @@ type Config struct {
 	APIKey   string   `yaml:"api_key"`
 	Thinking Thinking `yaml:"thinking"`
 	Log      Log      `yaml:"log"`
+
+	// SessionSummary 后台会话摘要(默认开启;关闭后列表只用本地标题与摘录)。
+	SessionSummary SessionSummary `yaml:"session_summary"`
 
 	// MaxModelCalls 每次用户请求的模型调用上限(正整数;缺省 100)。
 	MaxModelCalls int `yaml:"max_model_calls"`

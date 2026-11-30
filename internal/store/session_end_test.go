@@ -4,7 +4,6 @@ package store
 import (
 	"bufio"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +19,8 @@ func TestTurnEndPersisted(t *testing.T) {
 	logx.Init(dir, "off")
 	defer func() { rootOverride = "" }()
 
-	s, err := Open("/proj/end", "anthropic", "claude")
+	cwd := t.TempDir()
+	s, err := Open(cwd, "anthropic", "claude")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +38,7 @@ func TestTurnEndPersisted(t *testing.T) {
 	s.Close()
 
 	// 文件里应带 end 字段
-	f, err := os.Open(filepath.Join(dir, "projects", encodeCwd("/proj/end"), latestSession(t, dir+"/projects/"+encodeCwd("/proj/end"))))
+	f, err := os.Open(s.Archive())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestTurnEndPersisted(t *testing.T) {
 	}
 
 	// 恢复:历史照常重建,旧记录无 end 也不报错
-	s2, err := Open("/proj/end", "anthropic", "claude")
+	s2, err := Open(cwd, "anthropic", "claude")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,19 +68,4 @@ func TestTurnEndPersisted(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("无 End 的旧式 Turn 应兼容: %v", err)
 	}
-}
-
-func latestSession(t *testing.T, dir string) string {
-	t.Helper()
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range ents {
-		if strings.HasPrefix(e.Name(), "session-") && strings.HasSuffix(e.Name(), ".jsonl") {
-			return e.Name()
-		}
-	}
-	t.Fatal("无会话文件")
-	return ""
 }
