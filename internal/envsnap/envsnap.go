@@ -120,20 +120,13 @@ func knownOutsideWorktree(ctx context.Context, cwd, stderr string) bool {
 // A discovery miss can also mean an unusable .git entry. Check only the
 // directories Git searched, excluding its reported mount boundary or ceiling.
 func noGitMarker(ctx context.Context, cwd, mountBoundary string) bool {
-	if !filepath.IsAbs(cwd) {
-		base, err := os.Getwd()
-		if err != nil {
-			return false
-		}
-		cwd = base + string(os.PathSeparator) + cwd
-	}
-	dir, err := filepath.EvalSymlinks(cwd)
-	if err != nil {
-		return false
-	}
 	var ceilings []string
 	if mountBoundary == "" {
 		ceilings = gitCeilings(os.Getenv("GIT_CEILING_DIRECTORIES"))
+	}
+	dir, err := discoveryCwd(ctx, cwd, mountBoundary != "" || len(ceilings) > 0)
+	if err != nil {
+		return false
 	}
 	for ctx.Err() == nil {
 		if _, err := os.Lstat(filepath.Join(dir, ".git")); !errors.Is(err, os.ErrNotExist) {
@@ -149,6 +142,34 @@ func noGitMarker(ctx context.Context, cwd, mountBoundary string) bool {
 		dir = parent
 	}
 	return false
+}
+
+func discoveryCwd(ctx context.Context, cwd string, hasBoundary bool) (string, error) {
+	if runtime.GOOS == "darwin" && hasBoundary {
+		// Unlike EvalSymlinks, getcwd uses the directory's physical spelling on macOS.
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "/bin/pwd", "-P")
+		cmd.Dir = cwd
+		cmd.WaitDelay = 100 * time.Millisecond
+		out, err := cmd.Output()
+		if err != nil {
+			return "", err
+		}
+		path := strings.TrimSuffix(string(out), "\n")
+		if !filepath.IsAbs(path) {
+			return "", errors.New("pwd did not return an absolute working directory")
+		}
+		return path, ctx.Err()
+	}
+	if !filepath.IsAbs(cwd) {
+		base, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		cwd = base + string(os.PathSeparator) + cwd
+	}
+	return filepath.EvalSymlinks(cwd)
 }
 
 func gitCeilings(value string) []string {

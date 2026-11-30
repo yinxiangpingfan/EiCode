@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -150,6 +151,42 @@ func TestProbeGitAtDiscoveryCeiling(t *testing.T) {
 	if state, known := ProbeGit(cwd); !known || state.Repo {
 		t.Fatalf("marker at the excluded Git discovery ceiling: %+v, known=%v", state, known)
 	}
+}
+
+func TestProbeGitAtDiscoveryCeilingWithCaseAlias(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("exercises macOS physical working-directory spelling")
+	}
+	root := t.TempDir()
+	project := filepath.Join(root, "project")
+	cwd := filepath.Join(project, "nested")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	git(t, project, "init", "-q")
+	aliasedCwd := filepath.Join(root, "PROJECT", "nested")
+	if _, err := os.Stat(aliasedCwd); os.IsNotExist(err) {
+		t.Skip("requires a case-insensitive test filesystem")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("physical ceiling excludes marker", func(t *testing.T) {
+		t.Setenv("GIT_CEILING_DIRECTORIES", project)
+		if state, known := ProbeGit(aliasedCwd); !known || state.Repo {
+			t.Fatalf("cwd alias must not bypass the discovery ceiling: %+v, known=%v", state, known)
+		}
+	})
+	t.Run("noncanonical ceiling does not hide broken metadata", func(t *testing.T) {
+		if err := os.WriteFile(filepath.Join(project, ".git", "HEAD"), []byte("broken HEAD\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// An empty entry tells Git that the following path is already canonical.
+		t.Setenv("GIT_CEILING_DIRECTORIES", string(os.PathListSeparator)+filepath.Join(root, "PROJECT"))
+		if state, known := ProbeGit(cwd); known {
+			t.Fatalf("ceiling alias must not exclude metadata Git inspected: %+v", state)
+		}
+	})
 }
 
 // git 探测:仓库识别、HEAD、脏计数。
