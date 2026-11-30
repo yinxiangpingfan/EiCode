@@ -107,16 +107,18 @@ func (r *runner) applyCompact(hist []llm.Message, base *int, res compact.Result)
 }
 
 // CompactNow 手动压缩(/compact):不受熔断限制;成功返回新历史,true。
-func (cs *compactState) CompactNow(ctx context.Context, hist []llm.Message, syntheticPrefix ...int) ([]llm.Message, compact.Result, bool) {
-	res := cs.co.Compact(ctx, hist, compact.TriggerManual, syntheticPrefix...)
+// focus 为可选的压缩说明(/compact 后的自由文本,已去两端空白;空 = 默认摘要)。
+func (cs *compactState) CompactNow(ctx context.Context, hist []llm.Message, focus string, syntheticPrefix ...int) ([]llm.Message, compact.Result, bool) {
+	res := cs.co.CompactWithFocus(ctx, hist, compact.TriggerManual, focus, syntheticPrefix...)
 	if !res.OK {
 		return hist, res, false
 	}
 	return cs.replace(hist, res), res, true
 }
 
-// Compact 手动压缩入口(TUI /compact):跑一次压缩并通过事件流交付结果。
-func (a *Agent) Compact(ctx context.Context, history []llm.Message, syntheticPrefix ...int) <-chan Event {
+// Compact 手动压缩入口(TUI /compact [压缩说明]):跑一次压缩并通过事件流交付结果。
+// focus 只附进这一次摘要请求,不创建用户轮,也不写入历史。
+func (a *Agent) Compact(ctx context.Context, history []llm.Message, focus string, syntheticPrefix ...int) <-chan Event {
 	ch := make(chan Event, 8)
 	go func() {
 		defer close(ch)
@@ -124,7 +126,7 @@ func (a *Agent) Compact(ctx context.Context, history []llm.Message, syntheticPre
 			ch <- Event{Kind: EventCompactDone, Err: fmt.Errorf("压缩未启用")}
 			return
 		}
-		_, res, ok := a.cmp.CompactNow(ctx, history, syntheticPrefix...)
+		_, res, ok := a.cmp.CompactNow(ctx, history, focus, syntheticPrefix...)
 		ev := Event{Kind: EventCompactDone, Err: res.Err}
 		if ok {
 			ev.Compact = &res

@@ -11,7 +11,19 @@ import (
 const CompactSystemPrompt = `You are performing a CONTEXT COMPACTION for a coding assistant conversation. You MUST NOT call any tools — output plain text only. You will receive a transcript of an earlier part of the session and produce a structured summary that lets the assistant continue the work with full continuity. Do not add anything that is not supported by the transcript; when the transcript does not contain a detail, say so instead of guessing.`
 
 // CompactUserPrompt 摘要请求的用户指令(含转录正文)。结尾再次强调禁止调用任何工具。
-func CompactUserPrompt(transcript string) string {
+// focus 非空时(手动 /compact <压缩说明>)附上本次压缩重点:只引导模型优先提取有转录依据的相关信息,
+// 九段结构与「全部用户消息」原文保留的要求不变。
+func CompactUserPrompt(transcript, focus string) string {
+	var focusBlock string
+	if f := strings.TrimSpace(focus); f != "" {
+		focusBlock = `Focus for this compaction: the user asked to prioritise the following. Within the nine sections, give more detail to parts of the transcript that relate to it. Do not invent anything the transcript does not contain; section 6 still lists every user message verbatim.
+
+<focus>
+` + f + `
+</focus>
+
+`
+	}
 	return `Your task is to create a detailed summary of the conversation so far, concentrating on the parts that matter for continuing the work. The transcript is between the <transcript> tags.
 
 First, write your working notes inside <analysis>...</analysis>: go through the transcript chronologically and note what was asked, what was done, what failed and how it was fixed. This section is scratch work and will be discarded.
@@ -30,7 +42,7 @@ Then write the formal summary inside <summary>...</summary> with EXACTLY these n
 
 Rules: be precise and concrete; quote exact paths, identifiers, error messages and commands; prefer bullet points; write in the language the user used. Do not call any tools. Output only the <analysis> and <summary> blocks.
 
-<transcript>
+` + focusBlock + `<transcript>
 ` + strings.TrimSpace(transcript) + `
 </transcript>
 

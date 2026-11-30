@@ -82,7 +82,9 @@ func ExtractSummary(out string) (string, error) {
 // ────────────────────────────── 摘要请求与降级重试 ──────────────────────────────
 
 // Generate 对旧段消息生成摘要;失败返回 error(调用方按熔断计数)。
-func (s *Summarizer) Generate(ctx context.Context, old []llm.Message) (*Summary, error) {
+// focus 非空时为手动 /compact 附带的压缩说明:附进摘要请求,每次降级重试都继续携带;
+// 只影响这一次摘要,不进入历史或持久化记录。
+func (s *Summarizer) Generate(ctx context.Context, old []llm.Message, focus ...string) (*Summary, error) {
 	if len(old) == 0 {
 		return nil, errors.New("没有可摘要的消息")
 	}
@@ -101,7 +103,7 @@ func (s *Summarizer) Generate(ctx context.Context, old []llm.Message) (*Summary,
 		if len(cur) == 0 {
 			return nil, errors.New("没有可摘要的消息")
 		}
-		res, err := s.generateOnce(ctx, cur)
+		res, err := s.generateOnce(ctx, cur, focus...)
 		if err == nil {
 			return res, nil
 		}
@@ -126,9 +128,9 @@ func (s *Summarizer) Generate(ctx context.Context, old []llm.Message) (*Summary,
 }
 
 // generateOnce 发起一次摘要请求并解析结果。
-func (s *Summarizer) generateOnce(ctx context.Context, old []llm.Message) (*Summary, error) {
+func (s *Summarizer) generateOnce(ctx context.Context, old []llm.Message, focus ...string) (*Summary, error) {
 	req := llm.Request{
-		History:  buildSummaryInput(old),
+		History:  buildSummaryInput(old, focus...),
 		System:   prompts.CompactSystemPrompt,
 		Tools:    nil, // 首尾双重禁工具之外,声明层也不给工具
 		Thinking: nil, // 关闭思考:用 <analysis> 草稿替代
@@ -164,9 +166,13 @@ func (s *Summarizer) generateOnce(ctx context.Context, old []llm.Message) (*Summ
 	return &Summary{Text: summary, Usage: done.Usage}, nil
 }
 
-// buildSummaryInput 把待摘要的旧段作为一条 user 消息交给模型(附摘要指令)。
-func buildSummaryInput(old []llm.Message) []llm.Message {
-	return []llm.Message{{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: prompts.CompactUserPrompt(transcript(old))}}}}
+// buildSummaryInput 把待摘要的旧段作为一条 user 消息交给模型(附摘要指令与可选的压缩说明)。
+func buildSummaryInput(old []llm.Message, focus ...string) []llm.Message {
+	f := ""
+	if len(focus) > 0 {
+		f = focus[0]
+	}
+	return []llm.Message{{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: prompts.CompactUserPrompt(transcript(old), f)}}}}
 }
 
 // transcript 把旧段消息渲染为纯文本转录(角色 + 内容),供摘要模型阅读。

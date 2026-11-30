@@ -125,6 +125,17 @@ type Result struct {
 // Compact 执行一次 L2 压缩:切分 → 摘要 → 边界提示 → 重注入 → 保留近期原文。
 // manual=true 时不受熔断限制且成功后重置熔断;失败按熔断计数(手动失败也计数,但不影响再次手动)。
 func (c *Compactor) Compact(ctx context.Context, hist []llm.Message, trigger Trigger, syntheticPrefix ...int) Result {
+	return c.compact(ctx, hist, trigger, "", syntheticPrefix...)
+}
+
+// CompactWithFocus 同 Compact,但把 focus(手动 /compact <压缩说明>)附进摘要请求。
+// focus 只影响这一次摘要:每次降级重试都携带,不进入历史、检查点或持久化记录;
+// 自动与响应式压缩走 Compact,始终使用默认摘要指令。
+func (c *Compactor) CompactWithFocus(ctx context.Context, hist []llm.Message, trigger Trigger, focus string, syntheticPrefix ...int) Result {
+	return c.compact(ctx, hist, trigger, focus, syntheticPrefix...)
+}
+
+func (c *Compactor) compact(ctx context.Context, hist []llm.Message, trigger Trigger, focus string, syntheticPrefix ...int) Result {
 	sp := SplitHistory(hist, syntheticPrefix...)
 	if len(sp.Old) == 0 {
 		return Result{Trigger: trigger, Err: fmt.Errorf("没有可压缩的旧历史")}
@@ -133,7 +144,7 @@ func (c *Compactor) Compact(ctx context.Context, hist []llm.Message, trigger Tri
 		return Result{Trigger: trigger, Err: fmt.Errorf("自动压缩已熔断")}
 	}
 	before := EstimateHistory(sp.Old)
-	res, err := c.summ.Generate(ctx, sp.Old)
+	res, err := c.summ.Generate(ctx, sp.Old, focus)
 	if err != nil {
 		if trigger != TriggerManual && ctx.Err() == nil {
 			c.breaker.RecordFailure()

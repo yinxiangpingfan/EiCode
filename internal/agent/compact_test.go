@@ -229,7 +229,7 @@ func TestBreakerTripsAndManualResets(t *testing.T) {
 	fp.sumErrs = nil
 	fp.summaries = []string{"<summary>ok</summary>"}
 	fp.sumIdx = 0
-	_, res, ok := a.cmp.CompactNow(context.Background(), hist)
+	_, res, ok := a.cmp.CompactNow(context.Background(), hist, "")
 	if !ok || !res.OK {
 		t.Fatalf("手动压缩应成功: %+v", res)
 	}
@@ -259,7 +259,7 @@ func TestManualCompactStream(t *testing.T) {
 	a := New(fp, tools, nil)
 	a.EnableCompaction(CompactConfig{Model: "unknown"})
 	var evs []Event
-	for ev := range a.Compact(context.Background(), longHistory(30)) {
+	for ev := range a.Compact(context.Background(), longHistory(30), "") {
 		evs = append(evs, ev)
 	}
 	if len(evs) != 1 || evs[0].Kind != EventCompactDone || evs[0].Compact == nil || !evs[0].Compact.OK {
@@ -454,5 +454,113 @@ func TestMidTurnCompactPreservesRawTurn(t *testing.T) {
 		if m.Text() == "ORIGINAL_USER_INPUT" {
 			t.Fatal("model context still contains the compacted raw user message")
 		}
+	}
+}
+
+// 手动压缩的压缩说明(/compact <说明>):附进这一次摘要请求;无参或全空白说明与默认请求字节一致;
+// 摘要自身超限降级重试时每次都携带;说明不进入正式摘要或压缩消息;自动压缩走默认指令不携带。
+func TestManualCompactFocus(t *testing.T) {
+	sumReqs := func(p *scriptedProvider) []llm.Request {
+		var out []llm.Request
+		for _, r := range p.reqs {
+			if len(r.Tools) == 0 && strings.HasPrefix(r.System, "You are performing a CONTEXT COMPACTION") {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+	tools, _ := tool.Builtin(t.TempDir())
+	newAgent := func(fp *scriptedProvider) *Agent {
+		a := New(fp, tools, nil)
+		a.EnableCompaction(CompactConfig{Model: "unknown"})
+		return a
+	}
+	body := func(r llm.Request) string { return r.History[0].Text() }
+
+	// 无参:关闭思考、不带 focus。
+	fp := &scriptedProvider{summaries: []string{"<summary>\n1. Primary Request: 默认\n</summary>"}}
+	for range newAgent(fp).Compact(context.Background(), longHistory(30), "") {
+	}
+	base := sumReqs(fp)
+	if len(base) != 1 || strings.Contains(body(base[0]), "<focus>") || base[0].Thinking != nil || len(base[0].Tools) != 0 {
+		t.Fatalf("无参手动压缩: %+v", base)
+	}
+
+	// 全空白说明 = 默认(字节一致)。
+	fp2 := &scriptedProvider{summaries: []string{"<summary>\n1. Primary Request: 默认\n</summary>"}}
+	for range newAgent(fp2).Compact(context.Background(), longHistory(30), "  \n ") {
+	}
+	if got := sumReqs(fp2); len(got) != 1 || body(got[0]) != body(base[0]) {
+		t.Fatal("全空白说明应与无参请求一致")
+	}
+
+	// 多行说明:原样携带(保留内部换行),不进入正式摘要或压缩消息。
+	fp3 := &scriptedProvider{summaries: []string{"<summary>\n1. Primary Request: 侧重点\n</summary>"}}
+	focus := "重点保留数据库迁移决策\n和待办"
+	var done Event
+	for ev := range newAgent(fp3).Compact(context.Background(), longHistory(30), focus) {
+		done = ev
+	}
+	if reqs := sumReqs(fp3); len(reqs) != 1 || !strings.Contains(body(reqs[0]), "<focus>\n"+focus+"\n</focus>") {
+		t.Fatalf("摘要请求应原样携带多行说明:\n%s", body(reqs[0]))
+	}
+	if done.Compact == nil || !done.Compact.OK || strings.Contains(done.Compact.Summary, focus) {
+		t.Fatalf("说明不应进入正式摘要: %+v", done)
+	}
+	for _, m := range done.Compact.Messages {
+		if strings.Contains(m.Text(), focus) {
+			t.Fatal("说明不应进入压缩消息")
+		}
+	}
+
+	// 摘要自身超限 → 丢弃最旧轮次重试:重试请求也携带同一段说明,并最终成功。
+	fp4 := &scriptedProvider{
+		sumErrs:   []error{errString("prompt_too_long: too long")},
+		summaries: []string{"", "<summary>\n1. Primary Request: 重试后\n</summary>"},
+	}
+	var done4 Event
+	for ev := range newAgent(fp4).Compact(context.Background(), longHistory(30), "只看部署步骤") {
+		done4 = ev
+	}
+	reqs4 := sumReqs(fp4)
+	if len(reqs4) < 2 || done4.Compact == nil || !done4.Compact.OK {
+		t.Fatalf("超限后应降级重试并成功: reqs=%d done=%+v", len(reqs4), done4)
+	}
+	for i, r := range reqs4 {
+		if !strings.Contains(body(r), "只看部署步骤") {
+			t.Fatalf("第 %d 次摘要请求应携带说明", i)
+		}
+	}
+
+	// 旧段为空:不发起摘要请求,报没有可压缩的旧历史。
+	fp5 := &scriptedProvider{summaries: []string{"<summary>x</summary>"}}
+	short := []llm.Message{{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "hi"}}}}
+	var done5 Event
+	for ev := range newAgent(fp5).Compact(context.Background(), short, "说明") {
+		done5 = ev
+	}
+	if done5.Compact != nil || done5.Err == nil || len(sumReqs(fp5)) != 0 {
+		t.Fatalf("旧段为空不应请求摘要: %+v", done5)
+	}
+
+	// 自动压缩走默认指令:说明不参与。
+	okTurn := doneMsg(llm.Block{Kind: llm.BlockText, Text: "ok"})
+	fp6 := &scriptedProvider{
+		rounds:    [][]llm.Event{{okTurn}},
+		summaries: []string{"<summary>\n1. Primary Request: 自动\n</summary>"},
+	}
+	a6 := New(fp6, tools, nil)
+	a6.EnableCompaction(CompactConfig{Model: "unknown", ContextWindow: 20_000, MaxOutput: 4_000})
+	hist := longHistory(40)
+	hist = append(hist, llm.Message{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "q"}}})
+	var auto int
+	for ev := range a6.Run(context.Background(), hist, RunOpts{}) {
+		if ev.Kind == EventCompact {
+			auto++
+		}
+	}
+	reqs6 := sumReqs(fp6)
+	if auto != 1 || len(reqs6) != 1 || strings.Contains(body(reqs6[0]), "<focus>") {
+		t.Fatalf("自动压缩不应携带 focus: auto=%d reqs=%d", auto, len(reqs6))
 	}
 }

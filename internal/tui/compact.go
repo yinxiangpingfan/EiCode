@@ -47,8 +47,9 @@ func itoa(n int) string {
 	return string(b[i:])
 }
 
-// compactNow /compact:空闲时手动触发一次压缩(无参);结果经事件流返回。
-func (c *ChatApp) compactNow() {
+// compactNow /compact [压缩说明]:空闲时手动触发一次压缩;结果经事件流返回。
+// focus 为命令名之后的自由文本(已去两端空白;空 = 默认摘要指令)。
+func (c *ChatApp) compactNow(focus string) {
 	if c.turn != nil {
 		c.setStatus("生成中,无法压缩")
 		return
@@ -63,7 +64,7 @@ func (c *ChatApp) compactNow() {
 	history, offset, prefix := c.session.ModelHistory()
 	c.compacting = true
 	c.compactOffset = offset
-	c.turn = c.agent.Compact(ctx, history, prefix)
+	c.turn = c.agent.Compact(ctx, history, focus, prefix)
 }
 
 // onCompact displays the checkpoint now, but saves in-flight checkpoints with the raw turn.
