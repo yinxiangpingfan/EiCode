@@ -28,19 +28,40 @@ const NoticePlanFull = `Plan mode is active. The user wants a plan, not executio
 // NoticePlanMinimal Plan 模式精简提醒(其余轮次)。
 const NoticePlanMinimal = `Plan mode is still active: read-only exploration only, deliver a plan as your final Markdown answer, do not implement or modify anything.`
 
-// NoticeGitChanged git 状态变更补发(env 快照之后的变化)。
-func NoticeGitChanged(branch, head string, dirty int) string {
-	dirtyInfo := fmt.Sprintf("%d file(s) changed", dirty)
-	if dirty == 0 {
-		dirtyInfo = "clean"
+// NoticeGitChanged reports the current Git status without rewriting the snapshot.
+func NoticeGitChanged(repo bool, branch, head string, dirty int) string {
+	return gitStateNotice("The git state of the working directory has changed since the environment snapshot: now ", repo, branch, head, dirty)
+}
+
+const gitStateResolved = "The environment snapshot did not establish the git state of the working directory. The current status is: "
+
+// NoticeGitResolved fills in the missing Git status after an interrupted probe.
+func NoticeGitResolved(repo bool, branch, head string, dirty int) string {
+	return gitStateNotice(gitStateResolved, repo, branch, head, dirty)
+}
+
+// IsGitResolution identifies the previously emitted status for an unknown snapshot.
+func IsGitResolution(reminder string) bool {
+	return strings.HasPrefix(reminder, "<system-reminder>\n"+reminderHeader+"\n\n"+gitStateResolved)
+}
+
+func gitStateNotice(prefix string, repo bool, branch, head string, dirty int) string {
+	status := "not in a Git worktree"
+	if repo {
+		status = gitRepoDetails(branch, head, dirty)
 	}
-	headInfo := head
-	if headInfo == "" {
-		headInfo = "no commits yet"
+	return prefix + status + ". Re-check files with read/glob/grep before relying on remembered contents."
+}
+
+func gitRepoDetails(branch, head string, dirty int) string {
+	if head == "" {
+		head = "no commits yet"
 	}
-	return "The git state of the working directory has changed since the environment snapshot: " +
-		"now branch " + branch + " @ " + headInfo + ", " + dirtyInfo + ". " +
-		"Re-check files with read/glob/grep before relying on remembered contents."
+	dirtyInfo := "clean"
+	if dirty != 0 {
+		dirtyInfo = fmt.Sprintf("%d file(s) changed", dirty)
+	}
+	return "branch " + branch + " @ " + head + ", " + dirtyInfo
 }
 
 // NoticeWrapUp 预算收尾指令(触顶前最后一次请求,替代拼入 System 的旧做法)。

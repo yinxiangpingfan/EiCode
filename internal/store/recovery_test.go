@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"eicode/internal/compact"
 	"eicode/internal/llm"
 )
 
@@ -150,6 +151,48 @@ func TestReplaySkipsBadMiddleLine(t *testing.T) {
 			s.Close()
 			assertModelTexts(t, openFixture(t, cwd, id), "one", "two", "three")
 		})
+	}
+}
+
+func TestReplayFailedFirstPromptMergeInvalidatesCoordinatesUntilRepair(t *testing.T) {
+	setup(t)
+	cwd := t.TempDir()
+	const id = "first-prompt-merge"
+	badTurn := turnJSON{Type: "turn", CompletesFirstPrompt: true,
+		Messages:    []msgJSON{toMsgJSON(userText("different question")), toMsgJSON(toolCall("first")), toMsgJSON(toolResult("first"))},
+		L1Decisions: []compact.L1Decision{{Key: "v1:3:0", Preview: []byte("untrusted first preview")}}}
+	laterTurn := turnJSON{Type: "turn",
+		Messages:    []msgJSON{toMsgJSON(userText("later question")), toMsgJSON(toolCall("second")), toMsgJSON(toolResult("second"))},
+		L1Decisions: []compact.L1Decision{{Key: "v1:6:0", Preview: []byte("untrusted later preview")}}}
+	checkpoint := compactJSON{Type: "compact", KeptFrom: 4, Messages: []msgJSON{toMsgJSON(userText("untrusted checkpoint"))}}
+	path := writeArchive(t, archiveDir(t, cwd), cwd, id, `{"type":"first_prompt","user":"saved prompt"}`,
+		recordLine(t, badTurn), recordLine(t, laterTurn), recordLine(t, checkpoint))
+	before := archiveText(t, path)
+	s := openFixture(t, cwd, id)
+	assertRecovered(t, s, "首条提示词合并失败")
+	assertModelTexts(t, s, "saved prompt", "different question", "", "", "later question", "", "")
+	if len(s.History) != 7 || s.ArchivedTurns() != 2 || len(s.L1Decisions()) != 0 || len(s.Compactions()) != 0 {
+		t.Fatal("replay must preserve readable records but skip unverified decisions and checkpoints")
+	}
+
+	decision := compact.L1Decision{Key: "v1:9:0", Preview: []byte("verified preview")}
+	if err := s.AppendTurn(Turn{Messages: []llm.Message{userText("resumed"), toolCall("third"), toolResult("third")},
+		L1Decisions: []compact.L1Decision{decision}, Compactions: []Compact{{KeptFrom: 7, Messages: []llm.Message{userText("verified checkpoint")}}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if raw := archiveText(t, path); !strings.HasPrefix(raw, before) || strings.Count(raw, `"type":"repair"`) != 1 {
+		t.Fatalf("repair should append one baseline without changing earlier records: %s", raw)
+	}
+	s = openFixture(t, cwd, id)
+	view, offset, prefix := s.ModelHistory()
+	ds, cps := s.L1Decisions(), s.Compactions()
+	if len(s.History) != 10 || s.ArchivedTurns() != 3 || len(view) != 4 || view[0].Text() != "verified checkpoint" ||
+		view[1].Text() != "resumed" || offset != 6 || prefix != 1 || len(cps) != 1 || cps[0].KeptFrom != 7 ||
+		len(ds) != 1 || ds[0].Key != decision.Key || string(ds[0].Preview) != string(decision.Preview) {
+		t.Fatalf("expected only verified coordinates after repair: view=%v offset=%d prefix=%d decisions=%+v checkpoints=%+v", view, offset, prefix, ds, cps)
 	}
 }
 

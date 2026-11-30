@@ -17,10 +17,11 @@ import (
 
 // Snapshot 一次环境采集的完整结果。
 type Snapshot struct {
-	Cwd  string
-	OS   string // runtime.GOOS/GOARCH
-	Date string // 采集时刻,2006-01-02 15:04
-	Git  GitState
+	Cwd        string
+	OS         string // runtime.GOOS/GOARCH
+	Date       string // 采集时刻,2006-01-02 15:04
+	Git        GitState
+	GitUnknown bool
 }
 
 // GitState git 仓库的可比较状态摘要;非 git 目录 Repo=false。
@@ -43,20 +44,20 @@ func Gather(cwd string) Snapshot {
 
 // GatherContext lets the first turn cancel its Git probes from the TUI.
 func GatherContext(ctx context.Context, cwd string) Snapshot {
+	git := ProbeGitContext(ctx, cwd)
 	return Snapshot{
-		Cwd:  cwd,
-		OS:   runtime.GOOS + "/" + runtime.GOARCH,
-		Date: time.Now().Format("2006-01-02 15:04"),
-		Git:  probeGit(ctx, cwd),
+		Cwd: cwd, OS: runtime.GOOS + "/" + runtime.GOARCH,
+		Date: time.Now().Format("2006-01-02 15:04"), Git: git, GitUnknown: ctx.Err() != nil,
 	}
 }
 
 // ProbeGit 探测 cwd 的 git 状态;每条子命令 2s 超时,失败视为非仓库。
 func ProbeGit(cwd string) GitState {
-	return probeGit(context.Background(), cwd)
+	return ProbeGitContext(context.Background(), cwd)
 }
 
-func probeGit(ctx context.Context, cwd string) GitState {
+// ProbeGitContext bounds each probe and also stops on turn cancellation.
+func ProbeGitContext(ctx context.Context, cwd string) GitState {
 	inside, err := runGitProbe(ctx, cwd, "rev-parse", "--is-inside-work-tree")
 	if err != nil || strings.TrimSpace(inside) != "true" {
 		return GitState{}
@@ -84,7 +85,7 @@ func (s Snapshot) Message() llm.Message {
 		Role:   llm.RoleUser,
 		Origin: llm.OriginEnv,
 		Blocks: []llm.Block{{Kind: llm.BlockText, Text: prompts.EnvBlock(
-			s.Cwd, s.OS, s.Date, s.Git.Repo, s.Git.Branch, s.Git.Head, s.Git.Dirty,
+			s.Cwd, s.OS, s.Date, s.Git.Repo, s.Git.Branch, s.Git.Head, s.Git.Dirty, s.GitUnknown,
 		)}},
 	}
 }
@@ -103,6 +104,9 @@ func runGitProbe(parent context.Context, cwd string, args ...string) (string, er
 
 // Summary 单行人类可读摘要(状态行/日志用)。
 func (s Snapshot) Summary() string {
+	if s.GitUnknown {
+		return fmt.Sprintf("%s · Git 状态未知", s.Cwd)
+	}
 	if !s.Git.Repo {
 		return fmt.Sprintf("%s · 非 git 仓库", s.Cwd)
 	}

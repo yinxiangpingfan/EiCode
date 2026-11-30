@@ -283,7 +283,11 @@ func loadItem(a archiveCandidate) (ListItem, bool) {
 	m := a.header
 	it := ListItem{Archive: a.path, ID: m.ID, Cwd: m.Cwd, Provider: m.Provider, Model: m.Model, LastActiveAt: a.info.ModTime()}
 	it.CreatedAt, _ = time.Parse(time.RFC3339, m.StartedAt)
+	var customTitle string
 	if side := readMeta(a.path); side != nil && side.ID == m.ID && side.Cwd == m.Cwd {
+		if side.TitleSource == TitleCustom {
+			customTitle = side.Title
+		}
 		exact := side.ArchiveSize == a.info.Size() && side.ArchiveMtime.Equal(a.info.ModTime())
 		legacy := side.ArchiveSize == 0 && side.ArchiveMtime.IsZero()
 		// Old sidecars can still supply presentation data, but not prove a saved record exists.
@@ -297,19 +301,23 @@ func loadItem(a archiveCandidate) (ListItem, bool) {
 			return it, false
 		}
 	}
-	first, renamed, count, empty := lightRead(a)
-	if renamed != "" {
+	first, renamed, count, complete, empty := lightRead(a)
+	switch {
+	case !complete && customTitle != "":
+		// A prefix can contain an older rename than the sidecar.
+		it.Title = customTitle
+	case renamed != "":
 		it.Title = renamed
-	} else if it.Title == "" {
+	case it.Title == "":
 		it.Title = titleOf(first)
 	}
 	it.MessageCount = max(it.MessageCount, count)
 	return it, empty
 }
 
-// lightRead scans committed records for a title and only reports an empty archive
-// when it reaches EOF before the limit without a first prompt or turn.
-func lightRead(a archiveCandidate) (first, renamed string, count int, empty bool) {
+// lightRead scans committed records up to the preview limit. Only actual EOF
+// confirms the scan is complete or that an archive has no saved conversation.
+func lightRead(a archiveCandidate) (first, renamed string, count int, complete, empty bool) {
 	f, err := os.Open(a.path)
 	if err != nil {
 		return
@@ -325,7 +333,13 @@ func lightRead(a archiveCandidate) (first, renamed string, count int, empty bool
 	for {
 		line, err := r.ReadBytes('\n')
 		if err != nil {
-			return first, renamed, count, !saved && err == io.EOF && limit.N > 0
+			if err == io.EOF && limit.N == 0 {
+				// Probe past the limit without scanning any more records.
+				var next [1]byte
+				_, err = f.Read(next[:])
+			}
+			complete = err == io.EOF
+			return first, renamed, count, complete, complete && !saved
 		}
 		var head struct {
 			Type string `json:"type"`

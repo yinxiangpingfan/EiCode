@@ -146,6 +146,57 @@ func TestDraftIndexLegacyMetaOnlySuppliesPresentation(t *testing.T) {
 	}
 }
 
+func TestDraftIndexFallbackRenameRespectsScanCompleteness(t *testing.T) {
+	const oldTitle, newTitle = "older rename", "latest rename"
+	latest := recordLine(t, renameJSON{Type: "rename", Title: newTitle}) + "\n"
+	for _, tc := range []struct {
+		name   string
+		size   int
+		stale  bool
+		source string
+		cached string
+		want   string
+	}{
+		{"partial legacy custom", indexPreviewLimit + len(latest), false, TitleCustom, newTitle, newTitle},
+		{"partial stale custom", indexPreviewLimit + len(latest), true, TitleCustom, newTitle, newTitle},
+		{"partial legacy generated", indexPreviewLimit + len(latest), false, TitleGenerated, "generated title", oldTitle},
+		{"complete legacy custom", 0, false, TitleCustom, oldTitle, newTitle},
+		{"complete at limit", indexPreviewLimit, false, TitleCustom, oldTitle, newTitle},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setup(t)
+			cwd := t.TempDir()
+			path := writeArchive(t, archiveDir(t, cwd), cwd, "renamed", recordLine(t, renameJSON{Type: "rename", Title: oldTitle}),
+				turnLine(t, userText("first question")))
+			if tc.size > 0 {
+				pad := tc.size - len(archiveText(t, path)) - len(latest)
+				appendArchive(t, path, strings.Repeat(" ", pad-1)+"\n")
+			}
+			appendArchive(t, path, latest)
+			m := SessionMeta{ID: "renamed", Cwd: cwd, Title: tc.cached, TitleSource: tc.source,
+				Summary: "cached summary", MessageCount: 1, TurnCount: 1}
+			wantSummary := m.Summary
+			if tc.stale {
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.ArchiveSize, m.ArchiveMtime = info.Size(), info.ModTime()
+				appendArchive(t, path, "\n")
+				wantSummary = ""
+			}
+			if err := writeMeta(path, m); err != nil {
+				t.Fatal(err)
+			}
+			items, err := List(cwd)
+			if err != nil || len(items) != 1 || items[0].Title != tc.want || items[0].HasMeta != !tc.stale ||
+				items[0].Summary != wantSummary || items[0].MessageCount != 1 {
+				t.Fatalf("want title %q with unchanged cache eligibility: %+v, %v", tc.want, items, err)
+			}
+		})
+	}
+}
+
 func TestDraftIndexFallsBackOnMtimeMismatch(t *testing.T) {
 	setup(t)
 	cwd := t.TempDir()

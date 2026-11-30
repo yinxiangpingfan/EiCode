@@ -192,7 +192,7 @@ func (c *ChatApp) onMcpUpdate() {
 		return
 	}
 	hint := strings.Join(hints, ";")
-	if c.turn != nil {
+	if c.busy() {
 		c.mcpHint = strings.Join(nonEmpty(c.mcpHint, hint), ";")
 		return
 	}

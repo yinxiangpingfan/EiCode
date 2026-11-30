@@ -1,6 +1,7 @@
 package envsnap
 
 import (
+	"context"
 	"os/exec"
 	"strings"
 	"testing"
@@ -35,6 +36,15 @@ func TestSnapshotMessage(t *testing.T) {
 		if !strings.Contains(txt, want) {
 			t.Fatalf("缺 %q:\n%s", want, txt)
 		}
+	}
+}
+
+func TestCanceledSnapshotLeavesGitUnknown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	snap := GatherContext(ctx, initRepo(t))
+	if text := snap.Message().Text(); !snap.GitUnknown || !strings.Contains(text, "Git state: unknown") || strings.Contains(text, "git repo: no") {
+		t.Fatalf("canceled probe asserted a Git status: %q", text)
 	}
 }
 

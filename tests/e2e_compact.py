@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import pty
 import select
+import shlex
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -58,9 +60,15 @@ class Model:
     def __init__(self):
         self.requests = []
         self.overflows = 0
+        self.hold_prompt = None
+        self.held = threading.Event()
+        self.release = threading.Event()
 
     def reply(self, body):
         self.requests.append(body)
+        if self.hold_prompt is not None and body["messages"][-1] == message(self.hold_prompt):
+            self.held.set()
+            self.release.wait(12)
         if body["messages"][0]["content"].startswith("You are performing a CONTEXT COMPACTION"):
             transcript = body["messages"][-1]["content"]
             summary = SECOND_SUMMARY if SUMMARY in transcript else SUMMARY
@@ -116,8 +124,11 @@ def fake_provider(model):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # Cancellation/restart tests deliberately disconnect.
 
         def log_message(self, *args):
             pass
@@ -133,10 +144,10 @@ def fake_provider(model):
 
 
 class Terminal:
-    def __init__(self, binary, home, cwd, config):
+    def __init__(self, binary, home, cwd, config, extra_env=None):
         self.screen = b""
         env = {**os.environ, "HOME": str(home), "TERM": "xterm-256color",
-               "EICODE_API_KEY": "local-test-key"}
+               "EICODE_API_KEY": "local-test-key", **(extra_env or {})}
         self.fd, slave = pty.openpty()
         try:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 112, 0, 0))
@@ -206,11 +217,15 @@ class CompactE2E(unittest.TestCase):
         self.config = self.home / "config.yaml"
         self.model = Model()
         base = self.enterContext(fake_provider(self.model))
-        self.config.write_text(f"provider: openai\nmodel: e2e-fixture\nbase_url: {base}\nlog:\n  dev: off\n")
+        self.config.write_text(f"provider: openai\nmodel: e2e-fixture\nbase_url: {base}\n"
+                               "log:\n  dev: off\nsession_summary:\n  enabled: false\n")
+        data = self.home / ".eicode"
+        data.mkdir()
+        (data / "memory.yaml").write_text("enabled: false\n")
 
     @contextmanager
-    def launch(self, restored=False):
-        term = Terminal(self.binary, self.home, self.project, self.config)
+    def launch(self, restored=False, extra_env=None):
+        term = Terminal(self.binary, self.home, self.project, self.config, extra_env)
         try:
             ready = ("已恢复会话" if restored else "就绪").encode()
             term.wait_for(lambda: ready in term.screen, "startup status")
@@ -218,8 +233,11 @@ class CompactE2E(unittest.TestCase):
         finally:
             term.close()
 
+    def archives(self):
+        return list((self.home / ".eicode" / "projects").glob("*/session-*.jsonl"))
+
     def records(self):
-        files = list((self.home / ".eicode" / "projects").glob("*/session-*.jsonl"))
+        files = self.archives()
         if not files:
             return []
         # Ignore only an incomplete record while the process is writing it.
@@ -238,6 +256,75 @@ class CompactE2E(unittest.TestCase):
     def parallel_fixture(self):
         for name in ("a", "b", "c"):
             (self.project / f"{name}.txt").write_text((name * 199 + "\n") * 200)
+
+    def test_drafts_do_not_archive_until_first_send(self):
+        with self.launch() as term:
+            self.assertEqual(self.archives(), [])
+            term.send("/new")
+            term.wait_for(lambda: "已开启新会话".encode() in term.screen, "new draft")
+            term.send("/clear")
+            term.send("/rename DRAFT-TITLE")
+            term.wait_for(lambda: b"DRAFT-TITLE" in term.screen, "draft rename")
+            self.assertEqual(self.archives(), [])
+            self.assertEqual(self.model.requests, [])
+            row = self.turn(term, "FIRST-CHAT-MESSAGE")
+            self.assertTrue(row["completes_first_prompt"])
+            self.assertEqual([r["type"] for r in self.records()],
+                             ["meta", "env", "rename", "first_prompt", "turn"])
+        with self.launch(restored=True) as term:
+            self.turn(term, "NEXT-CHAT-MESSAGE")
+            self.assertEqual(self.model.requests[-1]["messages"].count(message("FIRST-CHAT-MESSAGE")), 1)
+
+    def test_unfinished_first_prompt_restores_without_resending(self):
+        prompt = "INTERRUPTED-FIRST-PROMPT"
+        self.model.hold_prompt = prompt
+        try:
+            with self.launch() as term:
+                term.send(prompt)
+                term.wait_for(self.model.held.is_set, "first request held by provider")
+                self.assertEqual([r["type"] for r in self.records()], ["meta", "env", "first_prompt"])
+                self.assertEqual(self.records()[-1]["user"], prompt)
+                term.process.kill()
+                term.process.wait(timeout=5)
+        finally:
+            self.model.release.set()
+        with self.launch(restored=True) as term:
+            term.wait_for(lambda: prompt.encode() in term.screen and "首轮未完成".encode() in term.screen,
+                          "unfinished first input restored")
+            self.turn(term, "MANUAL-FOLLOWUP")
+            self.assertEqual(len(self.model.requests), 2)
+            self.assertEqual(self.model.requests[-1]["messages"].count(message(prompt)), 1)
+
+    def test_cancel_first_preparation_preserves_first_plan_reminder(self):
+        git = shutil.which("git")
+        if git is None:
+            self.skipTest("Git is required for the slow-probe fixture")
+        subprocess.run([git, "init", "-q", self.project], check=True)
+        marker = self.home / "git-status-started"
+        wrapper = self.home / "git"
+        quoted_marker = shlex.quote(str(marker))
+        wrapper.write_text("#!/bin/sh\n"
+                           f'if [ "$3" = status ] && [ ! -f {quoted_marker} ]; then\n'
+                           f"  touch {quoted_marker}\n  exec sleep 30\nfi\n"
+                           f'exec {shlex.quote(git)} "$@"\n')
+        wrapper.chmod(0o700)
+        with self.launch(extra_env={"PATH": f"{self.home}{os.pathsep}{os.environ['PATH']}"}) as term:
+            term.send("/plan")
+            term.wait_for(lambda: "已进入 Plan".encode() in term.screen, "entered Plan")
+            term.send("CANCEL-DURING-GIT")
+            term.wait_for(lambda: marker.exists() and b"CANCEL-DURING-GIT" in term.screen, "slow Git probe")
+            os.write(term.fd, b"\x03")
+            term.wait_for(lambda: "已取消".encode() in term.screen, "first preparation canceled")
+            rows = self.records()
+            self.assertEqual(self.model.requests, [])
+            self.assertEqual(rows[-2]["user"], "CANCEL-DURING-GIT")
+            self.assertEqual(rows[-1]["end"], "canceled")
+            self.assertIn("Git state: unknown", rows[1]["message"]["blocks"][0]["text"])
+            self.turn(term, "FIRST-ACTUAL-PLAN-REQUEST")
+            self.assertEqual(len(self.model.requests), 1)
+            contents = [m["content"] for m in self.model.requests[-1]["messages"]]
+            self.assertTrue(any("Plan mode is active." in text for text in contents))
+            self.assertTrue(any("current status is: branch" in text for text in contents))
 
     def test_l1_request_view_and_original_jsonl(self):
         self.parallel_fixture()
@@ -401,11 +488,12 @@ class CompactE2E(unittest.TestCase):
 
     def test_l1_failed_spill_stays_frozen(self):
         self.parallel_fixture()
+        # Set up the obstructed spill path without assuming startup creates an archive.
+        project_key = "".join(c if c.isascii() and c.isalnum() else "-" for c in str(self.project.resolve()))
+        spill_dir = self.home / ".eicode" / "projects" / project_key / "tool-results"
+        spill_dir.parent.mkdir(parents=True)
+        spill_dir.write_text("fixture")
         with self.launch() as term:
-            session_file, = (self.home / ".eicode" / "projects").glob("*/session-*.jsonl")
-            spill_dir = session_file.parent / "tool-results"
-            # Ordinary file in place of the spill directory simulates a write failure.
-            spill_dir.write_text("fixture")
             self.turn(term, "parallel reads")
             first = contents(self.model.requests[-1])
             self.assertEqual(len(first), 3)

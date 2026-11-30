@@ -65,7 +65,7 @@ type Session struct {
 
 	recoveryState
 	customTitle string // /rename 的手工标题(可回放,重建 meta 不丢)
-	recovered   bool   // 本次打开经历过容错恢复(有坏行/截断/半行),供 TUI 提示
+	recovered   bool   // 本次打开经历过容错恢复,供 TUI 提示
 	recoveryMsg string // 提示文本
 }
 
@@ -359,7 +359,11 @@ func (s *Session) AppendCompact(c Compact) error {
 	if err != nil {
 		return s.stopWriting(fmt.Errorf("序列化 compact 失败: %w", err))
 	}
-	return s.appendRecords(append(append(prefix, line...), '\n'))
+	if err := s.appendRecords(append(append(prefix, line...), '\n')); err != nil {
+		return err
+	}
+	s.updateIndexLocked()
+	return nil
 }
 
 // Root 返回 EiCode 数据根目录 ~/.eicode。
@@ -673,7 +677,11 @@ func (s *Session) AppendEnv(msg llm.Message) error {
 	if err != nil {
 		return s.stopWriting(fmt.Errorf("序列化 env 失败: %w", err))
 	}
-	return s.appendRecords(append(append(prefix, line...), '\n'))
+	if err := s.appendRecords(append(append(prefix, line...), '\n')); err != nil {
+		return err
+	}
+	s.updateIndexLocked()
+	return nil
 }
 
 func encodeEnv(msg llm.Message) ([]byte, error) {

@@ -2,7 +2,6 @@
 package prompts
 
 import (
-	"fmt"
 	"sort"
 	"strings"
 )
@@ -107,21 +106,18 @@ const outputText = `The user sees only your text output, not tool calls.
 
 // ────────────────────────────── 环境块模板 ──────────────────────────────
 
+// EnvGitUnknown marks a canceled Git probe in a saved environment snapshot.
+const EnvGitUnknown = "Git state: unknown (probe canceled)."
+
 // EnvBlock 渲染 <env> 环境快照文本(会话首条消息;对齐 Claude Code/opencode 的先例)。
-func EnvBlock(cwd, os, date string, isGit bool, branch, head string, dirty int) string {
+func EnvBlock(cwd, os, date string, isGit bool, branch, head string, dirty int, gitUnknown bool) string {
 	var b strings.Builder
 	b.WriteString("<env>\n")
 	b.WriteString("Working directory: " + cwd + "\n")
-	if isGit {
-		headInfo := head
-		if headInfo == "" {
-			headInfo = "no commits yet"
-		}
-		dirtyInfo := fmt.Sprintf("%d file(s) changed", dirty)
-		if dirty == 0 {
-			dirtyInfo = "clean"
-		}
-		b.WriteString("Git: branch " + branch + " @ " + headInfo + ", " + dirtyInfo + "\n")
+	if gitUnknown {
+		b.WriteString(EnvGitUnknown + "\n")
+	} else if isGit {
+		b.WriteString("Git: " + gitRepoDetails(branch, head, dirty) + "\n")
 	} else {
 		b.WriteString("Is directory a git repo: no\n")
 	}

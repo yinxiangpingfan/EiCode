@@ -46,6 +46,8 @@ func (c *ChatApp) submit(t *testing.T, text string) {
 	deadline := time.After(5 * time.Second)
 	for {
 		select {
+		case prep := <-c.preparing:
+			c.onTurnPrepared(prep)
 		case ev, ok := <-c.turn:
 			if !ok {
 				t.Fatal("事件流在 TurnDone 前关闭")

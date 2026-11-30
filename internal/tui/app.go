@@ -83,9 +83,8 @@ type ChatApp struct {
 
 	turn        <-chan agent.Event
 	cancel      context.CancelFunc
-	detach      chan struct{}   // stop relaying after the UI detaches
-	preparing   <-chan struct{} // closed when the worker stops mutating the draft
-	firstPrompt bool            // this turn already has its prompt in the session history
+	preparing   <-chan preparedTurn
+	firstPrompt bool // this turn already has its prompt in the session history
 	canceling   bool
 	user        string
 	leading     strings.Builder
@@ -126,6 +125,17 @@ type ChatApp struct {
 	summaryTurns  int                                                         // 本会话已完成轮次数(摘要节奏用)
 	firstUser     string                                                      // 首条用户文本(摘要用)
 }
+
+type preparedTurn struct {
+	ctx        context.Context
+	user       llm.Message
+	history    []llm.Message
+	opts       agent.RunOpts
+	git        *envsnap.GitState
+	archiveErr error
+}
+
+func (c *ChatApp) busy() bool { return c.preparing != nil || c.turn != nil }
 
 // loginResult 一次 /mcp login 的结局(经 loginDone 交回界面线程)。
 type loginResult struct {
@@ -191,7 +201,7 @@ func New(a *agent.Agent, session *store.Session, engine *perm.Engine, maxModelCa
 			tui.WithTextAreaOnChange(func(string) { c.closeCompletion() }),
 			tui.WithTextAreaElementOptions(tui.WithWidthPercent(100), tui.WithKey("composer")),
 		),
-		busy: func() bool { return c.turn != nil },
+		busy: c.busy,
 	}
 	return c
 }
@@ -313,28 +323,11 @@ func (c *ChatApp) redraw() {
 func (c *ChatApp) KeyMap() tui.KeyMap {
 	return tui.KeyMap{
 		tui.OnStop(tui.KeyCtrlC, func(ev tui.KeyEvent) {
-			if c.turn == nil {
+			if !c.busy() {
 				ev.App().Stop()
 				return
 			}
-			if !c.canceling && c.cancel != nil {
-				// 请求取消:继续消费本轮直到终止事件(结果与正文仍会落盘)
-				c.canceling = true
-				c.cancel()
-				c.setStatus("取消中…")
-				return
-			}
-			if c.preparing != nil {
-				select {
-				case <-c.preparing:
-				default:
-					// The draft remains owned by this turn until the archive write finishes.
-					return
-				}
-			}
-			// 再按一次 Ctrl+C:强制脱离(兑底,不等待收尾)
-			c.finishStream()
-			c.setStatus("已强制中断")
+			c.interruptTurn()
 		}),
 		tui.OnStop(tui.KeyPageUp, func(tui.KeyEvent) { c.scrollBy(-c.chat.page()) }),
 		tui.OnStop(tui.KeyPageDown, func(tui.KeyEvent) { c.scrollBy(c.chat.page()) }),
@@ -346,6 +339,27 @@ func (c *ChatApp) KeyMap() tui.KeyMap {
 				}
 			}
 		}),
+	}
+}
+
+func (c *ChatApp) interruptTurn() {
+	if !c.canceling && c.cancel != nil {
+		c.canceling = true
+		c.cancel()
+		c.setStatus("取消中…")
+		return
+	}
+	if c.preparing != nil {
+		return // The accepted prompt still has to finish saving.
+	}
+	stream := c.turn
+	c.finishStream()
+	c.setStatus("已强制中断")
+	if stream != nil {
+		go func() {
+			for range stream {
+			}
+		}()
 	}
 }
 
@@ -399,7 +413,7 @@ func (c *ChatApp) toggle(i int, action rowAction) {
 // handleSubmit 回车入口:空白忽略;否则交给命令注册表分流——普通对话、转义与命令回退
 // 经 sendUser 作为一次普通用户消息发送,已注册命令在本地执行。
 func (c *ChatApp) handleSubmit(text string) {
-	if c.turn != nil {
+	if c.busy() {
 		return
 	}
 	if strings.TrimSpace(text) == "" {
@@ -412,7 +426,7 @@ func (c *ChatApp) handleSubmit(text string) {
 
 // sendUser 把一段文本作为本轮用户消息发送(手输、// 转义、未知命令与提示词展开共用)。
 func (c *ChatApp) sendUser(text string) {
-	if c.turn != nil || strings.TrimSpace(text) == "" {
+	if c.busy() || strings.TrimSpace(text) == "" {
 		return
 	}
 	if c.agent == nil {
@@ -422,94 +436,86 @@ func (c *ChatApp) sendUser(text string) {
 	c.chat.follow = true
 	user := llm.Message{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: text}}}
 	c.chat.append(msgView{Role: llm.RoleUser, Text: text})
-	c.chat.append(msgView{Role: llm.RoleAssistant, Streaming: true})
-	c.setStatus("请求中…")
 	ctx, cancel := context.WithCancel(context.Background())
 	c.user, c.cancel, c.canceling = text, cancel, false
 	c.firstPrompt = c.session.IsDraft()
 	if c.firstUser == "" {
 		c.firstUser = text
 	}
-	if c.mode == perm.ModePlan {
-		c.planTurns++
-	}
 	c.startTurn(ctx, user, agent.RunOpts{
-		Mode: c.mode, MaxModelCalls: c.maxCalls,
-		PlanTurns: c.planTurns, CacheKey: c.session.ID, GitWatch: true,
+		Mode: c.mode, MaxModelCalls: c.maxCalls, CacheKey: c.session.ID, GitWatch: true,
 	})
 }
 
 func (c *ChatApp) startTurn(ctx context.Context, user llm.Message, opts agent.RunOpts) {
-	session, runner := c.session, c.agent
-	draft := c.firstPrompt
+	session, draft := c.session, c.firstPrompt
 	var ready func(context.Context) error
 	if c.mcp != nil && c.firstTurn {
-		c.firstTurn = false
 		ready = c.mcp.Ready()
 	}
-	var history []llm.Message
+	prep := preparedTurn{ctx: ctx, user: user, opts: opts}
 	if !draft {
-		history, opts.RawOffset, opts.SyntheticPrefix = session.ModelHistory()
-		history = append(history, user)
+		prep.history, prep.opts.RawOffset, prep.opts.SyntheticPrefix = session.ModelHistory()
+		prep.history = append(prep.history, user)
+		if ready == nil {
+			c.onTurnPrepared(prep)
+			return
+		}
 	}
-	if !draft && ready == nil {
-		c.turn = runner.Run(ctx, history, opts)
-		return
-	}
-
-	var prepared chan struct{}
 	if draft {
-		prepared = make(chan struct{})
-		c.preparing = prepared
 		c.setStatus("准备首轮会话…")
 	} else {
 		c.setStatus("等待 MCP 连接…")
 	}
-	out := make(chan agent.Event, 64)
-	detach := make(chan struct{})
-	c.turn, c.detach = out, detach
+	out := make(chan preparedTurn, 1)
+	c.preparing = out
 	go func() {
-		defer close(out)
 		if draft {
 			if history, _, _ := session.ModelHistory(); len(history) == 0 {
 				snap := envsnap.GatherContext(ctx, session.Cwd)
 				if err := session.AppendEnv(snap.Message()); err != nil {
 					logx.Dev().Info("环境快照写入失败", "err", err.Error())
 				}
-				runner.SetGitBaseline(snap.Git)
+				if !snap.GitUnknown {
+					prep.git = &snap.Git
+				}
 			}
-			if err := session.StartFirstPrompt(user.Text()); err != nil {
-				logx.Dev().Info("会话归档创建失败", "err", err.Error())
-			}
-			history, opts.RawOffset, opts.SyntheticPrefix = session.ModelHistory()
-			close(prepared)
+			prep.archiveErr = session.StartFirstPrompt(user.Text())
+			prep.history, prep.opts.RawOffset, prep.opts.SyntheticPrefix = session.ModelHistory()
 		}
 		if ready != nil && ctx.Err() == nil {
 			_ = ready(ctx)
 		}
-		if ctx.Err() != nil {
-			select {
-			case out <- agent.Event{Kind: agent.EventTurnDone, End: agent.EndCanceled, Turn: []llm.Message{user}}:
-			case <-detach:
-			}
-			return
-		}
-		ch := runner.Run(ctx, history, opts)
-		for ev := range ch {
-			select {
-			case out <- ev:
-			case <-detach:
-				for range ch {
-				}
-				return
-			}
-		}
+		out <- prep
 	}()
+}
+
+func (c *ChatApp) onTurnPrepared(prep preparedTurn) {
+	c.preparing = nil
+	if prep.archiveErr != nil {
+		logx.Dev().Info("会话归档创建失败", "err", prep.archiveErr.Error())
+		c.notice("本次对话只保存在内存，退出后无法恢复。")
+	}
+	if prep.git != nil {
+		c.agent.SetGitBaseline(*prep.git)
+	}
+	if prep.ctx.Err() != nil {
+		c.onEvent(agent.Event{Kind: agent.EventTurnDone, End: agent.EndCanceled, Turn: []llm.Message{prep.user}})
+		return
+	}
+	c.firstTurn = false
+	if prep.opts.Mode == perm.ModePlan {
+		c.planTurns++
+		prep.opts.PlanTurns = c.planTurns
+	}
+	c.reply()
+	c.setStatus("请求中…")
+	c.turn = c.agent.Run(prep.ctx, prep.history, prep.opts)
 }
 
 // command is shared by submitted drafts and the trust shortcuts.
 func (c *ChatApp) command(text string) {
-	if c.turn == nil {
+	if !c.busy() {
 		command.Dispatch(c.cmds, cmdEnv{c}, text)
 	}
 }
@@ -746,7 +752,7 @@ func (c *ChatApp) dismissMemoryPrompt() {
 
 // handleMemoryKey /memory 报告后的单键操作;返回是否消费。
 func (c *ChatApp) handleMemoryKey(r rune) bool {
-	if !c.pendingMemory || c.turn != nil || strings.TrimSpace(c.editor.Text()) != "" {
+	if !c.pendingMemory || c.busy() || strings.TrimSpace(c.editor.Text()) != "" {
 		return false
 	}
 	if r == '/' {
@@ -805,7 +811,7 @@ func (c *ChatApp) handleMemoryKey(r rune) bool {
 
 // handleTrustKey 输入为空且有待处理信任提示时,把 t/s 作为信任/跳过的快捷键。
 func (c *ChatApp) handleTrustKey(r rune) bool {
-	if !c.pendingTrust || c.turn != nil || strings.TrimSpace(c.editor.Text()) != "" {
+	if !c.pendingTrust || c.busy() || strings.TrimSpace(c.editor.Text()) != "" {
 		return false
 	}
 	switch r {
@@ -835,7 +841,7 @@ func (c *ChatApp) statusLine(width int) string {
 		mode = "Plan"
 	}
 	line := mode + " · " + c.status.Get()
-	if c.turn == nil && len(c.approvalQ) == 0 && !c.pendingTrust && !c.pendingMemory && c.completing == nil && c.loggingIn == "" {
+	if !c.busy() && len(c.approvalQ) == 0 && !c.pendingTrust && !c.pendingMemory && c.completing == nil && c.loggingIn == "" {
 		remaining := width - tui.StringWidth(line)
 		for _, hint := range command.StatusHints(c.cmds) {
 			suffix := " · " + hint
@@ -873,10 +879,6 @@ func (c *ChatApp) sealReply() {
 }
 
 func (c *ChatApp) finishStream() {
-	if c.detach != nil {
-		close(c.detach)
-		c.detach = nil
-	}
 	c.compacting = false
 	c.turnCompactions = nil
 	c.turn, c.preparing = nil, nil
@@ -898,9 +900,6 @@ func (c *ChatApp) finishStream() {
 func (c *ChatApp) onEvent(ev agent.Event) {
 	switch ev.Kind {
 	case agent.EventUser: // 用户消息已在提交时渲染,不重复
-		if c.preparing != nil && !c.canceling {
-			c.setStatus("请求中…")
-		}
 	case agent.EventThinkingDelta:
 		if c.thinking.IsZero() {
 			c.thinking = time.Now()
@@ -1146,7 +1145,7 @@ func (c *ChatApp) Run() error {
 		case ev := <-app.Events():
 			switch e := ev.(type) {
 			case pasteEvent:
-				if c.turn == nil && c.editor.IsFocused() && e.text != "" {
+				if !c.busy() && c.editor.IsFocused() && e.text != "" {
 					c.dismissMemoryPrompt()
 					c.closeCompletion()
 					typed.WriteString(e.text)
@@ -1161,7 +1160,7 @@ func (c *ChatApp) Run() error {
 					continue
 				}
 				focused := c.editor.IsFocused()
-				if c.turn == nil {
+				if !c.busy() {
 					if focused {
 						tab := e.Is(tui.KeyTab, tui.ModNone)
 						if tab {
@@ -1184,13 +1183,13 @@ func (c *ChatApp) Run() error {
 					}
 				}
 				if focused && insert {
-					if c.turn == nil {
+					if !c.busy() {
 						c.closeCompletion()
 						typed.WriteRune(r)
 					}
 					continue
 				}
-				if focused && c.turn != nil && (e.Key == tui.KeyBackspace || e.Key == tui.KeyDelete) {
+				if focused && c.busy() && (e.Key == tui.KeyBackspace || e.Key == tui.KeyDelete) {
 					continue
 				}
 			case tui.MouseEvent:
@@ -1203,6 +1202,8 @@ func (c *ChatApp) Run() error {
 				flushDelta()
 			}
 			app.Dispatch(ev)
+		case prep := <-c.preparing:
+			c.onTurnPrepared(prep)
 		case ev, ok := <-c.turn:
 			if ok && (ev.Kind == agent.EventTextDelta || ev.Kind == agent.EventThinkingDelta) {
 				if ev.Kind != deltaKind {

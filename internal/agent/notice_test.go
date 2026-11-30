@@ -121,6 +121,33 @@ func TestGitBaselineFromSnapshot(t *testing.T) {
 	}
 }
 
+func TestUnknownGitSnapshotSendsMissingStatus(t *testing.T) {
+	cwd := initGitRepo(t)
+	tools, err := tool.Builtin(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := doneMsg(llm.Block{Kind: llm.BlockText, Text: "ok"})
+	fp := &fakeProvider{rounds: [][]llm.Event{{reply}, {reply}}}
+	ag := New(fp, tools, nil)
+	snapshot := (envsnap.Snapshot{Cwd: cwd, GitUnknown: true}).Message()
+	hist := append([]llm.Message{snapshot}, userMsg("after restarting")...)
+	done := lastEvent(t, ag.Run(context.Background(), hist, RunOpts{GitWatch: true}))
+	if len(done.History) != 4 || done.History[0].Text() != snapshot.Text() ||
+		done.History[2].Origin != llm.OriginReminder || !prompts.IsGitResolution(done.History[2].Text()) ||
+		!strings.Contains(done.History[2].Text(), envsnap.ProbeGit(cwd).Head) {
+		t.Fatalf("expected a Git status reminder after the user message: %+v", done.History)
+	}
+	// Reusing the restored history with a fresh baseline must not repeat the reminder.
+	ag.NewSession()
+	done = lastEvent(t, ag.Run(context.Background(), append(done.History, userMsg("follow-up")...), RunOpts{GitWatch: true}))
+	for _, m := range done.Turn {
+		if m.Origin == llm.OriginReminder && prompts.IsGitResolution(m.Text()) {
+			t.Fatal("repeated the saved Git resolution")
+		}
+	}
+}
+
 // CacheKey 透传到每个请求。
 func TestCacheKeyPassthrough(t *testing.T) {
 	cwd := t.TempDir()

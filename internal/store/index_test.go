@@ -200,6 +200,51 @@ func TestAppendTurnPreservesGeneratedMeta(t *testing.T) {
 	}
 }
 
+func TestStandaloneArchiveAppendsRefreshMeta(t *testing.T) {
+	env := userText("environment snapshot")
+	env.Origin = llm.OriginEnv
+	for _, tc := range []struct {
+		name   string
+		append func(*Session) error
+		count  int
+	}{
+		{"compact", func(s *Session) error {
+			return s.AppendCompact(Compact{Trigger: "manual", KeptFrom: 1, Messages: []llm.Message{userText("checkpoint")}})
+		}, 1},
+		{"env", func(s *Session) error { return s.AppendEnv(env) }, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setup(t)
+			cwd := t.TempDir()
+			s := openFixture(t, cwd, "")
+			if err := s.AppendTurn(Turn{User: "first"}); err != nil {
+				t.Fatal(err)
+			}
+			path := s.Archive()
+			if err := UpdateSummary(path, "generated title", "background summary", 1); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.append(s); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := readMeta(path)
+			if m == nil || m.ArchiveSize != info.Size() || !m.ArchiveMtime.Equal(info.ModTime()) ||
+				m.MessageCount != tc.count || m.TurnCount != 1 || m.TitleSource != TitleGenerated ||
+				m.Title != "generated title" || m.Summary != "background summary" || m.SummaryTurns != 1 {
+				t.Fatalf("want refreshed archive stamp and preserved generated metadata: %+v", m)
+			}
+			items, err := List(cwd)
+			if err != nil || len(items) != 1 || !items[0].HasMeta || items[0].Title != m.Title || items[0].Summary != m.Summary {
+				t.Fatalf("list did not use the refreshed sidecar: %+v, %v", items, err)
+			}
+		})
+	}
+}
+
 // OpenByID 按 ID 打开列表里的会话;不存在返回 ErrNotExist。
 func TestOpenByID(t *testing.T) {
 	setup(t)

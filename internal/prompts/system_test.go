@@ -62,13 +62,13 @@ func TestDoubleReinforcement(t *testing.T) {
 
 // EnvBlock 渲染 <env> 快照。
 func TestEnvBlock(t *testing.T) {
-	s := EnvBlock("/tmp/demo", "darwin/arm64", "2026-02-14 10:00", true, "main", "a1b2c3d", 3)
+	s := EnvBlock("/tmp/demo", "darwin/arm64", "2026-02-14 10:00", true, "main", "a1b2c3d", 3, false)
 	for _, want := range []string{"<env>", "</env>", "Working directory: /tmp/demo", "branch main @ a1b2c3d", "3 file(s) changed", "Platform: darwin/arm64", "2026-02-14 10:00"} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("env 块缺 %q:\n%s", want, s)
 		}
 	}
-	s2 := EnvBlock("/tmp/x", "linux/amd64", "2026-02-14 10:00", false, "", "", 0)
+	s2 := EnvBlock("/tmp/x", "linux/amd64", "2026-02-14 10:00", false, "", "", 0, false)
 	if !strings.Contains(s2, "Is directory a git repo: no") {
 		t.Fatalf("非 git 目录: %s", s2)
 	}

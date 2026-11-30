@@ -214,6 +214,7 @@ func (a *Agent) NewSession() {
 	a.mcpMu.Lock()
 	a.mcpBuilt, a.mcpSection, a.mcpKnown = false, "", nil
 	a.mcpMu.Unlock()
+	a.git.resetBaseline()
 	if a.cmp != nil {
 		a.cmp.co.NewSession()
 		a.cmp.reset()
@@ -390,7 +391,7 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 		r.send(Event{Kind: EventUser, Message: &hist[base], Text: hist[base].Text()})
 	}
 	// 轮首注入:补充消息(Plan 节奏/git 变更)紧随用户输入,持久入历史。
-	hist = r.injectTurnNotices(hist)
+	hist = r.injectTurnNotices(ctx, hist)
 
 	sawTools := false
 	for calls := 0; calls < r.budget; calls++ {

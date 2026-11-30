@@ -97,6 +97,7 @@ func TestMcpCommandListsServers(t *testing.T) {
 	if !strings.Contains(lastNotice(c2), "用法: /mcp [login|logout <server>]") {
 		t.Fatalf("参数错误应提示用法: %q", lastNotice(c2))
 	}
+	awaitTurnPreparation(t, c2)
 	select {
 	case req := <-p2.requests:
 		if last := req.History[len(req.History)-1]; last.Text() != "/mcp foo" {
@@ -187,6 +188,7 @@ func TestFirstTurnWaitsForMcpReady(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 	close(release)
+	awaitTurnPreparation(t, c)
 	select {
 	case req := <-p.requests:
 		if len(req.History) != 1 || req.History[0].Text() != "hi" {

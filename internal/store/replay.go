@@ -55,15 +55,19 @@ func (s *Session) beginAppend() []byte {
 }
 
 type replayReport struct {
-	badLines       int
-	truncateReason string
-	incompleteTail bool
+	badLines               int
+	truncateReason         string
+	incompleteTail         bool
+	firstPromptMergeFailed bool
 }
 
 func (s *Session) applyReport(rep replayReport) {
 	var parts []string
 	if rep.badLines > 0 {
 		parts = append(parts, fmt.Sprintf("跳过 %d 条损坏记录", rep.badLines))
+	}
+	if rep.firstPromptMergeFailed {
+		parts = append(parts, "首条提示词合并失败，保留可读记录并忽略未核验的 L1 决策和压缩检查点")
 	}
 	if rep.truncateReason != "" {
 		parts = append(parts, "模型上下文截到完整工具调用边界，原始记录保留供查看（"+rep.truncateReason+"）")
@@ -146,9 +150,12 @@ func (s *Session) replayRecord(line []byte, offset int64, rep *replayReport) boo
 			}
 			msgs = legacyMessages(tj.User, blocks)
 		}
-		msgs, _ = s.turnRemainder(msgs, tj.CompletesFirstPrompt)
+		remainder, merged := s.turnRemainder(msgs, tj.CompletesFirstPrompt)
+		if tj.CompletesFirstPrompt && !merged {
+			rep.firstPromptMergeFailed, s.needsRepair = true, true
+		}
 		s.archivedTurns++
-		s.replayMessages(msgs, rep)
+		s.replayMessages(remainder, rep)
 		s.rememberDecisions(tj.L1Decisions)
 	case "compact":
 		var cj compactJSON
