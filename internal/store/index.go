@@ -20,9 +20,10 @@ import (
 )
 
 const (
-	metaName     = ".meta.json"
-	metaLockName = ".meta.lock"
-	metaLockWait = time.Second
+	metaName          = ".meta.json"
+	metaLockName      = ".meta.lock"
+	metaLockWait      = time.Second
+	indexPreviewLimit = 256 << 10
 )
 
 // TitleSource 标题来源。
@@ -39,6 +40,7 @@ type SessionMeta struct {
 	TitleSource  string    `json:"title_source"`
 	Summary      string    `json:"summary,omitempty"`
 	MessageCount int       `json:"message_count"`
+	TurnCount    int       `json:"turn_count,omitempty"`
 	CreatedAt    time.Time `json:"created_at"`
 	LastActiveAt time.Time `json:"last_active_at"`
 	Archive      string    `json:"archive"` // JSONL 绝对路径
@@ -137,7 +139,7 @@ func (s *Session) writeMetaLocked() error {
 			m = &SessionMeta{ID: s.ID, CreatedAt: s.StartedAt, TitleSource: TitleFirstInput}
 		}
 		m.ID, m.Archive, m.Cwd, m.Provider, m.Model = s.ID, s.path, s.archiveCwd, s.Provider, s.Model
-		m.MessageCount = len(s.History)
+		m.MessageCount, m.TurnCount = len(s.History), s.archivedTurns
 		m.LastActiveAt = time.Now()
 		if s.customTitle != "" {
 			m.Title, m.TitleSource = s.customTitle, TitleCustom
@@ -209,7 +211,7 @@ func UpdateSummary(archive, title, summary string, turns int) error {
 	})
 }
 
-// Rename 追加一条可回放的 rename 记录并更新 sidecar;重建 meta 时不丢。
+// Rename stages the title on a draft; an archived session appends a rename record.
 func (s *Session) Rename(title string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -221,7 +223,7 @@ func (s *Session) Rename(title string) error {
 	if s.file == nil {
 		return s.writeErr
 	}
-	line, err := json.Marshal(renameJSON{Type: "rename", TS: time.Now().Format(time.RFC3339), Title: title})
+	line, err := encodeRename(title)
 	if err != nil {
 		return err
 	}
@@ -231,13 +233,17 @@ func (s *Session) Rename(title string) error {
 	return s.writeMetaLocked()
 }
 
+func encodeRename(title string) ([]byte, error) {
+	return json.Marshal(renameJSON{Type: "rename", TS: time.Now().Format(time.RFC3339), Title: title})
+}
+
 type renameJSON struct {
 	Type  string `json:"type"`
 	TS    string `json:"ts"`
 	Title string `json:"title"`
 }
 
-// List returns the project's verified archives in descending activity order.
+// List returns the project's verified archives, excluding confirmed empty ones.
 // A healthy index supplies the presentation fields without reading turn records.
 func List(cwd string) ([]ListItem, error) {
 	root, err := Root()
@@ -250,13 +256,16 @@ func List(cwd string) ([]ListItem, error) {
 	}
 	var items []ListItem
 	for _, a := range candidates {
-		items = append(items, loadItem(a))
+		if item, empty := loadItem(a); !empty {
+			items = append(items, item)
+		}
 	}
 	sort.SliceStable(items, func(i, j int) bool { return items[i].LastActiveAt.After(items[j].LastActiveAt) })
 	return items, nil
 }
 
-func loadItem(a archiveCandidate) ListItem {
+// loadItem reports whether the archive is known to have no saved turns.
+func loadItem(a archiveCandidate) (ListItem, bool) {
 	m := a.header
 	it := ListItem{Archive: a.path, ID: m.ID, Cwd: m.Cwd, Provider: m.Provider, Model: m.Model, LastActiveAt: a.info.ModTime()}
 	it.CreatedAt, _ = time.Parse(time.RFC3339, m.StartedAt)
@@ -265,44 +274,50 @@ func loadItem(a archiveCandidate) ListItem {
 		if side.LastActiveAt.After(it.LastActiveAt) {
 			it.LastActiveAt = side.LastActiveAt
 		}
-		if it.Title != "" {
-			return it
+		if side.TurnCount > 0 && it.Title != "" && !a.info.ModTime().After(side.LastActiveAt) {
+			return it, false
 		}
 	}
-	first, count := lightRead(a)
-	it.Title, it.MessageCount = titleOf(first), max(it.MessageCount, count)
-	return it
+	first, count, empty := lightRead(a)
+	if it.Title == "" {
+		it.Title = titleOf(first)
+	}
+	it.MessageCount = max(it.MessageCount, count)
+	return it, empty
 }
 
-// lightRead is a bounded fallback for the first real user text. Identity comes
-// from the header, and no unterminated record can supply list text.
-func lightRead(a archiveCandidate) (first string, count int) {
+// lightRead supplies a title for old indexes and only marks an archive empty
+// when the bounded scan reaches the actual end without a complete turn.
+func lightRead(a archiveCandidate) (first string, count int, empty bool) {
 	f, err := os.Open(a.path)
 	if err != nil {
 		return
 	}
 	defer f.Close()
-	r := bufio.NewReaderSize(io.LimitReader(f, 256<<10), archiveHeaderLimit)
+	limit := &io.LimitedReader{R: f, N: indexPreviewLimit + 1}
+	r := bufio.NewReaderSize(limit, archiveHeaderLimit)
 	m, _, err := readArchiveHeader(r)
 	if err != nil || m != a.header {
 		return
 	}
+	var foundTurn bool
 	for {
 		line, err := r.ReadBytes('\n')
 		if err != nil {
-			return
+			return "", count, !foundTurn && err == io.EOF && limit.N > 0
 		}
 		var tj turnJSON
 		if json.Unmarshal(line, &tj) != nil || tj.Type != "turn" {
 			continue
 		}
+		foundTurn = true
 		if len(tj.Messages) == 0 {
 			count++
 			if len(tj.Blocks) > 0 {
 				count++
 			}
 			if tj.User != "" {
-				return tj.User, count
+				return tj.User, count, false
 			}
 			continue
 		}
@@ -311,7 +326,7 @@ func lightRead(a archiveCandidate) (first string, count int) {
 			if mj.Role == "user" && mj.Origin == "" {
 				for _, b := range mj.Blocks {
 					if b.Kind == "text" && b.Text != "" {
-						return b.Text, count
+						return b.Text, count, false
 					}
 				}
 			}

@@ -99,11 +99,17 @@ func TestListReadsMetaAndFallsBack(t *testing.T) {
 		t.Fatalf("automatic open did not choose the most recently used legacy archive: %q, %q, %q", legacy.ID, legacy.Cwd, legacy.Archive())
 	}
 	assertModelTexts(t, legacy, "older first", "older second", "recently resumed")
-	if err := legacy.NewFile(); err != nil {
+	if err := legacy.NewDraft(legacy.Provider, legacy.Model); err != nil {
 		t.Fatal(err)
 	}
-	if legacy.ID == "old" || legacy.Cwd != startup || filepath.Dir(legacy.Archive()) != archiveDir(t, repo) {
-		t.Fatalf("new session must use startup cwd and the worktree's directory: %s, %q, %q", legacy.ID, legacy.Cwd, legacy.Archive())
+	if legacy.ID == "old" || legacy.Cwd != startup || legacy.Archive() != "" {
+		t.Fatalf("expected a draft in the startup cwd: %s, %q, %q", legacy.ID, legacy.Cwd, legacy.Archive())
+	}
+	if err := legacy.AppendTurn(Turn{User: "first in new session"}); err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(legacy.Archive()) != archiveDir(t, repo) {
+		t.Fatalf("new archive must use the worktree's directory: %q", legacy.Archive())
 	}
 }
 

@@ -145,26 +145,26 @@ func TestNewAndClearKeepConfiguredStartupMode(t *testing.T) {
 		t.Fatalf("启动档应取用户级配置 strict, got %v", c.mode)
 	}
 
+	if err := session.AppendTurn(store.Turn{User: "saved conversation"}); err != nil {
+		t.Fatal(err)
+	}
 	first := session.ID
 	c.command("/mode plan") // 当次运行改成 plan,新会话应回到配置的 strict
-	c.command("/new")
-	if c.session.ID == first || c.mode != perm.ModeStrict || c.turn != nil {
-		t.Fatalf("/new: idChanged=%v mode=%v turn=%v", c.session.ID != first, c.mode, c.turn)
+	c.handleSubmit("/new")
+	if c.session.ID == first || c.mode != perm.ModeStrict || c.turn != nil || c.session.Archive() != "" {
+		t.Fatalf("/new must return to strict without archiving: idChanged=%v mode=%v archive=%q", c.session.ID != first, c.mode, c.session.Archive())
 	}
 	second := c.session.ID
 	c.command("/mode yolo")
-	c.command("/clear")
-	if c.session.ID == second || c.mode != perm.ModeStrict {
-		t.Fatalf("/clear 应与 /new 等价并回到 strict: idChanged=%v mode=%v", c.session.ID != second, c.mode)
+	c.handleSubmit("/clear")
+	if c.session.ID == second || c.mode != perm.ModeStrict || c.session.Archive() != "" {
+		t.Fatalf("/clear must return to strict without archiving: idChanged=%v mode=%v archive=%q", c.session.ID != second, c.mode, c.session.Archive())
 	}
-	ids := map[string]bool{}
-	for _, it := range c.sessions.Sessions() {
-		ids[it.ID] = true
+	if items := c.sessions.Sessions(); len(items) != 1 || items[0].ID != first {
+		t.Fatalf("only the archived conversation should be listed: %+v", items)
 	}
-	if !ids[first] || !ids[second] {
-		t.Fatalf("旧归档应保留: %v", ids)
-	}
-	c.command("/resume " + first)
+	c.handleSubmit("/resume " + first)
+	t.Cleanup(func() { c.session.Close() })
 	if c.session.ID != first {
 		t.Fatalf("应能 /resume 回旧会话: %s", c.session.ID)
 	}

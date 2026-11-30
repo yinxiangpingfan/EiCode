@@ -10,7 +10,6 @@ import (
 
 	"eicode/internal/command"
 	"eicode/internal/compact"
-	"eicode/internal/envsnap"
 	"eicode/internal/logx"
 	"eicode/internal/perm"
 )
@@ -66,13 +65,10 @@ func (c *ChatApp) setMode(m perm.Mode, msg string) {
 	c.setStatus(msg)
 }
 
-// newSession /new、/clear:开启空会话(旧归档保留),重建环境快照与会话级状态。
+// newSession starts a draft without creating an archive or sending to the model.
 func (c *ChatApp) newSession() {
-	if err := c.session.NewFile(); err != nil {
-		logx.Dev().Info("新建会话失败", "err", err.Error())
-	}
-	if err := c.session.AppendEnv(envsnap.Gather(c.session.Cwd).Message()); err != nil {
-		logx.Dev().Info("环境快照写入失败", "err", err.Error())
+	if err := c.session.NewDraft(c.provider, c.model); err != nil {
+		logx.Dev().Info("关闭旧会话文件失败", "err", err.Error())
 	}
 	c.chat = transcript{follow: true}
 	c.resetSessionState()

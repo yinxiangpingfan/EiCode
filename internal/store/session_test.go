@@ -30,8 +30,8 @@ func TestCreateAppendRestore(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer s1.Close()
-	if s1.file == nil {
-		t.Fatal("应有文件句柄")
+	if !s1.IsDraft() || s1.file != nil {
+		t.Fatal("opening without history must not allocate a file handle")
 	}
 
 	err = s1.AppendTurn(Turn{
@@ -46,8 +46,8 @@ func TestCreateAppendRestore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppendTurn: %v", err)
 	}
-	if len(s1.History) != 2 {
-		t.Fatalf("历史应有 2 条: %d", len(s1.History))
+	if len(s1.History) != 2 || s1.IsDraft() || s1.file == nil {
+		t.Fatalf("first turn must be stored; history=%d, draft=%v", len(s1.History), s1.IsDraft())
 	}
 
 	// 重新打开:应恢复同一会话
@@ -101,24 +101,27 @@ func TestPerProjectIsolation(t *testing.T) {
 	}
 	b.Close()
 	b2 := openFixture(t, b.Cwd, "")
-	if b2.ID != b.ID || len(b2.History) != 0 {
-		t.Fatalf("B 项目应恢复自己的空会话: %s, %d", b2.ID, len(b2.History))
+	if b2.ID == b.ID || len(b2.History) != 0 || !b2.IsDraft() {
+		t.Fatalf("B must open an unrelated draft without a saved turn: %s, %d", b2.ID, len(b2.History))
 	}
 }
 
-func TestNewFile(t *testing.T) {
+func TestNewDraft(t *testing.T) {
 	setup(t)
 	s := openFixture(t, t.TempDir(), "")
 	if err := s.AppendTurn(Turn{TS: time.Now(), User: "q",
 		Blocks: []llm.Block{{Kind: llm.BlockText, Text: "a"}}}); err != nil {
 		t.Fatal(err)
 	}
-	oldID := s.ID
-	if err := s.NewFile(); err != nil {
-		t.Fatalf("NewFile: %v", err)
+	oldID, oldPath := s.ID, s.Archive()
+	if err := s.NewDraft(s.Provider, s.Model); err != nil {
+		t.Fatal(err)
 	}
-	if s.ID == oldID || len(s.History) != 0 {
-		t.Fatalf("新会话应换 id 清历史: %s %d", s.ID, len(s.History))
+	if s.ID == oldID || len(s.History) != 0 || !s.IsDraft() || s.Archive() != "" {
+		t.Fatalf("expected a clean draft: %q, history=%d, archive=%q", s.ID, len(s.History), s.Archive())
+	}
+	if got := openFixture(t, s.Cwd, oldID); got.Archive() != oldPath {
+		t.Fatalf("old archive was not preserved: %q", got.Archive())
 	}
 }
 
@@ -145,8 +148,8 @@ func TestCorruptFallsBackToNew(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer s.Close()
-	if len(s.History) != 0 || s.file == nil {
-		t.Fatalf("损坏会话应回退新会话: %d", len(s.History))
+	if len(s.History) != 0 || !s.IsDraft() || s.file != nil {
+		t.Fatalf("unverifiable history should fall back to an unpersisted draft: %d", len(s.History))
 	}
 	if s.ID == "abc" || s.Archive() == p || archiveText(t, p) != "not-json\n" {
 		t.Fatal("archive without identity must be preserved intact")

@@ -13,6 +13,7 @@ import (
 
 	"eicode/internal/agent"
 	"eicode/internal/command"
+	"eicode/internal/envsnap"
 	"eicode/internal/llm"
 	"eicode/internal/logx"
 	"eicode/internal/perm"
@@ -405,6 +406,19 @@ func (c *ChatApp) sendUser(text string) {
 		c.setStatus("模型未装配,无法发送")
 		return
 	}
+	if c.session.IsDraft() {
+		if len(c.session.History) == 0 {
+			snap := envsnap.Gather(c.session.Cwd)
+			if err := c.session.AppendEnv(snap.Message()); err != nil {
+				logx.Dev().Info("环境快照写入失败", "err", err.Error())
+			}
+			c.agent.SetGitBaseline(snap.Git)
+		}
+		if err := c.session.StartArchive(); err != nil {
+			logx.Dev().Info("会话归档创建失败", "err", err.Error())
+			c.notice("会话归档创建失败，本次对话只保存在内存。")
+		}
+	}
 	c.chat.follow = true
 	user := llm.Message{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: text}}}
 	c.chat.append(msgView{Role: llm.RoleUser, Text: text})
@@ -609,7 +623,7 @@ func (c *ChatApp) resetSessionState() {
 // maybeTimeGapNotice 距上次活跃超过阈值时,提示一次时间跨度(仅在恢复/切换后)。
 func (c *ChatApp) maybeTimeGapNotice() {
 	const gap = 24 * time.Hour
-	if c.session == nil || c.sessions == nil || c.timeGapNoted {
+	if c.session == nil || c.session.Archive() == "" || c.sessions == nil || c.timeGapNoted {
 		return
 	}
 	for _, it := range c.sessions.Sessions() {

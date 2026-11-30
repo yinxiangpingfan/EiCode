@@ -131,9 +131,8 @@ func main() {
 		die(err)
 	}
 	defer session.Close()
-	// 环境快照:历史为空(新会话)或旧格式会话缺快照时,生成并持久化为首条消息;
-	// 快照时的 git 状态作为变更探测基线。已有快照则原样保留(会话内不变,保前缀缓存)。
-	if len(session.History) == 0 || session.History[0].Origin != llm.OriginEnv {
+	// 已有旧归档缺环境快照时仍按原来的方式补齐。草稿等首次发送再采集和落盘。
+	if session.Archive() != "" && (len(session.History) == 0 || session.History[0].Origin != llm.OriginEnv) {
 		snap := envsnap.Gather(cwd)
 		if err := session.AppendEnv(snap.Message()); err != nil {
 			fmt.Fprintf(os.Stderr, "警告: 环境快照写入失败: %v\n", err)

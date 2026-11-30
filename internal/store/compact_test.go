@@ -57,7 +57,7 @@ func TestCompactRecordRoundTrip(t *testing.T) {
 		t.Fatalf("restored model context: %v, offset=%d, prefix=%d", view, offset, prefix)
 	}
 	// /new 清空压缩记录
-	if err := s2.NewFile(); err != nil {
+	if err := s2.NewDraft(s2.Provider, s2.Model); err != nil {
 		t.Fatal(err)
 	}
 	if len(s2.Compactions()) != 0 {
@@ -94,7 +94,6 @@ func TestRecoveryCoordinatesAcrossGapsAndCompaction(t *testing.T) {
 	setup(t)
 	cwd := t.TempDir()
 	s := openFixture(t, cwd, "")
-	id, archive := s.ID, s.Archive()
 	env := userText("env")
 	env.Origin = llm.OriginEnv
 	if err := s.AppendEnv(env); err != nil {
@@ -105,6 +104,7 @@ func TestRecoveryCoordinatesAcrossGapsAndCompaction(t *testing.T) {
 		L1Decisions: []compact.L1Decision{prefixDecision}}); err != nil {
 		t.Fatal(err)
 	}
+	id, archive := s.ID, s.Archive()
 	oldSummary := userText("pre-gap summary")
 	oldSummary.Origin = llm.OriginReminder
 	if err := s.AppendCompact(Compact{KeptFrom: 1, Messages: []llm.Message{oldSummary}}); err != nil {

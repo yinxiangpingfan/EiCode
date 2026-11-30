@@ -100,14 +100,17 @@ func TestRenameCommand(t *testing.T) {
 	if !strings.Contains(c.status.Get(), "已改名") {
 		t.Fatalf("应提示成功: %q", c.status.Get())
 	}
-	if ok, _ := c.session.Recovered(); ok {
-		_ = ok
+	if path := c.session.Archive(); path != "" {
+		t.Fatalf("renaming a draft created an archive: %q", path)
 	}
 }
 
 // 启动恢复:距上次活跃超过 24 小时只提示一次时间跨度。
 func TestTimeGapNoticeOnce(t *testing.T) {
 	c := newSessionTestApp(t)
+	if err := c.session.AppendTurn(store.Turn{User: "saved older conversation"}); err != nil {
+		t.Fatal(err)
+	}
 	id := c.session.ID
 	fs := &fakeSessions{items: []store.ListItem{{ID: id, LastActiveAt: time.Now().Add(-48 * time.Hour)}}}
 	c.SetSessions(fs)
@@ -124,6 +127,9 @@ func TestTimeGapNoticeOnce(t *testing.T) {
 	}
 	// 未超阈值不提示
 	c2 := newSessionTestApp(t)
+	if err := c2.session.AppendTurn(store.Turn{User: "saved recent conversation"}); err != nil {
+		t.Fatal(err)
+	}
 	c2.SetSessions(&fakeSessions{items: []store.ListItem{{ID: c2.session.ID, LastActiveAt: time.Now()}}})
 	c2.LoadHistory()
 	if c2.timeGapNoted {

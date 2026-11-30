@@ -405,81 +405,104 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
-// create 新建会话文件并写入 meta 行。
-func create(dir, cwd, provider, model string) (*Session, error) {
-	s := &Session{
-		ID:         newID(),
-		StartedAt:  time.Now(),
-		Cwd:        cwd,
-		Provider:   provider,
-		Model:      model,
-		projectDir: dir,
+func newDraft(dir, cwd, provider, model string) *Session {
+	return &Session{ID: newID(), Cwd: cwd, Provider: provider, Model: model, projectDir: dir}
+}
+
+// IsDraft reports whether this session is waiting to create its first archive.
+func (s *Session) IsDraft() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.isDraftLocked()
+}
+
+func (s *Session) isDraftLocked() bool {
+	return s.projectDir != "" && s.path == "" && s.writeErr == nil
+}
+
+// StartArchive creates the draft's archive before its first model request.
+func (s *Session) StartArchive() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.startArchiveLocked()
+}
+
+func (s *Session) startArchiveLocked() error {
+	if !s.isDraftLocked() {
+		return s.writeErr
 	}
-	physical, err := filepath.EvalSymlinks(cwd)
+	s.StartedAt = time.Now()
+	if err := s.createArchiveLocked(); err != nil {
+		s.writeErr = fmt.Errorf("会话归档创建失败(降级为内存会话): %w", err)
+	}
+	return s.writeErr
+}
+
+func (s *Session) createArchiveLocked() error {
+	physical, err := filepath.EvalSymlinks(s.Cwd)
 	if err != nil {
-		return s, fmt.Errorf("无法确认会话目录: %w", err)
+		return fmt.Errorf("无法确认会话目录: %w", err)
 	}
 	s.archiveCwd, err = filepath.Abs(physical)
 	if err != nil {
-		return s, err
+		return err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return s, fmt.Errorf("会话目录创建失败(降级为内存会话): %w", err)
-	}
-	name := fmt.Sprintf("session-%s-%s.jsonl", s.StartedAt.Format("20060102-150405"), s.ID)
-	path := filepath.Join(dir, name)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR|os.O_APPEND, 0o600)
-	if err != nil {
-		return s, fmt.Errorf("会话文件创建失败(降级为内存会话): %w", err)
-	}
-	if err := lockArchive(f); err != nil {
-		f.Close()
-		return s.readOnly(err)
-	}
-	meta, err := json.Marshal(metaJSON{
+	header, err := json.Marshal(metaJSON{
 		Type: "meta", ID: s.ID, StartedAt: s.StartedAt.Format(time.RFC3339),
-		Cwd: s.archiveCwd, Provider: provider, Model: model, Version: Version,
+		Cwd: s.archiveCwd, Provider: s.Provider, Model: s.Model, Version: Version,
 	})
-	if err != nil {
-		f.Close()
-		return s, fmt.Errorf("序列化会话 meta 失败: %w", err)
-	}
-	header := append(meta, '\n')
-	_, err = f.Write(header)
-	if err != nil {
-		f.Close()
-		return s, fmt.Errorf("会话 meta 写入失败(降级为内存会话): %w", err)
-	}
-	s.path, s.file, s.archiveEnd = path, f, int64(len(header))
-	logx.Usage().Info("会话开始", "session", s.ID, "cwd", cwd, "provider", provider, "model", model)
-	return s, nil
-}
-
-// NewFile 在同项目下开一个新会话文件(旧文件保留)。
-func (s *Session) NewFile() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.file != nil {
-		s.file.Close()
-		s.file = nil
-	}
-	dir := s.projectDir
-	if dir == "" {
-		var err error
-		dir, err = ProjectDir(ProjectKey(s.Cwd))
-		if err != nil {
-			s.resetMemory()
-			return err
-		}
-	}
-	n, err := create(dir, s.Cwd, s.Provider, s.Model)
-	s.resetMemory()
 	if err != nil {
 		return err
 	}
-	s.ID, s.StartedAt, s.path, s.file = n.ID, n.StartedAt, n.path, n.file
-	s.projectDir, s.archiveCwd, s.archiveEnd = n.projectDir, n.archiveCwd, n.archiveEnd
+	header = append(header, '\n')
+	if len(s.History) != 0 && s.History[0].Origin == llm.OriginEnv {
+		line, err := encodeEnv(s.History[0])
+		if err != nil {
+			return err
+		}
+		header = append(append(header, line...), '\n')
+	}
+	if s.customTitle != "" {
+		line, err := encodeRename(s.customTitle)
+		if err != nil {
+			return err
+		}
+		header = append(append(header, line...), '\n')
+	}
+	if err := os.MkdirAll(s.projectDir, 0o755); err != nil {
+		return err
+	}
+	name := fmt.Sprintf("session-%s-%s.jsonl", s.StartedAt.Format("20060102-150405"), s.ID)
+	path := filepath.Join(s.projectDir, name)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := lockArchive(f); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(header); err != nil {
+		f.Close()
+		return err
+	}
+	s.path, s.file, s.archiveEnd = path, f, int64(len(header))
+	logx.Usage().Info("会话开始", "session", s.ID, "cwd", s.Cwd, "provider", s.Provider, "model", s.Model)
 	return nil
+}
+
+// NewDraft closes the old archive and resets the session without creating a file.
+func (s *Session) NewDraft(provider, model string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var err error
+	if s.file != nil {
+		err = s.file.Close()
+		s.file = nil
+	}
+	s.resetMemory()
+	s.Provider, s.Model = provider, model
+	return err
 }
 
 // AppendTurn 追加一轮记录并更新历史;同时写使用日志摘要。
@@ -488,6 +511,7 @@ func (s *Session) AppendTurn(t Turn) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	archiveErr := s.startArchiveLocked()
 	tj := turnJSON{
 		Type: "turn",
 		TS:   t.TS.Format(time.RFC3339),
@@ -540,7 +564,7 @@ func (s *Session) AppendTurn(t Turn) error {
 	)
 
 	if s.file == nil {
-		return s.writeErr
+		return archiveErr
 	}
 	line, err := json.Marshal(tj)
 	if err != nil {
@@ -571,8 +595,8 @@ func (s *Session) ArchivedTurns() int {
 	return s.archivedTurns
 }
 
-// AppendEnv 追加环境快照记录并置入历史(应在任何 turn 之前调用;会话首条)。
-// 文件层失败时仍更新内存历史,错误仅作提示(与 AppendTurn 同风格)。
+// AppendEnv adds the environment snapshot to history, staging it on a draft
+// until StartArchive or the first AppendTurn.
 func (s *Session) AppendEnv(msg llm.Message) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -588,11 +612,15 @@ func (s *Session) AppendEnv(msg llm.Message) error {
 	if s.file == nil {
 		return s.writeErr
 	}
-	line, err := json.Marshal(envJSON{Type: "env", Message: toMsgJSON(msg)})
+	line, err := encodeEnv(msg)
 	if err != nil {
 		return s.stopWriting(fmt.Errorf("序列化 env 失败: %w", err))
 	}
 	return s.appendRecords(append(append(prefix, line...), '\n'))
+}
+
+func encodeEnv(msg llm.Message) ([]byte, error) {
+	return json.Marshal(envJSON{Type: "env", Message: toMsgJSON(msg)})
 }
 
 // appendRecords is called with the session lock and the archive writer lock.
@@ -641,8 +669,8 @@ func (s *Session) Close() error {
 
 func (s *Session) resetMemory() {
 	s.ID = newID()
-	s.StartedAt = time.Now()
-	s.path = ""
+	s.StartedAt = time.Time{}
+	s.path, s.archiveCwd = "", ""
 	s.History = nil
 	s.archivedTurns = 0
 	s.compactions = nil

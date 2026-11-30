@@ -155,8 +155,8 @@ func readArchiveHeader(r *bufio.Reader) (metaJSON, int, error) {
 	return m, len(line), nil
 }
 
-// Open 打开 cwd 所属项目的最近会话;没有则新建。
-// 已验证的归档如不可安全写入,返回同一会话的只读快照及错误。
+// Open loads the latest nonempty archive, or returns an unpersisted draft.
+// A verified archive that cannot be written is returned read-only with an error.
 func Open(cwd, provider, model string) (*Session, error) {
 	root, err := Root()
 	if err != nil {
@@ -165,12 +165,14 @@ func Open(cwd, provider, model string) (*Session, error) {
 	dir := filepath.Join(root, "projects", encodeCwd(ProjectKey(cwd)))
 	candidates, err := archives(root, cwd)
 	if err != nil {
-		return &Session{ID: newID(), StartedAt: time.Now(), Cwd: cwd, Provider: provider, Model: model, projectDir: dir}, err
+		return newDraft(dir, cwd, provider, model), err
 	}
-	if len(candidates) > 0 {
-		return openArchive(candidates[0], dir, cwd, provider, model)
+	for _, a := range candidates {
+		if _, empty := loadItem(a); !empty {
+			return openArchive(a, dir, cwd, provider, model)
+		}
 	}
-	return create(dir, cwd, provider, model)
+	return newDraft(dir, cwd, provider, model), nil
 }
 
 // OpenByID opens an archive in cwd's project and retains cwd as the running
@@ -186,6 +188,9 @@ func OpenByID(cwd, id, provider, model string) (*Session, error) {
 	}
 	for _, a := range candidates {
 		if a.header.ID == id {
+			if _, empty := loadItem(a); empty {
+				continue
+			}
 			dir := filepath.Join(root, "projects", encodeCwd(ProjectKey(cwd)))
 			return openArchive(a, dir, cwd, provider, model)
 		}
