@@ -72,7 +72,7 @@ type terminalInput struct {
 	joinUntil       time.Time
 	trailingEscapes int
 	pasting         bool
-	pasteUntil      time.Time
+	lastRead        time.Time
 	paste           strings.Builder
 }
 
@@ -157,7 +157,7 @@ func (r *terminalInput) PollEvent(timeout time.Duration) (tui.Event, bool) {
 		until := deadline
 		var inputDeadline time.Time
 		if r.pasting {
-			inputDeadline = r.pasteUntil
+			inputDeadline = r.lastRead.Add(pasteIdleWait)
 		} else if r.pending != 0 {
 			inputDeadline = r.joinUntil
 		}
@@ -203,10 +203,11 @@ func (r *terminalInput) PollEvent(timeout time.Duration) (tui.Event, bool) {
 		if err != nil || n == 0 {
 			return nil, false
 		}
+		r.lastRead = time.Now()
 		r.raw = r.buf[:r.pending+n]
 		// After the deadline, queued bytes only finish the old paste if they
 		// immediately complete its delimiter. Otherwise they are fresh input.
-		if r.pasting && !time.Now().Before(r.pasteUntil) && !bytes.HasPrefix(r.raw, []byte(pasteEnd)) {
+		if r.pasting && !r.lastRead.Before(inputDeadline) && !bytes.HasPrefix(r.raw, []byte(pasteEnd)) {
 			r.raw = r.raw[r.pending:]
 			r.resetPaste()
 		}
@@ -218,7 +219,6 @@ func (r *terminalInput) PollEvent(timeout time.Duration) (tui.Event, bool) {
 func (r *terminalInput) resetPaste() {
 	r.paste.Reset()
 	r.pasting = false
-	r.pasteUntil = time.Time{}
 }
 
 func (r *terminalInput) consumeRaw() (tui.Event, error) {
@@ -234,7 +234,6 @@ func (r *terminalInput) consumeRaw() (tui.Event, error) {
 		r.paste.Write(body)
 		r.pending = copy(r.buf[:], pending)
 		if !done {
-			r.pasteUntil = time.Now().Add(pasteIdleWait)
 			return nil, nil
 		}
 		text := pasteNewlines.Replace(r.paste.String())
@@ -246,7 +245,6 @@ func (r *terminalInput) consumeRaw() (tui.Event, error) {
 	r.raw, r.pasting = after, start
 	var pending []byte
 	if start {
-		r.pasteUntil = time.Now().Add(pasteIdleWait)
 		keys = filterHorizontalMouse(keys)
 	} else {
 		keys, pending = filterMouseReports(keys)

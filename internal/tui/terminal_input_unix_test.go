@@ -169,7 +169,7 @@ func TestTerminalInputDiscardsExpiredPasteBeforeQueuedInput(t *testing.T) {
 		if ev, ok := reader.PollEvent(0); ok {
 			t.Fatalf("incomplete paste emitted an event: %+v", ev)
 		}
-		reader.pasteUntil = time.Now().Add(-time.Second)
+		reader.lastRead = time.Now().Add(-pasteIdleWait)
 		writeInput(t, stdin, "x\r\x03"+extra)
 		wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'x'})
 		wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
@@ -187,11 +187,34 @@ func TestTerminalInputAcceptsQueuedEndOfExpiredPaste(t *testing.T) {
 		if ev, ok := reader.PollEvent(0); ok {
 			t.Fatalf("incomplete paste emitted an event: %+v", ev)
 		}
-		reader.pasteUntil = time.Now().Add(-time.Second)
+		reader.lastRead = time.Now().Add(-pasteIdleWait)
 		writeInput(t, stdin, pasteEnd[cut:]+"x\r")
 		wantInput(t, reader, pasteEvent{text: "/exit\n"})
 		wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'x'})
 		wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
+	}
+}
+
+func TestTerminalInputPasteExpiryWhileDrainingEarlierEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name, prefix string
+		first        tui.Event
+	}{
+		{"key before paste body", "a", tui.KeyEvent{Key: tui.KeyRune, Rune: 'a'}},
+		{"complete paste before next start", pasteStart + "first paste" + pasteEnd, pasteEvent{text: "first paste"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reader, stdin := testTerminalInput(t)
+			writeInput(t, stdin, tc.prefix+pasteStart+"unterminated paste\r\x1b[20")
+			wantInput(t, reader, tc.first)
+			// Delay consumption of the remaining bytes from the same read.
+			time.Sleep(pasteIdleWait)
+			writeInput(t, stdin, "x\r"+pasteStart+"new paste"+pasteEnd)
+			wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'x'})
+			wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
+			wantInput(t, reader, pasteEvent{text: "new paste"})
+		})
 	}
 }
 
