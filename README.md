@@ -74,8 +74,11 @@ mcp:
 - `Enter` 发送 · `Ctrl+J` 换行 · `Ctrl+C` 中断流式/退出
 - 点击工具行查看参数和结果；点击思考行或按 `Ctrl+T` 展开/折叠思考
 - 滚轮或 `Page Up` / `Page Down` 翻阅聊天；滚回底部继续跟随生成
-- `/mcp` 查看 server 状态 · `/mcp login <server>` OAuth 登录 · `/mcp logout <server>` 退出登录
-- `/new` 新会话 · `/exit` 退出
+- 斜杠命令统一由命令注册中心管理:输入 `/help` 列出全部命令,`/help <命令>` 看单项用法;命令名不区分大小写、支持别名,输入时按 `Tab` 补全(多个候选时 `↑`/`↓` 选择、`Enter` 填入、`Esc` 关闭)。未注册的命令和参数错误会先在界面提示,再原样发给模型;以 `//` 开头可把 `/Users/...` 这类路径或与命令同名的正文原样发送
+- `/new`(或 `/clear`)新会话 · `/resume [序号|ID]` 恢复 · `/rename <标题>` · `/exit` 退出
+- `/plan` 进入 Plan · `/build` 退出 · `/mode <plan|default|strict|yolo>` 切档 · `/permissions` 查看权限 · `/trust` 信任项目
+- `/compact [说明]` 手动压缩上下文(说明用于引导本次摘要重点) · `/memory` 自动记忆 · `/mcp [login|logout <server>]`
+- 完整命令清单见 [docs/slash-commands.md](docs/slash-commands.md)
 
 ## 数据落盘(均在 `~/.eicode/`)
 

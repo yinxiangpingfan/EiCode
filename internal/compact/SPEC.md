@@ -15,7 +15,7 @@ depends-on: [eicode-llm, eicode-prompts]
 
 - 拥有：两层顺序压缩流水线（L1 工具结果落盘预算 + L2 LLM 结构化摘要）、内置模型窗口表与阈值计算、Token 占用估算、消息边界切分（近期原文保留）、摘要请求构造与 `<analysis>` 草稿剥离、摘要自身超限降级重试、最近成功读取的文件快照重注入、自动压缩连续失败熔断器。
 - 依赖：`internal/llm`（Provider 接口、消息/块类型、Usage）、`internal/prompts`（摘要 Prompt、边界提示、落盘预览文案）、`internal/logx`（开发日志记录压缩触发、估算、降级与熔断）。
-- 不做：会话 JSONL 持久化（在 `eicode-store`）、ReAct 循环调度与错误重试外层编排（在 `eicode-agent`）、`/compact` 命令入口与分割线渲染（在 `eicode-tui`）、L1.5 无 LLM 旧工具结果裁剪（暂不做，以保持前缀缓存稳定，仅预留扩展位）。
+- 不做：会话 JSONL 持久化（在 `eicode-store`）、ReAct 循环调度与错误重试外层编排（在 `eicode-agent`）、`/compact` 命令入口（在 `eicode-command`/`eicode-tui`）与分割线渲染（在 `eicode-tui`）、L1.5 无 LLM 旧工具结果裁剪（暂不做，以保持前缀缓存稳定，仅预留扩展位）。
 
 ## 两层顺序流水线
 
@@ -49,7 +49,7 @@ depends-on: [eicode-llm, eicode-prompts]
 
 ### 切分规则（手动与自动统一）
 
-- **保留近期原文**：无论自动触发还是用户手动 `/compact`（无参），都从历史尾部倒序保留**最多 10,000 token、且至少 5 条消息**的原始消息（不含首条 `Origin=env` 环境快照）。
+- **保留近期原文**：无论自动触发还是用户手动 `/compact [压缩说明]`（有无说明都一样），都从历史尾部倒序保留**最多 10,000 token、且至少 5 条消息**的原始消息（不含首条 `Origin=env` 环境快照）。
 - **配对完整不变式**：切分点必须对齐消息边界，**绝不拆散** `assistant(tool_use)` 与紧随其后的 `user(tool_result)`；若 10k / 5 条边界落在工具调用对中间，切分点向前扩展到该轮 `assistant(tool_use)` 之前。若可压缩的旧段为空，则跳过本次压缩。
 - **缓存前缀保护**：首条 `Origin=env` 环境快照始终原样保留在历史最前，不参与摘要替换，确保 `System + <mcp_servers> + Tools + <env>` 稳定前缀继续命中缓存。会话级上下文(`Request.Prefix`:AGENTS.md 指令与记忆索引)在历史之外、压缩看不到,自然不参与切分。
 
@@ -58,6 +58,7 @@ depends-on: [eicode-llm, eicode-prompts]
 ### 摘要请求与解析
 
 - **调用配置**：复用主模型与 Provider；请求**强制清空 `Tools` 且关闭 `Thinking`（`Thinking: nil`）**。
+- **可选的压缩说明**（手动 `/compact <说明>`，`Compactor.CompactWithFocus`）：说明去两端空白后原样附进本次摘要请求的用户指令（文案见 `eicode-prompts`），只引导模型在九段结构内优先提取有转录依据的相关信息，不改变切分、重注入与保留规则。每次超限降级重试都携带同一段说明。说明只影响这一次摘要：不进入正式摘要、压缩消息、历史或检查点；自动与响应式压缩走 `Compact`，始终使用默认指令。全空白说明等价于无参。
 - **Prompt 规范**（文案归 `eicode-prompts`）：
   - **首尾双重禁工具**：Prompt 开头与结尾各明确强调一次禁止调用任何工具、仅输出纯文本。
   - **先草稿后正文**：要求模型先在 `<analysis>...</analysis>` 中整理推理草稿，再在 `<summary>...</summary>` 中输出正式摘要；解析时完整剥离并丢弃 `<analysis>`，仅取 `<summary>` 正文（缺失标签时按回退规则校验非空，空结果视为失败）。

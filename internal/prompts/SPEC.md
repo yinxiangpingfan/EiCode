@@ -36,7 +36,7 @@ parent: eicode-arch
 
 ## 上下文压缩提示词
 
-- 维护 `eicode-compact` 使用的摘要 Prompt：首尾两次明确禁止调用工具、要求先输出 `<analysis>` 草稿再输出 9 段固定结构的 `<summary>`（含第 6 段「全部用户消息」原文保留指令），以及单条/单消息超限落盘的短预览提示文案。
+- 维护 `eicode-compact` 使用的摘要 Prompt：首尾两次明确禁止调用工具、要求先输出 `<analysis>` 草稿再输出 9 段固定结构的 `<summary>`（含第 6 段「全部用户消息」原文保留指令），以及单条/单消息超限落盘的短预览提示文案。`CompactUserPrompt(transcript, focus)` 在九段结构之后、转录之前插入可选的 `<focus>` 块(手动 `/compact <说明>`):要求在九段内对与说明相关的部分给更多细节,不得编造转录里没有的内容,第 6 段仍逐条原文;空说明不产生该块,请求与无参字节一致。`CompactUserPrompt(transcript, focus)` 在九段结构之后、转录之前插入可选的 `<focus>` 块（手动 `/compact <说明>`）：要求在九段内对与说明相关的部分给更多细节，不得编造转录里没有的内容，第 6 段仍逐条原文；空说明不产生该块，请求与无参字节一致。
 
 ## MCP 与 codemode
 

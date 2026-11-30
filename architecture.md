@@ -14,7 +14,8 @@ status: draft
 
 ```
 cmd/eicode ──> internal/config, internal/logx, internal/llm/<adapters>, internal/tool, internal/perm, internal/compact, internal/agent, internal/mcp, internal/codemode, internal/store, internal/tui, internal/instructions, internal/memory
-internal/tui ──> internal/agent(事件与会话入口)、internal/compact(仅 token 估算)、internal/perm(档位/信任)、internal/store、internal/llm(仅类型)
+internal/command ──> 标准库(仅经 Env 控制接口触达外部能力)
+internal/tui ──> internal/command(斜杠命令解析与分发)、internal/agent(事件与会话入口)、internal/compact(仅 token 估算)、internal/perm(档位/信任/规则来源快照)、internal/store、internal/llm(仅类型)
 internal/agent ──> internal/llm、internal/tool、internal/perm、internal/compact、internal/logx、internal/prompts
 internal/store ──> internal/llm、internal/logx、internal/compact(仅决策记录类型)
 internal/compact ──> internal/llm、internal/prompts、internal/logx
@@ -26,6 +27,8 @@ internal/mcp ──> go-sdk/mcp、internal/config(类型)、internal/tool(Tool �
 internal/codemode ──> goja、internal/tool(Tool/NestedCaller/参数预检)、internal/prompts
 internal/llm/<adapters> ──> internal/llm(接口与 SSE 解析)、internal/config(类型)、internal/logx
 ```
+
+斜杠命令的方向铁律:`internal/command` 只依赖标准库,所有 `/` 输入的解析、分发与发现(帮助/Tab/状态栏提示)都在这里且只有这一份注册表;命令的处理函数由 TUI 用既有控制器实现,`cmd` 不参与命令装配。
 
 MCP 与 codemode 的方向铁律:agent/tui/perm/store 不 import mcp/codemode。cmd 是唯一同时认识它们的地方——工具目录、server 摘要、嵌套调用执行入口、权限元信息都由 cmd 用适配器注入;TUI 只认 `MCPController` 接口,agent 只认 `MCPSource`/`ToolExecutor`,codemode 只认 `Catalog` 与 ctx 里的 `tool.NestedCaller`。
 
@@ -162,4 +165,5 @@ GSX 描述全屏布局，go-tui 主线程处理键鼠、Agent 增量及视口渲
 - **手写指令与记忆索引独立于系统提示词与转录**。`Request.Prefix` 保持内置指令的字节稳定，并允许打开会话时刷新工作树指令和记忆索引，存储与压缩共享同一历史坐标。
 - **项目以 Git 工作树为单位**。同一工作树的子目录共用项目配置与项目级上下文。会话归属以实际工作树验证，独立 worktree 分别信任。
 - **自动记忆:type 独自决定作用域,长期 feedback 可跨项目**:用户要求「纠正反馈跟人走」,故 `user`/`feedback` 存用户级、`project`/`reference` 存项目级,不做「项目专属 feedback」的额外作用域——改为要求正文保留适用条件,避免把仓库约定误当通用规则。项目记忆放进仓库 `<工作树根>/.eicode/memory/`(用户选择,可团队共享),EiCode 不改 `.gitignore`、不提交。索引而非正文注入(200 行/25 KiB),正文经只读 `memory` 工具按需读取。去重交给模型，程序负责字段校验、作用域路由与并发提交校验（见 `eicode-memory`）。
+- **斜杠命令统一注册,未知命令也发给模型**(2026-11,用户定稿):所有 `/` 输入经 `internal/command` 一份注册表解析与分发,帮助、Tab 补全与状态栏提示由它派生,避免硬编码列表与分发脱节(旧实现里 `/skip` 就没进提示)。未注册名称与参数语法错误先在界面提示再**原样**作为用户消息发送——拼错的命令不丢输入,用户也能聊 `/plan` 这个词;`//` 转义把开头的绝对路径或同名正文交给模型。Tab 只在命令名末尾触发,多候选时 Enter 只填入不提交,防止切档/信任/退出被一次回车误触。`/compact [说明]` 的说明只附进本次摘要请求:压缩是有损的一次性动作,说明是「这次重点看什么」而非长期指令,不进历史也不影响自动压缩。
 - **容错续聊保留会话 ID**。对话继续追加在原归档，独占写入下记录恢复边界和新的可回放序列坐标。TUI 可以查看原本的转录，模型只接收安全的投影，meta sidecar 继续提供列表展示字段。
