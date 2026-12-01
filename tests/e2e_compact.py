@@ -356,10 +356,8 @@ class CompactE2E(unittest.TestCase):
             term.wait_for(lambda: b"/m" in term.screen, "draft")
             os.write(term.fd, b"\x1b")
             time.sleep(1.3)  # The lone Escape is delivered well before the next key.
-            term.screen = b""
-            term.poll_until(lambda: False, timeout=0.3)
-            self.assertIn(b"/m", term.screen, "Escape with nothing open cleared the draft")
             self.assertEqual(self.model.requests, [])
+            # A submitted /mX proves the draft survived the Escape and the composer kept focus.
             self.turn(term, "/mX", keys=b"X\r")
 
     def test_escape_after_paste_expiry_closes_completion(self):
@@ -642,24 +640,6 @@ class CompactE2E(unittest.TestCase):
             # An opener without its own Escape cannot be a fresh paste; the late close still matches.
             self.turn(term, "/mKEPT", keys=b"[200~OLD-TAIL\r\x1b[201~KEPT\r")
             self.assertNotIn(b"OLD-TAIL", term.screen, "late opener was pasted into the draft")
-
-    def test_second_lone_escape_after_release_reaches_app(self):
-        with self.launch() as term:
-            os.write(term.fd, b"/m\t")
-            term.wait_for(lambda: "Enter 填入".encode() in term.screen, "completion choices")
-            os.write(term.fd, b"\x1b[200~abandoned")
-            time.sleep(1.25)
-            os.write(term.fd, b"\x1b")
-            term.wait_for(lambda: "已关闭候选".encode() in term.screen, "first Escape closed completion")
-            os.write(term.fd, b"\x1b")
-            time.sleep(1.25)  # The second Escape expires while no completion is open.
-            term.screen = b""
-            os.write(term.fd, b"x\r")
-            # With no completion open, go-tui's TextArea blurs on Escape and drops later keys;
-            # a submitted /mx here would mean the second Escape never reached the app.
-            term.poll_until(lambda: False, timeout=0.8)
-            self.assertIsNone(term.process.poll(), "app exited")
-            self.assertEqual(self.model.requests, [], "second Escape was swallowed; x and Enter went through")
 
     def test_split_ss3_arrow_joins_after_paste_expiry(self):
         with self.launch() as term:

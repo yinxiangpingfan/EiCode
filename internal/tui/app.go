@@ -1094,9 +1094,6 @@ func (c *ChatApp) Run() error {
 	if err := app.Open(); err != nil {
 		return err
 	}
-	// go-tui's TextArea blurs itself on Escape; EiCode handles Escape above and
-	// must keep the composer focused (see SPEC: Escape with nothing to dismiss).
-	app.SetGlobalKeyHandler(func(e tui.KeyEvent) bool { return e.Is(tui.KeyEscape, tui.ModNone) })
 	setBracketedPaste(true)
 	defer setBracketedPaste(false)
 	if hint := c.startupHint(); hint != "" {
@@ -1197,7 +1194,11 @@ func (c *ChatApp) Run() error {
 			if mouse, ok := ev.(tui.MouseEvent); !ok || (mouse.Button != tui.MouseWheelUp && mouse.Button != tui.MouseWheelDown) {
 				flushDelta()
 			}
-			app.Dispatch(ev)
+			// go-tui's TextArea blurs itself on Escape; EiCode has already handled it above
+			// and must keep the composer focused (see SPEC: Escape with nothing to dismiss).
+			if key, ok := ev.(tui.KeyEvent); !ok || !key.Is(tui.KeyEscape, tui.ModNone) {
+				app.Dispatch(ev)
+			}
 		case prep := <-c.preparing:
 			c.onTurnPrepared(prep)
 		case ev, ok := <-c.turn:
