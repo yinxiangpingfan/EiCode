@@ -609,6 +609,92 @@ func TestTerminalInputExpiredEscapeMatchesFragmentedLateClose(t *testing.T) {
 	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
 }
 
+func TestTerminalInputExpiredEscapeQuarantinesDamagedClose(t *testing.T) {
+	reader, stdin := testTerminalInput(t)
+	writeInput(t, stdin, pasteStart+"old paste")
+	if ev, ok := reader.PollEvent(0); ok {
+		t.Fatalf("incomplete paste emitted an event: %+v", ev)
+	}
+	reader.lastRead = time.Now().Add(-pasteIdleWait)
+	writeInput(t, stdin, "\x1b")
+	if ev, ok := reader.PollEvent(pasteIdleWait + time.Second); !ok || ev != (tui.KeyEvent{Key: tui.KeyEscape}) {
+		t.Fatalf("lone Escape after paste expiry was not delivered: %+v", ev)
+	}
+	writeInput(t, stdin, "[20x\r")
+	if ev, ok := reader.PollEvent(4 * escapeJoinWait); ok {
+		t.Fatalf("damaged close after the expired Escape leaked: %+v", ev)
+	}
+	writeInput(t, stdin, pasteEnd+"y\r")
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'y'})
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
+}
+
+func TestTerminalInputExpiryDuringReadKeepsRetainedState(t *testing.T) {
+	// The deadline may pass while the process is paused and the next fragment is already queued.
+	reader, stdin := testTerminalInput(t)
+	writeInput(t, stdin, pasteStart+"old paste")
+	if ev, ok := reader.PollEvent(0); ok {
+		t.Fatalf("incomplete paste emitted an event: %+v", ev)
+	}
+	reader.lastRead = time.Now().Add(-pasteIdleWait)
+	writeInput(t, stdin, "\x1b")
+	if ev, ok := reader.PollEvent(0); ok || reader.recovery == nil {
+		t.Fatalf("Escape must be quarantined: %+v", ev)
+	}
+	reader.recovery.until = time.Now().Add(-time.Second)
+	writeInput(t, stdin, "[20")
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEscape})
+	if ev, ok := reader.PollEvent(4 * escapeJoinWait); ok {
+		t.Fatalf("queued close fragment bypassed the retained prefix: %+v", ev)
+	}
+	writeInput(t, stdin, "1~KEPT\r")
+	for _, want := range []rune{'K', 'E', 'P', 'T'} {
+		wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: want})
+	}
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
+}
+
+func TestTerminalInputJoinsSplitSS3AcrossLongGap(t *testing.T) {
+	for _, recovery := range []bool{false, true} {
+		t.Run(strconv.FormatBool(recovery), func(t *testing.T) {
+			reader, stdin := testTerminalInput(t)
+			events := make(chan tui.Event, 16)
+			go func() {
+				for {
+					ev, ok := reader.PollEvent(-1)
+					if !ok {
+						close(events)
+						return
+					}
+					events <- ev
+				}
+			}()
+			next := func(want tui.Event) {
+				t.Helper()
+				select {
+				case ev := <-events:
+					if ev != want {
+						t.Fatalf("input = %+v, want %+v", ev, want)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("timed out waiting for %+v", want)
+				}
+			}
+			if recovery {
+				writeInput(t, stdin, pasteStart+"old paste")
+				time.Sleep(pasteIdleWait + 100*time.Millisecond)
+			}
+			writeInput(t, stdin, "\x1bO")
+			time.Sleep(100 * time.Millisecond)
+			writeInput(t, stdin, "DX\r")
+			next(tui.KeyEvent{Key: tui.KeyLeft})
+			next(tui.KeyEvent{Key: tui.KeyRune, Rune: 'X'})
+			next(tui.KeyEvent{Key: tui.KeyEnter})
+			reader.Close()
+		})
+	}
+}
+
 func TestTerminalInputNavigationDoesNotReleaseSuspectPasteTail(t *testing.T) {
 	for _, parts := range [][2]string{{"\x1b", "[D"}, {"\x1bO", "D"}} {
 		t.Run(strconv.Quote(parts[0]), func(t *testing.T) {

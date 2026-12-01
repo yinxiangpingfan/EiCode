@@ -281,8 +281,12 @@ func (r *terminalInput) collectLatePaste(fresh []byte) {
 	p := r.recovery
 	if p.suspectAt >= 0 && !r.lastRead.Before(p.until) {
 		r.expireRecovery()
-		if r.recovery == nil {
-			r.readahead = bytes.Clone(fresh)
+		if r.recovery != p {
+			if r.recovery == nil {
+				r.readahead = bytes.Clone(fresh)
+			} else {
+				r.collectLatePaste(fresh)
+			}
 			return
 		}
 	}
@@ -298,7 +302,7 @@ func (r *terminalInput) collectLatePaste(fresh []byte) {
 	}
 	if p.suspectAt >= p.replayFrom && p.suspectAt < prefixEnd {
 		tail := p.bytes[p.suspectAt:prefixEnd]
-		before := p.bytes[p.replayFrom:p.suspectAt]
+		before := p.bytes[min(p.replayFrom, p.suspectAt):p.suspectAt]
 		if size := recoveryReportLen(tail); size != 0 && canReplayBeforeReport(before) {
 			// A recognized report can only vouch for its own prefix.
 			searchFrom = max(searchFrom, p.suspectAt+size)
@@ -314,9 +318,6 @@ func (r *terminalInput) collectLatePaste(fresh []byte) {
 		if marker := p.firstSuspect(searchFrom, prefixEnd); marker >= 0 {
 			p.suspectAt = marker
 			p.suspectRead = r.lastRead
-			p.until = r.lastRead.Add(pasteIdleWait)
-		} else if p.escReleased && bytes.HasPrefix([]byte(pasteEnd), p.bytes[p.replayFrom-1:]) {
-			// A dispatched Escape keeps matching a close that arrives in fragments.
 			p.until = r.lastRead.Add(pasteIdleWait)
 		} else if p.until.IsZero() {
 			p.until = r.lastRead.Add(escapeJoinWait)
@@ -392,6 +393,9 @@ func canReplayBeforeReport(data []byte) bool {
 func (p *pasteRecovery) firstSuspect(from, end int) int {
 	if p.prefixExpired {
 		from = max(from, p.replayFrom)
+		if p.escReleased {
+			from = 0 // the dispatched Escape still anchors marker and damage detection
+		}
 	}
 	for from < end {
 		offset := bytes.IndexByte(p.bytes[from:end], '\x1b')
@@ -400,16 +404,16 @@ func (p *pasteRecovery) firstSuspect(from, end int) int {
 		}
 		start := from + offset
 		suffix := p.bytes[start:end]
-		if start >= p.replayFrom {
+		if before := p.bytes[min(p.replayFrom, start):start]; start >= p.replayFrom || (p.escReleased && start == 0) {
 			if size := recoveryReportLen(suffix); size != 0 {
-				if !canReplayBeforeReport(p.bytes[p.replayFrom:start]) {
+				if !canReplayBeforeReport(before) {
 					return start
 				}
 				from = start + size
 				continue
 			}
 			if bytes.HasPrefix(suffix, []byte("\x1b[")) ||
-				(bytes.Equal(suffix, []byte("\x1bO")) && !canReplayBeforeReport(p.bytes[p.replayFrom:start])) {
+				(bytes.Equal(suffix, []byte("\x1bO")) && !canReplayBeforeReport(before)) {
 				return start
 			}
 		}
@@ -441,7 +445,7 @@ func (r *terminalInput) expireRecovery() {
 		r.finishRecovery(p.bytes[p.replayFrom:])
 		return
 	}
-	if bytes.Equal(p.bytes[p.suspectAt:], []byte("\x1b")) && canReplayBeforeReport(p.bytes[p.replayFrom:p.suspectAt]) {
+	if !p.escReleased && bytes.Equal(p.bytes[p.suspectAt:], []byte("\x1b")) && canReplayBeforeReport(p.bytes[min(p.replayFrom, p.suspectAt):p.suspectAt]) {
 		r.releaseEscape(p, nil)
 		return
 	}
@@ -534,11 +538,9 @@ func (r *terminalInput) consumeRaw() (tui.Event, error) {
 	}
 	r.pending = copy(r.buf[:], pending)
 	if r.pending != 0 {
-		if bytes.HasPrefix([]byte(pasteStart), r.buf[:r.pending]) {
-			r.joinUntil = r.lastRead.Add(pasteIdleWait)
-		} else {
-			r.joinUntil = time.Now().Add(escapeJoinWait)
-		}
+		// A held escape prefix can only complete into a key or a marker, never a
+		// standalone key, so it gets the same bounded window as a paste opener.
+		r.joinUntil = r.lastRead.Add(pasteIdleWait)
 	}
 	return nil, nil
 }
