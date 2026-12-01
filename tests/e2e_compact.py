@@ -300,15 +300,32 @@ class CompactE2E(unittest.TestCase):
             self.assertEqual(self.model.requests, [])
             self.assertEqual(self.archives(), [])
 
-            # The Tab and CR are paste content. Only the following physical Enter submits.
-            term.screen = b""  # Do not match "strict" in the earlier completion options.
+            # A physical Tab here would run single-match completion again and replace the status.
+            term.screen = b""  # Check only output after filling /mode.
             os.write(term.fd, b"\x1b[200~\tstrict\r\x1b[201~")
             term.wait_for(lambda: b"strict" in term.screen, "pasted mode argument")
+            self.assertNotIn("切换权限档位".encode(), term.screen, "pasted Tab ran completion again")
             self.assertNotIn("权限档位:".encode(), term.screen)
+            self.assertEqual(self.model.requests, [])
+            self.assertEqual(self.archives(), [])
             os.write(term.fd, b"\r")
             term.wait_for(lambda: "default → strict".encode() in term.screen, "mode changed on Enter")
             self.assertEqual(self.model.requests, [])
             self.assertEqual(self.archives(), [])
+
+    def test_bracketed_paste_preserves_tabs_and_newlines(self):
+        with self.launch() as term:
+            os.write(term.fd, b"\x1b[200~//plan\tkeep\tspacing\r\nsecond line\nPASTE-LAST-LINE\x1b[201~")
+            term.wait_for(lambda: b"PASTE-LAST-LINE" in term.screen, "multiline paste in composer")
+            self.assertEqual(self.model.requests, [])
+            self.assertEqual(self.archives(), [])
+
+            os.write(term.fd, b"\r")
+            term.wait_for(lambda: self.model.requests, "pasted text submitted on Enter")
+            self.assertEqual(len(self.model.requests), 1)
+            self.assertEqual(self.model.requests[0]["messages"][-1],
+                             message("/plan\tkeep\tspacing\nsecond line\nPASTE-LAST-LINE"),
+                             "paste must preserve literal Tabs and normalized newlines")
 
     def test_unterminated_paste_preserves_draft_and_next_keys(self):
         with self.launch() as term:
