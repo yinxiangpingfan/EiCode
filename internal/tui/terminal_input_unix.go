@@ -312,6 +312,9 @@ func (r *terminalInput) collectLatePaste(fresh []byte) {
 			// Nothing that follows can complete a marker, so this is a typed Escape.
 			r.releaseEscape(p, p.bytes[p.suspectAt+1:])
 			return
+		} else if partialEscapeSequence(p.bytes[p.suspectAt:]) || (prefixEnd == len(p.bytes) && p.isMarkerPrefix(p.suspectAt)) {
+			// Like ordinary input, a prefix that can still complete waits from its latest fragment.
+			p.until = r.lastRead.Add(pasteIdleWait)
 		}
 	}
 	if p.suspectAt < 0 {
@@ -391,11 +394,8 @@ func canReplayBeforeReport(data []byte) bool {
 }
 
 func (p *pasteRecovery) firstSuspect(from, end int) int {
-	if p.prefixExpired {
+	if p.prefixExpired && !p.escReleased {
 		from = max(from, p.replayFrom)
-		if p.escReleased {
-			from = 0 // the dispatched Escape still anchors marker and damage detection
-		}
 	}
 	for from < end {
 		offset := bytes.IndexByte(p.bytes[from:end], '\x1b')
@@ -404,7 +404,9 @@ func (p *pasteRecovery) firstSuspect(from, end int) int {
 		}
 		start := from + offset
 		suffix := p.bytes[start:end]
-		if before := p.bytes[min(p.replayFrom, start):start]; start >= p.replayFrom || (p.escReleased && start == 0) {
+		// A retained prefix that has not spent its window, or a dispatched Escape,
+		// still anchors marker and damage detection without ever being replayed.
+		if before := p.bytes[min(p.replayFrom, start):start]; start >= p.replayFrom || (start == 0 && p.retainedScannable()) {
 			if size := recoveryReportLen(suffix); size != 0 {
 				if !canReplayBeforeReport(before) {
 					return start
@@ -423,6 +425,12 @@ func (p *pasteRecovery) firstSuspect(from, end int) int {
 		from = start + 1
 	}
 	return -1
+}
+
+func (p *pasteRecovery) retainedScannable() bool {
+	// A lone retained Escape is where a late or damaged close begins; a longer
+	// retained marker fragment keeps its established match-only contract.
+	return p.replayFrom == 1 && (!p.prefixExpired || p.escReleased)
 }
 
 func (p *pasteRecovery) isMarkerPrefix(start int) bool {

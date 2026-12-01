@@ -695,6 +695,76 @@ func TestTerminalInputJoinsSplitSS3AcrossLongGap(t *testing.T) {
 	}
 }
 
+func TestTerminalInputRetainedFrameEscapeAnchorsDamageDetection(t *testing.T) {
+	for _, tc := range []struct {
+		tail, after string
+		want        []tui.Event
+	}{
+		{"[20x\r", pasteEnd + "y\r", []tui.Event{tui.KeyEvent{Key: tui.KeyRune, Rune: 'y'}, tui.KeyEvent{Key: tui.KeyEnter}}},
+		{"x", "", []tui.Event{tui.KeyEvent{Key: tui.KeyRune, Rune: 'x'}}},
+	} {
+		t.Run(strconv.Quote(tc.tail), func(t *testing.T) {
+			t.Parallel()
+			reader, stdin := testTerminalInput(t)
+			writeInput(t, stdin, pasteStart+"abandoned\x1b")
+			if ev, ok := reader.PollEvent(0); ok {
+				t.Fatalf("incomplete paste emitted an event: %+v", ev)
+			}
+			reader.lastRead = time.Now().Add(-pasteIdleWait)
+			writeInput(t, stdin, tc.tail)
+			if tc.after != "" {
+				if ev, ok := reader.PollEvent(4 * escapeJoinWait); ok {
+					t.Fatalf("damaged close after the retained frame Escape leaked: %+v", ev)
+				}
+				writeInput(t, stdin, tc.after)
+			}
+			for _, want := range tc.want {
+				wantInput(t, reader, want)
+			}
+			if ev, ok := reader.PollEvent(0); ok {
+				t.Fatalf("unexpected extra event: %+v", ev)
+			}
+		})
+	}
+}
+
+func TestTerminalInputSplitKeyPrefixWaitsFromLatestFragment(t *testing.T) {
+	reader, stdin := testTerminalInput(t)
+	writeInput(t, stdin, pasteStart+"old paste")
+	if ev, ok := reader.PollEvent(0); ok {
+		t.Fatalf("incomplete paste emitted an event: %+v", ev)
+	}
+	reader.lastRead = time.Now().Add(-pasteIdleWait)
+	events := make(chan tui.Event, 16)
+	go func() {
+		for {
+			ev, ok := reader.PollEvent(-1)
+			if !ok {
+				close(events)
+				return
+			}
+			events <- ev
+		}
+	}()
+	for _, fragment := range []string{"\x1b", "[", "1;1", "DX\r"} {
+		time.Sleep(650 * time.Millisecond)
+		writeInput(t, stdin, fragment)
+	}
+	for _, want := range []tui.Event{
+		tui.KeyEvent{Key: tui.KeyLeft}, tui.KeyEvent{Key: tui.KeyRune, Rune: 'X'}, tui.KeyEvent{Key: tui.KeyEnter},
+	} {
+		select {
+		case ev := <-events:
+			if ev != want {
+				t.Fatalf("input = %+v, want %+v", ev, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %+v", want)
+		}
+	}
+	reader.Close()
+}
+
 func TestTerminalInputNavigationDoesNotReleaseSuspectPasteTail(t *testing.T) {
 	for _, parts := range [][2]string{{"\x1b", "[D"}, {"\x1bO", "D"}} {
 		t.Run(strconv.Quote(parts[0]), func(t *testing.T) {

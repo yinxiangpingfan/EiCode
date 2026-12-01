@@ -556,16 +556,48 @@ class CompactE2E(unittest.TestCase):
             os.write(term.fd, b"\x1b[200~abandoned")
             time.sleep(1.25)
             os.write(term.fd, b"\x1b")
-            term.wait_for(lambda: "已关闭候选".encode() in term.screen, "Escape closed completion")
-            term.process.send_signal(signal.SIGTSTP)
+            time.sleep(0.1)  # The Escape is read into quarantine before the process stops.
+            term.process.send_signal(signal.SIGSTOP)
+            stopped = term.poll_until(
+                lambda: os.WIFSTOPPED(os.waitpid(term.process.pid, os.WUNTRACED | os.WNOHANG)[1]), timeout=2)
+            self.assertTrue(stopped, "process did not stop while the Escape was quarantined")
             time.sleep(1.3)
             os.write(term.fd, b"[20")  # Queued while the process is stopped past its deadline.
             term.process.send_signal(signal.SIGCONT)
+            term.wait_for(lambda: "已关闭候选".encode() in term.screen, "Escape closed completion")
             term.screen = b""
             time.sleep(0.3)
             term.poll_until(lambda: False, timeout=0.1)
             self.assertNotIn(b"/m[20", term.screen, "queued close fragment leaked after resume")
             self.turn(term, "/mKEPT", keys=b"1~KEPT\r")
+
+    def test_frame_trailing_escape_quarantines_damaged_close(self):
+        with self.launch() as term:
+            os.write(term.fd, b"DRAFT-\x1b[200~abandoned\x1b")
+            term.wait_for(lambda: b"DRAFT-" in term.screen, "draft before paste expiry")
+            time.sleep(1.25)
+            term.screen = b""
+            os.write(term.fd, b"[20x\r")
+
+            def submitted():
+                return b"\x1b[?25l" in term.screen or self.archives() or self.model.requests
+
+            self.assertFalse(term.poll_until(submitted, timeout=0.5), "damaged close after the frame Escape submitted the draft")
+            self.assertNotIn(b"/m[20", term.screen, "damaged close leaked into the draft")
+            os.write(term.fd, b"\x1b[201~KEPT")
+            term.wait_for(lambda: b"KEPT" in term.screen, "keys after the old close")
+            self.assertFalse(term.poll_until(submitted, timeout=0.25), "old close submitted the draft")
+            self.turn(term, "DRAFT-KEPT", keys=b"\r")
+
+    def test_split_arrow_in_slow_fragments_moves_cursor_after_paste_expiry(self):
+        with self.launch() as term:
+            os.write(term.fd, b"DRAFT-\x1b[200~abandoned")
+            term.wait_for(lambda: b"DRAFT-" in term.screen, "draft before paste expiry")
+            time.sleep(1.25)
+            for fragment in (b"\x1b", b"[", b"1;1"):
+                os.write(term.fd, fragment)
+                time.sleep(0.65)
+            self.turn(term, "DRAFTX-", keys=b"DX\r")
 
     def test_split_ss3_arrow_joins_after_paste_expiry(self):
         with self.launch() as term:
