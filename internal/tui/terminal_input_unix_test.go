@@ -262,6 +262,70 @@ func TestTerminalInputHoldsSplitPasteClosePastKeyJoin(t *testing.T) {
 	}
 }
 
+func TestTerminalInputHoldsLeadingEscapeOfLateClose(t *testing.T) {
+	reader, stdin := testTerminalInput(t)
+	writeInput(t, stdin, pasteStart+"old paste")
+	if ev, ok := reader.PollEvent(0); ok {
+		t.Fatalf("incomplete paste emitted an event: %+v", ev)
+	}
+	reader.lastRead = time.Now().Add(-pasteIdleWait)
+	writeInput(t, stdin, pasteEnd[:1])
+	if ev, ok := reader.PollEvent(4 * escapeJoinWait); ok {
+		t.Fatalf("leading close fragment emitted an event: %+v", ev)
+	}
+	writeInput(t, stdin, pasteEnd[1:]+"x"+pasteStart+"new paste"+pasteEnd+"\r")
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'x'})
+	wantInput(t, reader, pasteEvent{text: "new paste"})
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
+}
+
+func TestTerminalInputQuarantinesPasteTailAfterPrefixMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name, boundary string
+	}{
+		{"old close", pasteEnd},
+		{"fresh start", pasteStart + "new paste" + pasteEnd},
+		{"recovery deadline", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reader, stdin := testTerminalInput(t)
+			writeInput(t, stdin, pasteStart+"old paste")
+			if ev, ok := reader.PollEvent(0); ok {
+				t.Fatalf("incomplete paste emitted an event: %+v", ev)
+			}
+			reader.lastRead = time.Now().Add(-pasteIdleWait)
+			writeInput(t, stdin, "late\r\x03"+pasteEnd[:4])
+			if ev, ok := reader.PollEvent(0); ok || reader.recovery == nil {
+				t.Fatalf("partial close must stay buffered: %+v", ev)
+			}
+			until := reader.recovery.until
+			writeInput(t, stdin, "q")
+			if ev, ok := reader.PollEvent(4 * escapeJoinWait); ok {
+				t.Fatalf("mismatched close released the old tail: %+v", ev)
+			}
+			if reader.recovery == nil {
+				t.Fatal("prefix mismatch ended recovery")
+			}
+			if got := reader.recovery.until; !got.Equal(until) {
+				t.Fatalf("prefix mismatch changed the deadline from %v to %v", until, got)
+			}
+			if tc.boundary == "" {
+				reader.recovery.until = time.Now().Add(-time.Second)
+				if ev, ok := reader.PollEvent(0); ok {
+					t.Fatalf("recovery deadline replayed the old tail: %+v", ev)
+				}
+			}
+			writeInput(t, stdin, tc.boundary+"x\r")
+			if strings.HasPrefix(tc.boundary, pasteStart) {
+				wantInput(t, reader, pasteEvent{text: "new paste"})
+			}
+			wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'x'})
+			wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
+		})
+	}
+}
+
 func TestTerminalInputTreatsSplitNewStartAsFreshInput(t *testing.T) {
 	reader, stdin := testTerminalInput(t)
 	writeInput(t, stdin, pasteStart+"old paste")
@@ -273,7 +337,11 @@ func TestTerminalInputTreatsSplitNewStartAsFreshInput(t *testing.T) {
 	if ev, ok := reader.PollEvent(4 * escapeJoinWait); ok {
 		t.Fatalf("unconfirmed marker emitted an event: %+v", ev)
 	}
-	writeInput(t, stdin, pasteStart[4:]+"new paste"+pasteEnd)
+	writeInput(t, stdin, pasteStart[4:5])
+	if ev, ok := reader.PollEvent(4 * escapeJoinWait); ok {
+		t.Fatalf("partial new opening marker emitted an event: %+v", ev)
+	}
+	writeInput(t, stdin, pasteStart[5:]+"new paste"+pasteEnd)
 	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'x'})
 	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
 	wantInput(t, reader, pasteEvent{text: "new paste"})
@@ -305,6 +373,51 @@ func TestTerminalInputDoesNotReplayAnExpiredClosePrefix(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTerminalInputDoesNotRearmRecoveryForExpiredPrefix(t *testing.T) {
+	for _, tail := range []string{"0", "1"} {
+		t.Run(tail, func(t *testing.T) {
+			reader, stdin := testTerminalInput(t)
+			writeInput(t, stdin, pasteStart+"old paste")
+			if ev, ok := reader.PollEvent(0); ok {
+				t.Fatalf("incomplete paste emitted an event: %+v", ev)
+			}
+			reader.lastRead = time.Now().Add(-pasteIdleWait)
+			writeInput(t, stdin, "late\r"+pasteEnd[:4])
+			if ev, ok := reader.PollEvent(0); ok || reader.recovery == nil {
+				t.Fatalf("partial close must stay buffered: %+v", ev)
+			}
+			reader.recovery.until = time.Now().Add(-time.Second)
+			writeInput(t, stdin, tail)
+			if ev, ok := reader.PollEvent(4 * escapeJoinWait); !ok || ev != (tui.KeyEvent{Key: tui.KeyRune, Rune: rune(tail[0])}) {
+				t.Fatalf("expired fragment should not trap new input: %+v", ev)
+			}
+			writeInput(t, stdin, "x"+pasteStart+"new paste"+pasteEnd+"\r")
+			wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'x'})
+			wantInput(t, reader, pasteEvent{text: "new paste"})
+			wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
+		})
+	}
+}
+
+func TestTerminalInputHoldsCloseFragmentFromExpiredPaste(t *testing.T) {
+	reader, stdin := testTerminalInput(t)
+	writeInput(t, stdin, pasteStart+"old paste"+pasteEnd[:1])
+	if ev, ok := reader.PollEvent(0); ok {
+		t.Fatalf("incomplete paste emitted an event: %+v", ev)
+	}
+	reader.lastRead = time.Now().Add(-pasteIdleWait)
+	if ev, ok := reader.PollEvent(0); ok {
+		t.Fatalf("paste expiry emitted an event: %+v", ev)
+	}
+	writeInput(t, stdin, pasteEnd[1:4])
+	if ev, ok := reader.PollEvent(4 * escapeJoinWait); ok {
+		t.Fatalf("partial close from the old paste emitted an event: %+v", ev)
+	}
+	writeInput(t, stdin, pasteEnd[4:]+"x\r")
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'x'})
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
 }
 
 func TestTerminalInputJoinsSplitKeyAfterLateClose(t *testing.T) {

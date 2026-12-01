@@ -79,11 +79,12 @@ type terminalInput struct {
 }
 
 type pasteRecovery struct {
-	bytes        []byte
-	replayFrom   int // bytes kept only to complete a delimiter
-	newStartFrom int // bytes from inside the old paste cannot start a fresh one
-	closePrefix  int
-	until        time.Time
+	bytes         []byte
+	replayFrom    int  // bytes kept only to complete a delimiter
+	newStartFrom  int  // bytes from inside the old paste cannot start a fresh one
+	prefixExpired bool // the retained prefix has already used its recovery window
+	suspectAt     int  // first tentative delimiter, or -1 before quarantine
+	until         time.Time
 }
 
 var _ tui.InterruptibleReader = (*terminalInput)(nil)
@@ -254,7 +255,7 @@ func (r *terminalInput) PollEvent(timeout time.Duration) (tui.Event, bool) {
 func (r *terminalInput) expirePaste() {
 	r.resetPaste()
 	r.recovery = &pasteRecovery{
-		bytes: bytes.Clone(r.buf[:r.pending]), replayFrom: r.pending, newStartFrom: r.pending,
+		bytes: bytes.Clone(r.buf[:r.pending]), replayFrom: r.pending, newStartFrom: r.pending, suspectAt: -1,
 	}
 	r.pending = 0
 }
@@ -262,7 +263,7 @@ func (r *terminalInput) expirePaste() {
 // Keep the next burst together long enough to identify a late closing marker.
 func (r *terminalInput) collectLatePaste(fresh []byte) {
 	p := r.recovery
-	if p.closePrefix != 0 && !r.lastRead.Before(p.until) {
+	if p.suspectAt >= 0 && !r.lastRead.Before(p.until) {
 		r.expireRecovery()
 	}
 	// Only a delimiter split across reads can begin before the new bytes.
@@ -276,41 +277,54 @@ func (r *terminalInput) collectLatePaste(fresh []byte) {
 		return
 	}
 	if newPaste {
-		r.finishRecovery(p.bytes[min(p.replayFrom, prefixEnd):])
+		replayFrom := min(p.replayFrom, prefixEnd)
+		if p.suspectAt >= 0 && p.suspectAt != prefixEnd {
+			replayFrom = prefixEnd // A different boundary cannot validate the suspect tail.
+		}
+		r.finishRecovery(p.bytes[replayFrom:])
 		return
 	}
 
-	var closePrefix int
-	if i := bytes.LastIndexByte(p.bytes[searchFrom:], '\x1b'); i >= 0 {
-		start := searchFrom + i
-		suffix := p.bytes[start:]
-		// A standalone Escape must still work as an ordinary key.
-		if (len(suffix) > 1 || start != p.replayFrom) && bytes.HasPrefix([]byte(pasteEnd), suffix) {
-			closePrefix = len(suffix)
-		}
+	if p.suspectAt >= 0 {
+		return // A mismatch does not make the buffered bytes safe to replay.
 	}
-	if closePrefix > 0 && p.closePrefix == 0 {
+	if marker := p.trailingMarker(); marker >= 0 && (!p.prefixExpired || marker >= p.replayFrom) {
+		p.suspectAt = marker
 		p.until = r.lastRead.Add(pasteIdleWait)
-	} else if closePrefix == 0 && (p.until.IsZero() || p.closePrefix != 0) {
+	} else if p.until.IsZero() {
 		p.until = r.lastRead.Add(escapeJoinWait)
 	}
-	p.closePrefix = closePrefix
+}
+
+func (p *pasteRecovery) trailingMarker() int {
+	from := max(0, len(p.bytes)-max(len(pasteStart), len(pasteEnd))+1)
+	if i := bytes.LastIndexByte(p.bytes[from:], '\x1b'); i >= 0 {
+		start := from + i
+		suffix := p.bytes[start:]
+		if bytes.HasPrefix([]byte(pasteEnd), suffix) ||
+			(start >= p.newStartFrom && bytes.HasPrefix([]byte(pasteStart), suffix)) {
+			return start
+		}
+	}
+	return -1
 }
 
 func (r *terminalInput) expireRecovery() {
 	p := r.recovery
-	if p.closePrefix == 0 {
+	if p.suspectAt < 0 {
 		r.finishRecovery(p.bytes[p.replayFrom:])
 		return
 	}
 	// Do not dispatch the speculative tail. Retain only the partial marker so
 	// even a later completion can be recognized without trapping keyboard input.
-	start := len(p.bytes) - p.closePrefix
-	p.bytes = bytes.Clone(p.bytes[start:])
-	p.replayFrom = len(p.bytes)
-	p.newStartFrom = max(0, p.newStartFrom-start)
-	p.closePrefix = 0
-	p.until = time.Time{}
+	if start := p.trailingMarker(); start >= 0 {
+		*p = pasteRecovery{
+			bytes: bytes.Clone(p.bytes[start:]), replayFrom: len(p.bytes) - start,
+			newStartFrom: max(0, p.newStartFrom-start), prefixExpired: true, suspectAt: -1,
+		}
+	} else {
+		*p = pasteRecovery{suspectAt: -1}
+	}
 }
 
 func (r *terminalInput) finishRecovery(input []byte) {

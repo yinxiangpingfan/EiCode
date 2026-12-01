@@ -382,6 +382,15 @@ class CompactE2E(unittest.TestCase):
             self.assertEqual([req["messages"][-1] for req in self.model.requests], [message("DRAFT-KEPT")])
 
     def test_delayed_late_close_keeps_following_keys_and_paste(self):
+        self.check_split_late_close((b"LATE-TAIL\r\x1b[20",), b"1~")
+
+    def test_late_close_split_after_escape_preserves_focus(self):
+        self.check_split_late_close((b"\x1b",), b"[201~")
+
+    def test_late_close_after_prefix_mismatch_cannot_submit_draft(self):
+        self.check_split_late_close((b"LATE-TAIL\r\x1b[20", b"x"), b"\x1b[201~")
+
+    def check_split_late_close(self, fragments, close):
         with self.launch() as term:
             os.write(term.fd, b"DRAFT-\x1b[200~abandoned")
             term.wait_for(lambda: b"DRAFT-" in term.screen, "draft before paste expiry")
@@ -392,9 +401,11 @@ class CompactE2E(unittest.TestCase):
                 return (b"\x1b[?25l" in term.screen or term.process.poll() is not None
                         or bool(self.archives()) or bool(self.model.requests))
 
-            os.write(term.fd, b"LATE-TAIL\r\x1b[20")
-            self.assertFalse(term.poll_until(submitted, timeout=0.06), "partial close leaked a paste Enter")
-            os.write(term.fd, b"1~KEPT-\x1b[200~NEW\tPASTE\r\nLINE\x1b[201~")
+            for fragment in fragments:
+                os.write(term.fd, fragment)
+                self.assertFalse(term.poll_until(submitted, timeout=0.06),
+                                 "partial close submitted the draft or hid the input cursor")
+            os.write(term.fd, close + b"KEPT-\x1b[200~NEW\tPASTE\r\nLINE\x1b[201~")
             term.wait_for(lambda: b"NEW PASTE" in term.screen or submitted(), "keys and new paste after the old close")
             self.assertFalse(term.poll_until(submitted, timeout=0.25), "paste sent the draft")
             self.assertNotIn(b"LATE-TAIL", term.screen)
