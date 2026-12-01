@@ -316,16 +316,18 @@ class CompactE2E(unittest.TestCase):
     def test_bracketed_paste_preserves_tabs_and_newlines(self):
         with self.launch() as term:
             os.write(term.fd, b"\x1b[200~//plan\tkeep\tspacing\r\nsecond line\nPASTE-LAST-LINE\x1b[201~")
-            term.wait_for(lambda: b"PASTE-LAST-LINE" in term.screen, "multiline paste in composer")
-            self.assertEqual(self.model.requests, [])
+            term.wait_for(lambda: b"PASTE-LAST-LINE" in term.screen, "multiline paste ready to edit")
+            os.write(term.fd, b"-EDITED")
+            term.wait_for(lambda: b"-EDITED" in term.screen or self.model.requests, "edit before Enter")
+            self.assertEqual(self.model.requests, [], "paste submitted before the physical Enter")
             self.assertEqual(self.archives(), [])
 
             os.write(term.fd, b"\r")
-            term.wait_for(lambda: self.model.requests, "pasted text submitted on Enter")
+            term.wait_for(lambda: self.model.requests, "edited paste submitted on Enter")
             self.assertEqual(len(self.model.requests), 1)
             self.assertEqual(self.model.requests[0]["messages"][-1],
-                             message("/plan\tkeep\tspacing\nsecond line\nPASTE-LAST-LINE"),
-                             "paste must preserve literal Tabs and normalized newlines")
+                             message("/plan\tkeep\tspacing\nsecond line\nPASTE-LAST-LINE-EDITED"),
+                             "paste must preserve literal Tabs, normalized newlines, and the edit")
 
     def test_unterminated_paste_preserves_draft_and_next_keys(self):
         with self.launch() as term:
