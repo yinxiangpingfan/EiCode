@@ -18,12 +18,12 @@ import (
 )
 
 const (
-	mousePrefix    = "\x1b[<"
-	mouseReadLimit = 64
-	escapeJoinWait = 15 * time.Millisecond
-	pasteIdleWait  = time.Second
-	pasteStart     = "\x1b[200~"
-	pasteEnd       = "\x1b[201~"
+	mousePrefix     = "\x1b[<"
+	escapeReadLimit = 64
+	escapeJoinWait  = 15 * time.Millisecond
+	pasteIdleWait   = time.Second
+	pasteStart      = "\x1b[200~"
+	pasteEnd        = "\x1b[201~"
 )
 
 var (
@@ -68,12 +68,20 @@ type terminalInput struct {
 	mu              sync.Mutex
 	buf             [256]byte
 	raw             []byte // unprocessed part of buf, held while earlier events drain
+	readahead       []byte // bytes to decode after paste recovery
 	pending         int    // incomplete sequence at the start of buf
 	joinUntil       time.Time
 	trailingEscapes int
 	pasting         bool
+	recovery        *pasteRecovery
 	lastRead        time.Time
 	paste           strings.Builder
+}
+
+type pasteRecovery struct {
+	bytes     []byte
+	oldPrefix int // partial closing marker retained when the paste expired
+	until     time.Time
 }
 
 var _ tui.InterruptibleReader = (*terminalInput)(nil)
@@ -153,12 +161,26 @@ func (r *terminalInput) PollEvent(timeout time.Duration) (tui.Event, bool) {
 			}
 			continue
 		}
+		if len(r.readahead) != 0 {
+			n := copy(r.buf[r.pending:], r.readahead)
+			r.raw = r.buf[:r.pending+n]
+			r.pending = 0
+			if n == len(r.readahead) {
+				r.readahead = nil
+			} else {
+				r.readahead = r.readahead[n:]
+			}
+			continue
+		}
 		now := time.Now()
 		until := deadline
 		var inputDeadline time.Time
-		if r.pasting {
+		switch {
+		case r.recovery != nil:
+			inputDeadline = r.recovery.until
+		case r.pasting:
 			inputDeadline = r.lastRead.Add(pasteIdleWait)
-		} else if r.pending != 0 {
+		case r.pending != 0:
 			inputDeadline = r.joinUntil
 		}
 		if !inputDeadline.IsZero() && (until.IsZero() || inputDeadline.Before(until)) {
@@ -191,29 +213,70 @@ func (r *terminalInput) PollEvent(timeout time.Duration) (tui.Event, bool) {
 			if inputDeadline.IsZero() || time.Now().Before(inputDeadline) {
 				return nil, false
 			}
-			if r.pasting {
-				r.resetPaste()
-			} else if _, err := r.decodeOut.Write(r.buf[:r.pending]); err != nil {
-				return nil, false
+			switch {
+			case r.recovery != nil:
+				r.finishRecovery(r.recovery.bytes[r.recovery.oldPrefix:])
+			case r.pasting:
+				r.expirePaste()
+			default:
+				if _, err := r.decodeOut.Write(r.buf[:r.pending]); err != nil {
+					return nil, false
+				}
+				r.pending = 0
 			}
-			r.pending = 0
 			continue
 		}
 		n, err := unix.Read(r.source, r.buf[r.pending:])
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
 		if err != nil || n == 0 {
 			return nil, false
 		}
 		r.lastRead = time.Now()
-		r.raw = r.buf[:r.pending+n]
-		// After the deadline, queued bytes only finish the old paste if they
-		// immediately complete its delimiter. Otherwise they are fresh input.
-		if r.pasting && !r.lastRead.Before(inputDeadline) && !bytes.HasPrefix(r.raw, []byte(pasteEnd)) {
-			r.raw = r.raw[r.pending:]
-			r.resetPaste()
+		input := r.buf[:r.pending+n]
+		fresh := input[r.pending:]
+		if r.pasting && !r.lastRead.Before(inputDeadline) && !bytes.HasPrefix(input, []byte(pasteEnd)) {
+			r.expirePaste()
 		}
+		if r.recovery != nil {
+			r.collectLatePaste(fresh)
+			continue
+		}
+		r.raw = input
 		r.pending = 0
 	}
 	return nil, false
+}
+
+func (r *terminalInput) expirePaste() {
+	r.resetPaste()
+	r.recovery = &pasteRecovery{bytes: bytes.Clone(r.buf[:r.pending]), oldPrefix: r.pending}
+	r.pending = 0
+}
+
+// Keep the next burst together long enough to identify a late closing marker.
+func (r *terminalInput) collectLatePaste(fresh []byte) {
+	p := r.recovery
+	if p.until.IsZero() {
+		p.until = r.lastRead.Add(escapeJoinWait)
+	}
+	// Only a delimiter split across reads can begin before the new bytes.
+	searchFrom := max(0, len(p.bytes)-max(len(pasteStart), len(pasteEnd))+1)
+	p.bytes = append(p.bytes, fresh...)
+	firstNew := max(searchFrom, p.oldPrefix)
+	prefix, _, newPaste := bytes.Cut(p.bytes[firstNew:], []byte(pasteStart))
+	prefixEnd := firstNew + len(prefix)
+	if _, after, closed := bytes.Cut(p.bytes[searchFrom:prefixEnd], []byte(pasteEnd)); closed {
+		r.finishRecovery(bytes.Clone(p.bytes[prefixEnd-len(after):]))
+	} else if newPaste {
+		r.finishRecovery(p.bytes[p.oldPrefix:])
+	}
+}
+
+func (r *terminalInput) finishRecovery(input []byte) {
+	r.recovery = nil
+	r.readahead = input
 }
 
 func (r *terminalInput) resetPaste() {
@@ -265,11 +328,10 @@ func (r *terminalInput) consumeRaw() (tui.Event, error) {
 	return nil, nil
 }
 
-// filterMouseReports compacts horizontal reports in place, holding any raw
-// suffix that could be the beginning of an SGR report or a paste.
+// filterMouseReports compacts horizontal reports in place, holding any
+// incomplete escape sequence for the next read.
 func filterMouseReports(data []byte) (ready, pending []byte) {
-	if i := bytes.LastIndexByte(data, '\x1b'); i >= 0 &&
-		(partialMouseReport(data[i:]) || bytes.HasPrefix([]byte(pasteStart), data[i:])) {
+	if i := bytes.LastIndexByte(data, '\x1b'); i >= 0 && partialEscapeSequence(data[i:]) {
 		data, pending = data[:i], data[i:]
 	}
 	return filterHorizontalMouse(data), pending
@@ -292,21 +354,24 @@ func filterHorizontalMouse(data []byte) []byte {
 	return append(out, data[start:]...)
 }
 
-func partialMouseReport(data []byte) bool {
-	if len(data) >= mouseReadLimit {
+func partialEscapeSequence(data []byte) bool {
+	if len(data) == 1 {
+		return true // Escape itself may be followed by a sequence in the next read.
+	}
+	if len(data) >= escapeReadLimit {
 		return false
 	}
-	if bytes.HasPrefix([]byte(mousePrefix), data) {
-		return true
-	}
-	fields, ok := bytes.CutPrefix(data, []byte(mousePrefix))
-	if !ok {
-		return false
-	}
-	for _, b := range fields {
-		if b != ';' && (b < '0' || b > '9') {
-			return false
+	switch data[1] {
+	case 'O':
+		return len(data) == 2 // SS3
+	case '[':
+		for _, b := range data[2:] {
+			if b < 0x20 || b > 0x3f {
+				return false // CSI parameter and intermediate bytes precede the final byte.
+			}
 		}
+		return true
+	default:
+		return false
 	}
-	return true
 }

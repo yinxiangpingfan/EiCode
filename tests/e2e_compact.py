@@ -363,6 +363,24 @@ class CompactE2E(unittest.TestCase):
             self.assertEqual(len(self.model.requests), 1)
             self.assertEqual(self.model.requests[-1]["messages"][-1], message("DRAFT-KEPT"))
 
+    def test_late_paste_tail_cannot_submit_draft(self):
+        with self.launch() as term:
+            os.write(term.fd, b"DRAFT-\x1b[200~abandoned")
+            term.wait_for(lambda: b"DRAFT-" in term.screen, "draft before paste expiry")
+            time.sleep(1.25)  # Let the terminal reader discard the incomplete frame while idle.
+            term.screen = b""
+            os.write(term.fd, b"LATE-PASTE-TAIL\r\x1b[201~KEPT")
+
+            def submitted():
+                return (b"\x1b[?25l" in term.screen or term.process.poll() is not None
+                        or bool(self.archives()) or bool(self.model.requests))
+
+            term.wait_for(lambda: b"KEPT" in term.screen or submitted(), "input after the late close")
+            self.assertFalse(term.poll_until(submitted, timeout=0.5), "late paste sent the draft")
+            self.assertNotIn(b"LATE-PASTE-TAIL", term.screen)
+            self.turn(term, "DRAFT-KEPT", keys=b"\r")
+            self.assertEqual([req["messages"][-1] for req in self.model.requests], [message("DRAFT-KEPT")])
+
     def test_drafts_do_not_archive_until_first_send(self):
         with self.launch() as term:
             self.assertEqual(self.archives(), [])
