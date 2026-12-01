@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import shlex
 import shutil
@@ -159,13 +160,16 @@ class Terminal:
         finally:
             os.close(slave)
 
-    def wait_for(self, predicate, description):
-        end = time.monotonic() + 12
-        while time.monotonic() < end:
+    def poll_until(self, predicate, timeout):
+        end = time.monotonic() + timeout
+        while True:
             value = predicate()
             if value:
                 return value
-            if select.select([self.fd], [], [], 0.05)[0]:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return None
+            if select.select([self.fd], [], [], min(0.05, remaining))[0]:
                 try:
                     data = os.read(self.fd, 65536)
                 except OSError as exc:
@@ -173,11 +177,13 @@ class Terminal:
                         raise
                     data = b""
                 if not data:
-                    value = predicate()
-                    if value:
-                        return value
-                    break
+                    return predicate()
                 self.screen = (self.screen + data)[-65536:]
+
+    def wait_for(self, predicate, description):
+        value = self.poll_until(predicate, timeout=12)
+        if value:
+            return value
         raise AssertionError(f"Timed out waiting for {description}; terminal tail: {self.screen[-1500:]!r}")
 
     def send(self, text):
@@ -304,8 +310,9 @@ class CompactE2E(unittest.TestCase):
             term.screen = b""  # Check only output after filling /mode.
             os.write(term.fd, b"\x1b[200~\tstrict\r\x1b[201~")
             term.wait_for(lambda: b"strict" in term.screen, "pasted mode argument")
-            self.assertNotIn("切换权限档位".encode(), term.screen, "pasted Tab ran completion again")
-            self.assertNotIn("权限档位:".encode(), term.screen)
+            moved = term.poll_until(lambda: "切换权限档位".encode() in term.screen, timeout=0.25)
+            self.assertFalse(moved, "pasted Tab ran completion again")
+            self.assertNotIn("default → strict".encode(), term.screen, "pasted newline submitted /mode")
             self.assertEqual(self.model.requests, [])
             self.assertEqual(self.archives(), [])
             os.write(term.fd, b"\r")
@@ -317,16 +324,34 @@ class CompactE2E(unittest.TestCase):
         with self.launch() as term:
             os.write(term.fd, b"\x1b[200~//plan\tkeep\tspacing\r\nsecond line\nPASTE-LAST-LINE\x1b[201~")
             term.wait_for(lambda: b"PASTE-LAST-LINE" in term.screen, "multiline paste ready to edit")
-            os.write(term.fd, b"-EDITED")
-            term.wait_for(lambda: b"-EDITED" in term.screen or self.model.requests, "edit before Enter")
-            self.assertEqual(self.model.requests, [], "paste submitted before the physical Enter")
-            self.assertEqual(self.archives(), [])
+            term.screen = b""
+            os.write(term.fd, b"!")
+
+            def edit_at_input_cursor():
+                # The frame ends with the visible cursor immediately after the edit.
+                echo = re.search(rb"\x1b\[(\d+);(\d+)H(?:\x1b\[[0-9;]*m)*!", term.screen)
+                if echo is None:
+                    return False
+                row, column = map(int, echo.groups())
+                tail, frame_end, _ = term.screen[echo.end():].partition(b"\x1b[?2026l")
+                cursor = b"\x1b[%d;%dH\x1b[?25h" % (row, column + 1)
+                return bool(frame_end) and tail.endswith(cursor)
+
+            def started_submission():
+                # The TUI hides the input cursor as soon as first-turn preparation starts.
+                return (b"\x1b[?25l" in term.screen or term.process.poll() is not None
+                        or bool(self.archives()) or bool(self.model.requests))
+
+            term.wait_for(lambda: edit_at_input_cursor() or started_submission(), "edit at the input cursor")
+            self.assertFalse(term.poll_until(started_submission, timeout=0.5),
+                             "paste submitted before the physical Enter")
+            self.assertTrue(edit_at_input_cursor(), "the edit must still be in the input box")
 
             os.write(term.fd, b"\r")
             term.wait_for(lambda: self.model.requests, "edited paste submitted on Enter")
             self.assertEqual(len(self.model.requests), 1)
             self.assertEqual(self.model.requests[0]["messages"][-1],
-                             message("/plan\tkeep\tspacing\nsecond line\nPASTE-LAST-LINE-EDITED"),
+                             message("/plan\tkeep\tspacing\nsecond line\nPASTE-LAST-LINE!"),
                              "paste must preserve literal Tabs, normalized newlines, and the edit")
 
     def test_unterminated_paste_preserves_draft_and_next_keys(self):
