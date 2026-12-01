@@ -24,10 +24,15 @@ const (
 	pasteIdleWait   = time.Second
 	pasteStart      = "\x1b[200~"
 	pasteEnd        = "\x1b[201~"
+	sgrMouseReport  = `\x1b\[<([0-9]+);[0-9]+;[0-9]+[Mm]`
 )
 
 var (
-	mouseReport   = regexp.MustCompile(`\x1b\[<([0-9]+);[0-9]+;[0-9]+[Mm]`)
+	mouseReport = regexp.MustCompile(sgrMouseReport)
+	// Only recognize reports that the key decoder consumes without emitting a stray Escape.
+	recoveryReport = regexp.MustCompile(`^(` + sgrMouseReport +
+		`|\x1b(O[ABCDFHPQRS]|\[((1(;[0-9]+)?)?[ABCDFHPQRSZ]|([1-6]|1[1-5789]|2[0134])(;[0-9]+)?~` +
+		`|(9|13|27|3[2-9]|[4-9][0-9]|[1-9][0-9]{2,})(;[0-9]+)?u)))`)
 	pasteNewlines = strings.NewReplacer("\r\n", "\n", "\r", "\n")
 )
 
@@ -236,6 +241,7 @@ func (r *terminalInput) PollEvent(timeout time.Duration) (tui.Event, bool) {
 		if err != nil || n == 0 {
 			return nil, false
 		}
+		previousRead := r.lastRead
 		r.lastRead = time.Now()
 		input := r.buf[:r.pending+n]
 		fresh := input[r.pending:]
@@ -245,6 +251,13 @@ func (r *terminalInput) PollEvent(timeout time.Duration) (tui.Event, bool) {
 		if r.recovery != nil {
 			r.collectLatePaste(fresh)
 			continue
+		}
+		if !r.pasting && r.pending == 1 && input[0] == '\x1b' && r.lastRead.Sub(previousRead) >= escapeJoinWait {
+			// Waiting for a paste opener does not extend the Alt-key window.
+			if b := fresh[0]; b >= ' ' && b < 0x7f && b != '[' && b != 'O' {
+				r.trailingEscapes++
+				input = fresh
+			}
 		}
 		r.raw = input
 		r.pending = 0
@@ -276,35 +289,103 @@ func (r *terminalInput) collectLatePaste(fresh []byte) {
 		r.finishRecovery(bytes.Clone(p.bytes[prefixEnd-len(after):]))
 		return
 	}
+	if p.suspectAt >= p.replayFrom && p.suspectAt < prefixEnd {
+		size := recoveryReportLen(p.bytes[p.suspectAt:prefixEnd])
+		if size != 0 && canReplayBeforeReport(p.bytes[p.replayFrom:p.suspectAt]) {
+			searchFrom = max(searchFrom, p.suspectAt+size)
+			p.suspectAt = -1
+			p.until = r.lastRead.Add(escapeJoinWait)
+		}
+	}
+	if p.suspectAt < 0 {
+		if marker := p.firstSuspect(searchFrom, prefixEnd); marker >= 0 {
+			p.suspectAt = marker
+			p.until = r.lastRead.Add(pasteIdleWait)
+		} else if p.until.IsZero() {
+			p.until = r.lastRead.Add(escapeJoinWait)
+		}
+	}
 	if newPaste {
 		replayFrom := min(p.replayFrom, prefixEnd)
 		if p.suspectAt >= 0 && p.suspectAt != prefixEnd {
-			replayFrom = prefixEnd // A different boundary cannot validate the suspect tail.
+			replayFrom = prefixEnd
 		}
 		r.finishRecovery(p.bytes[replayFrom:])
-		return
 	}
+}
 
-	if p.suspectAt >= 0 {
-		return // A mismatch does not make the buffered bytes safe to replay.
+func recoveryReportLen(data []byte) int {
+	if match := recoveryReport.FindIndex(data); match != nil {
+		// These reports also spell truncated or mistyped paste markers.
+		switch string(data[:match[1]]) {
+		case "\x1b[2~", "\x1b[20~", "\x1b[200u", "\x1b[201u":
+			return 0
+		}
+		return match[1]
 	}
-	if marker := p.trailingMarker(); marker >= 0 && (!p.prefixExpired || marker >= p.replayFrom) {
-		p.suspectAt = marker
-		p.until = r.lastRead.Add(pasteIdleWait)
-	} else if p.until.IsZero() {
-		p.until = r.lastRead.Add(escapeJoinWait)
+	return 0
+}
+
+// A recognized report can disambiguate its own prefix, not preceding controls.
+func canReplayBeforeReport(data []byte) bool {
+	for {
+		i := bytes.IndexFunc(data, func(r rune) bool { return r < ' ' || r == 0x7f })
+		if i < 0 {
+			return true
+		}
+		if data[i] != '\x1b' {
+			return false
+		}
+		size := recoveryReportLen(data[i:])
+		if size == 0 {
+			return false
+		}
+		data = data[i+size:]
 	}
+}
+
+func (p *pasteRecovery) firstSuspect(from, end int) int {
+	if p.prefixExpired {
+		from = max(from, p.replayFrom)
+	}
+	for from < end {
+		offset := bytes.IndexByte(p.bytes[from:end], '\x1b')
+		if offset < 0 {
+			break
+		}
+		start := from + offset
+		suffix := p.bytes[start:end]
+		if start >= p.replayFrom {
+			if size := recoveryReportLen(suffix); size != 0 {
+				if !canReplayBeforeReport(p.bytes[p.replayFrom:start]) {
+					return start
+				}
+				from = start + size
+				continue
+			}
+			if bytes.HasPrefix(suffix, []byte("\x1b[")) ||
+				(bytes.Equal(suffix, []byte("\x1bO")) && !canReplayBeforeReport(p.bytes[p.replayFrom:start])) {
+				return start
+			}
+		}
+		if end == len(p.bytes) && p.isMarkerPrefix(start) {
+			return start
+		}
+		from = start + 1
+	}
+	return -1
+}
+
+func (p *pasteRecovery) isMarkerPrefix(start int) bool {
+	suffix := p.bytes[start:]
+	return bytes.HasPrefix([]byte(pasteEnd), suffix) ||
+		(start >= p.newStartFrom && bytes.HasPrefix([]byte(pasteStart), suffix))
 }
 
 func (p *pasteRecovery) trailingMarker() int {
 	from := max(0, len(p.bytes)-max(len(pasteStart), len(pasteEnd))+1)
-	if i := bytes.LastIndexByte(p.bytes[from:], '\x1b'); i >= 0 {
-		start := from + i
-		suffix := p.bytes[start:]
-		if bytes.HasPrefix([]byte(pasteEnd), suffix) ||
-			(start >= p.newStartFrom && bytes.HasPrefix([]byte(pasteStart), suffix)) {
-			return start
-		}
+	if i := bytes.LastIndexByte(p.bytes[from:], '\x1b'); i >= 0 && p.isMarkerPrefix(from+i) {
+		return from + i
 	}
 	return -1
 }
@@ -376,7 +457,11 @@ func (r *terminalInput) consumeRaw() (tui.Event, error) {
 	}
 	r.pending = copy(r.buf[:], pending)
 	if r.pending != 0 {
-		r.joinUntil = time.Now().Add(escapeJoinWait)
+		if bytes.HasPrefix([]byte(pasteStart), r.buf[:r.pending]) {
+			r.joinUntil = r.lastRead.Add(pasteIdleWait)
+		} else {
+			r.joinUntil = time.Now().Add(escapeJoinWait)
+		}
 	}
 	return nil, nil
 }

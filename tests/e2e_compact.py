@@ -320,6 +320,35 @@ class CompactE2E(unittest.TestCase):
             self.assertEqual(self.model.requests, [])
             self.assertEqual(self.archives(), [])
 
+    def test_split_paste_opener_does_not_submit_completion_draft(self):
+        with self.launch() as term:
+            os.write(term.fd, b"/m\t")
+            term.wait_for(lambda: "Enter 填入".encode() in term.screen, "completion choices")
+            term.screen = b""
+            os.write(term.fd, b"\x1b")
+            closed = term.poll_until(lambda: "已关闭候选".encode() in term.screen, timeout=0.06)
+            self.assertFalse(closed, "first byte of the paste opener was treated as Escape")
+
+            os.write(term.fd, b"[200~ PASTED\rLINE\x1b[201~")
+
+            def submitted():
+                return b"\x1b[?25l" in term.screen or self.archives() or self.model.requests
+
+            term.wait_for(lambda: b"LINE" in term.screen or submitted(), "pasted text in the draft")
+            self.assertFalse(term.poll_until(submitted, timeout=0.25), "pasted Enter submitted the draft")
+            prompt = "/m PASTED\nLINE"
+            self.turn(term, prompt, keys=b"\r")
+            self.assertEqual([req["messages"][-1] for req in self.model.requests], [message(prompt)])
+
+    def test_escape_and_later_text_remain_separate_keys(self):
+        with self.launch() as term:
+            os.write(term.fd, b"/m\t")
+            term.wait_for(lambda: "Enter 填入".encode() in term.screen, "completion choices")
+            os.write(term.fd, b"\x1b")
+            time.sleep(0.08)
+            self.turn(term, "/mx", keys=b"x\r")
+            self.assertEqual([req["messages"][-1] for req in self.model.requests], [message("/mx")])
+
     def test_bracketed_paste_preserves_tabs_and_newlines(self):
         with self.launch() as term:
             os.write(term.fd, b"\x1b[200~//plan\tkeep\tspacing\r\nsecond line\nPASTE-LAST-LINE\x1b[201~")
@@ -389,6 +418,25 @@ class CompactE2E(unittest.TestCase):
 
     def test_late_close_after_prefix_mismatch_cannot_submit_draft(self):
         self.check_split_late_close((b"LATE-TAIL\r\x1b[20", b"x"), b"\x1b[201~")
+
+    def test_damaged_marker_in_same_read_cannot_submit_draft(self):
+        self.check_split_late_close((b"LATE-TAIL\r\x1b[20x",), b"\x1b[201~")
+
+    def test_complete_mouse_report_cannot_release_paste_enter(self):
+        self.check_split_late_close((b"\x1b", b"[DLATE-TAIL\r\x1b[<64;23;9M"), b"\x1b[201~")
+
+    def test_shortened_marker_cannot_release_paste_enter(self):
+        self.check_split_late_close((b"LATE-TAIL\x1b[20", b"~\r"), b"\x1b[201~")
+
+    def test_split_left_key_moves_cursor_after_paste_expiry(self):
+        with self.launch() as term:
+            os.write(term.fd, b"DRAFT-\x1b[200~abandoned")
+            term.wait_for(lambda: b"DRAFT-" in term.screen, "draft before paste expiry")
+            time.sleep(1.25)
+            os.write(term.fd, b"\x1b")
+            time.sleep(0.06)
+            self.turn(term, "DRAFTX-", keys=b"[DX\r")
+            self.assertEqual([req["messages"][-1] for req in self.model.requests], [message("DRAFTX-")])
 
     def check_split_late_close(self, fragments, close):
         with self.launch() as term:
