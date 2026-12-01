@@ -442,6 +442,91 @@ class CompactE2E(unittest.TestCase):
     def test_missing_marker_digit_cannot_release_paste_enter(self):
         self.check_split_late_close((b"LATE-TAIL\x1b[21~\r",), b"\x1b[201~")
 
+    def test_kitty_spelled_marker_cannot_release_paste_enter(self):
+        self.check_split_late_close((b"LATE-TAIL\x1b[200u\r",), b"\x1b[201~")
+
+    def test_release_escape_keeps_later_bytes_quarantined(self):
+        with self.launch() as term:
+            os.write(term.fd, b"/m\t")
+            term.wait_for(lambda: "Enter 填入".encode() in term.screen, "completion choices")
+            os.write(term.fd, b"\x1b[200~abandoned")
+            time.sleep(1.25)
+            term.screen = b""
+            os.write(term.fd, b"\x1b")
+            time.sleep(0.08)
+            os.write(term.fd, b"x\x1b[21~\r")
+            term.wait_for(lambda: "已关闭候选".encode() in term.screen, "Escape closed completion")
+
+            def submitted():
+                return (b"\x1b[?25l" in term.screen or term.process.poll() is not None
+                        or bool(self.archives()) or bool(self.model.requests))
+
+            self.assertFalse(term.poll_until(submitted, timeout=0.25), "Enter after a released Escape submitted the draft")
+            os.write(term.fd, b"\x1b[201~KEPT")
+            term.wait_for(lambda: b"KEPT" in term.screen, "keys after the old close")
+            self.assertFalse(term.poll_until(submitted, timeout=0.25), "old close submitted the draft")
+            self.turn(term, "/mKEPT", keys=b"\r")
+
+    def test_expired_escape_still_swallows_late_close(self):
+        with self.launch() as term:
+            os.write(term.fd, b"/m\t")
+            term.wait_for(lambda: "Enter 填入".encode() in term.screen, "completion choices")
+            os.write(term.fd, b"\x1b[200~abandoned")
+            time.sleep(1.25)
+            os.write(term.fd, b"\x1b")
+            time.sleep(1.25)  # The Escape quarantine expires before the close arrives.
+            self.turn(term, "/mKEPT", keys=b"[201~KEPT\r")
+            term.wait_for(lambda: "已关闭候选".encode() in term.screen, "Escape closed completion")
+
+    def test_escape_and_rune_within_join_window_form_alt_after_paste_expiry(self):
+        with self.launch() as term:
+            os.write(term.fd, b"/m\t")
+            term.wait_for(lambda: "Enter 填入".encode() in term.screen, "completion choices")
+            os.write(term.fd, b"\x1b[200~abandoned")
+            time.sleep(1.25)
+            term.screen = b""
+            os.write(term.fd, b"\x1b")
+            os.write(term.fd, b"x")
+            os.write(term.fd, b"\r")
+            term.wait_for(lambda: "已填入 /m".encode() in term.screen, "completion filled by Enter")
+            self.assertNotIn("已关闭候选".encode(), term.screen, "Escape and x were split")
+            self.assertEqual(self.model.requests, [])
+
+    def test_escape_does_not_join_following_paste_opener_after_paste_expiry(self):
+        with self.launch() as term:
+            os.write(term.fd, b"/m\t")
+            term.wait_for(lambda: "Enter 填入".encode() in term.screen, "completion choices")
+            os.write(term.fd, b"\x1b[200~abandoned")
+            time.sleep(1.25)
+            term.screen = b""
+            os.write(term.fd, b"\x1b")
+            time.sleep(0.006)
+            os.write(term.fd, b"\x1b")  # First byte of the new opener, within the key-join window.
+            term.wait_for(lambda: "已关闭候选".encode() in term.screen, "typed Escape closed completion")
+            os.write(term.fd, b"[200~ PASTED\rLINE\x1b[201~")
+
+            def submitted():
+                return b"\x1b[?25l" in term.screen or self.archives() or self.model.requests
+
+            term.wait_for(lambda: b"LINE" in term.screen or submitted(), "pasted text in the draft")
+            self.assertFalse(term.poll_until(submitted, timeout=0.25), "pasted Enter submitted the draft")
+            self.turn(term, "/m PASTED\nLINE", keys=b"\r")
+
+    def test_expired_escape_matches_fragmented_late_close(self):
+        with self.launch() as term:
+            os.write(term.fd, b"/m\t")
+            term.wait_for(lambda: "Enter 填入".encode() in term.screen, "completion choices")
+            os.write(term.fd, b"\x1b[200~abandoned")
+            time.sleep(1.25)
+            os.write(term.fd, b"\x1b")
+            time.sleep(1.25)  # The Escape quarantine expires before the close arrives.
+            term.wait_for(lambda: "已关闭候选".encode() in term.screen, "Escape closed completion")
+            term.screen = b""
+            os.write(term.fd, b"[20")
+            self.assertFalse(term.poll_until(lambda: b"[20" in term.screen, timeout=0.06),
+                             "close fragment after the expired Escape leaked into the draft")
+            self.turn(term, "/mKEPT", keys=b"1~KEPT\r")
+
     def test_split_left_key_moves_cursor_after_paste_expiry(self):
         with self.launch() as term:
             os.write(term.fd, b"DRAFT-\x1b[200~abandoned")

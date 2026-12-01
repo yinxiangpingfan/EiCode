@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	tui "github.com/grindlemire/go-tui"
 	"golang.org/x/sys/unix"
@@ -88,7 +89,9 @@ type pasteRecovery struct {
 	replayFrom    int  // bytes kept only to complete a delimiter
 	newStartFrom  int  // bytes from inside the old paste cannot start a fresh one
 	prefixExpired bool // the retained prefix has already used its recovery window
+	escReleased   bool // the retained prefix starts with an Escape already dispatched as a key
 	suspectAt     int  // first tentative delimiter, or -1 before quarantine
+	suspectRead   time.Time
 	until         time.Time
 }
 
@@ -310,6 +313,10 @@ func (r *terminalInput) collectLatePaste(fresh []byte) {
 	if p.suspectAt < 0 {
 		if marker := p.firstSuspect(searchFrom, prefixEnd); marker >= 0 {
 			p.suspectAt = marker
+			p.suspectRead = r.lastRead
+			p.until = r.lastRead.Add(pasteIdleWait)
+		} else if p.escReleased && bytes.HasPrefix([]byte(pasteEnd), p.bytes[p.replayFrom-1:]) {
+			// A dispatched Escape keeps matching a close that arrives in fragments.
 			p.until = r.lastRead.Add(pasteIdleWait)
 		} else if p.until.IsZero() {
 			p.until = r.lastRead.Add(escapeJoinWait)
@@ -359,7 +366,7 @@ func oneEditApart(a, b string) bool {
 		i++
 	}
 	if len(a) == len(b) {
-		return a[i+1:] == b[i+1:]
+		return i == len(a) || a[i+1:] == b[i+1:]
 	}
 	return a[i:] == b[i+1:]
 }
@@ -455,14 +462,32 @@ func (r *terminalInput) finishRecovery(input []byte) {
 	r.readahead = input
 }
 
-// releaseEscape hands a quarantined Escape back to the key decoder ahead of rest,
-// so it closes completion or joins a later key like an Escape typed directly.
+// releaseEscape dispatches a quarantined Escape like one typed directly: the bytes
+// before it are released, then the Escape alone or joined with the rune that followed
+// within the key-join window. Bytes not yet judged re-enter recovery; with nothing
+// following, the Escape is retained only to match a late marker.
 func (r *terminalInput) releaseEscape(p *pasteRecovery, rest []byte) {
-	r.finishRecovery(bytes.Clone(rest))
-	if before := filterHorizontalMouse(p.bytes[p.replayFrom:p.suspectAt]); len(before) != 0 {
-		_, _ = r.decodeOut.Write(before)
+	out := filterHorizontalMouse(bytes.Clone(p.bytes[p.replayFrom:p.suspectAt]))
+	rest = bytes.Clone(rest)
+	r.recovery = nil
+	if len(rest) == 0 {
+		r.recovery = &pasteRecovery{bytes: []byte("\x1b"), replayFrom: 1, suspectAt: -1, prefixExpired: true, escReleased: true}
+		r.trailingEscapes++
+	} else if r.lastRead.Sub(p.suspectRead) < escapeJoinWait && rest[0] >= ' ' && rest[0] != 0x7f {
+		// Only a printable rune forms an Alt chord; another Escape stays available for markers.
+		_, n := utf8.DecodeRune(rest)
+		out = append(append(out, '\x1b'), rest[:n]...)
+		rest = rest[n:]
+	} else {
+		r.trailingEscapes++
 	}
-	r.trailingEscapes++
+	if len(out) != 0 {
+		_, _ = r.decodeOut.Write(out)
+	}
+	if len(rest) != 0 {
+		r.recovery = &pasteRecovery{suspectAt: -1}
+		r.collectLatePaste(rest)
+	}
 }
 
 func (r *terminalInput) resetPaste() {
