@@ -1094,6 +1094,9 @@ func (c *ChatApp) Run() error {
 	if err := app.Open(); err != nil {
 		return err
 	}
+	// go-tui's TextArea blurs itself on Escape; EiCode handles Escape above and
+	// must keep the composer focused (see SPEC: Escape with nothing to dismiss).
+	app.SetGlobalKeyHandler(func(e tui.KeyEvent) bool { return e.Is(tui.KeyEscape, tui.ModNone) })
 	setBracketedPaste(true)
 	defer setBracketedPaste(false)
 	if hint := c.startupHint(); hint != "" {

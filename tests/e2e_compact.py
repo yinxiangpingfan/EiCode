@@ -350,6 +350,18 @@ class CompactE2E(unittest.TestCase):
             self.turn(term, "/mx", keys=b"x\r")
             self.assertEqual([req["messages"][-1] for req in self.model.requests], [message("/mx")])
 
+    def test_escape_with_nothing_open_keeps_draft_and_focus(self):
+        with self.launch() as term:
+            os.write(term.fd, b"/m")
+            term.wait_for(lambda: b"/m" in term.screen, "draft")
+            os.write(term.fd, b"\x1b")
+            time.sleep(1.3)  # The lone Escape is delivered well before the next key.
+            term.screen = b""
+            term.poll_until(lambda: False, timeout=0.3)
+            self.assertIn(b"/m", term.screen, "Escape with nothing open cleared the draft")
+            self.assertEqual(self.model.requests, [])
+            self.turn(term, "/mX", keys=b"X\r")
+
     def test_escape_after_paste_expiry_closes_completion(self):
         with self.launch() as term:
             os.write(term.fd, b"/m\t")
