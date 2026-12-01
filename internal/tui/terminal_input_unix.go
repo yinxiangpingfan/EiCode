@@ -278,6 +278,10 @@ func (r *terminalInput) collectLatePaste(fresh []byte) {
 	p := r.recovery
 	if p.suspectAt >= 0 && !r.lastRead.Before(p.until) {
 		r.expireRecovery()
+		if r.recovery == nil {
+			r.readahead = bytes.Clone(fresh)
+			return
+		}
 	}
 	// Only a delimiter split across reads can begin before the new bytes.
 	searchFrom := max(0, len(p.bytes)-max(len(pasteStart), len(pasteEnd))+1)
@@ -290,11 +294,17 @@ func (r *terminalInput) collectLatePaste(fresh []byte) {
 		return
 	}
 	if p.suspectAt >= p.replayFrom && p.suspectAt < prefixEnd {
-		size := recoveryReportLen(p.bytes[p.suspectAt:prefixEnd])
-		if size != 0 && canReplayBeforeReport(p.bytes[p.replayFrom:p.suspectAt]) {
+		tail := p.bytes[p.suspectAt:prefixEnd]
+		before := p.bytes[p.replayFrom:p.suspectAt]
+		if size := recoveryReportLen(tail); size != 0 && canReplayBeforeReport(before) {
+			// A recognized report can only vouch for its own prefix.
 			searchFrom = max(searchFrom, p.suspectAt+size)
 			p.suspectAt = -1
 			p.until = r.lastRead.Add(escapeJoinWait)
+		} else if len(tail) > 1 && tail[1] != '[' && tail[1] != 'O' && canReplayBeforeReport(before) {
+			// Nothing that follows can complete a marker, so this is a typed Escape.
+			r.releaseEscape(p, p.bytes[p.suspectAt+1:])
+			return
 		}
 	}
 	if p.suspectAt < 0 {
@@ -315,15 +325,43 @@ func (r *terminalInput) collectLatePaste(fresh []byte) {
 }
 
 func recoveryReportLen(data []byte) int {
-	if match := recoveryReport.FindIndex(data); match != nil {
-		// These reports also spell truncated or mistyped paste markers.
-		switch string(data[:match[1]]) {
-		case "\x1b[2~", "\x1b[20~", "\x1b[200u", "\x1b[201u":
-			return 0
-		}
-		return match[1]
+	match := recoveryReport.FindIndex(data)
+	if match == nil || pasteMarkerNear(data[:match[1]]) {
+		return 0
 	}
-	return 0
+	return match[1]
+}
+
+// pasteMarkerNear reports whether a CSI report's parameter is within one corrupted
+// byte of a bracketed paste marker's, so a damaged marker could read as that key.
+func pasteMarkerNear(report []byte) bool {
+	if report[1] != '[' {
+		return false
+	}
+	end := 2
+	for end < len(report) && report[end] >= '0' && report[end] <= '9' {
+		end++
+	}
+	param := string(report[2:end])
+	return oneEditApart(param, "200") || oneEditApart(param, "201")
+}
+
+// oneEditApart reports whether a becomes b after deleting, inserting or replacing one byte.
+func oneEditApart(a, b string) bool {
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	if len(b)-len(a) > 1 {
+		return false
+	}
+	i := 0
+	for i < len(a) && a[i] == b[i] {
+		i++
+	}
+	if len(a) == len(b) {
+		return a[i+1:] == b[i+1:]
+	}
+	return a[i:] == b[i+1:]
 }
 
 // A recognized report can disambiguate its own prefix, not preceding controls.
@@ -396,6 +434,10 @@ func (r *terminalInput) expireRecovery() {
 		r.finishRecovery(p.bytes[p.replayFrom:])
 		return
 	}
+	if bytes.Equal(p.bytes[p.suspectAt:], []byte("\x1b")) && canReplayBeforeReport(p.bytes[p.replayFrom:p.suspectAt]) {
+		r.releaseEscape(p, nil)
+		return
+	}
 	// Do not dispatch the speculative tail. Retain only the partial marker so
 	// even a later completion can be recognized without trapping keyboard input.
 	if start := p.trailingMarker(); start >= 0 {
@@ -411,6 +453,16 @@ func (r *terminalInput) expireRecovery() {
 func (r *terminalInput) finishRecovery(input []byte) {
 	r.recovery = nil
 	r.readahead = input
+}
+
+// releaseEscape hands a quarantined Escape back to the key decoder ahead of rest,
+// so it closes completion or joins a later key like an Escape typed directly.
+func (r *terminalInput) releaseEscape(p *pasteRecovery, rest []byte) {
+	r.finishRecovery(bytes.Clone(rest))
+	if before := filterHorizontalMouse(p.bytes[p.replayFrom:p.suspectAt]); len(before) != 0 {
+		_, _ = r.decodeOut.Write(before)
+	}
+	r.trailingEscapes++
 }
 
 func (r *terminalInput) resetPaste() {

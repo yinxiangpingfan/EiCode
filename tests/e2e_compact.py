@@ -349,6 +349,17 @@ class CompactE2E(unittest.TestCase):
             self.turn(term, "/mx", keys=b"x\r")
             self.assertEqual([req["messages"][-1] for req in self.model.requests], [message("/mx")])
 
+    def test_escape_after_paste_expiry_closes_completion(self):
+        with self.launch() as term:
+            os.write(term.fd, b"/m\t")
+            term.wait_for(lambda: "Enter 填入".encode() in term.screen, "completion choices")
+            os.write(term.fd, b"\x1b[200~abandoned")
+            time.sleep(1.25)
+            os.write(term.fd, b"\x1b")
+            time.sleep(0.08)
+            self.turn(term, "/mx", keys=b"x\r")
+            self.assertEqual([req["messages"][-1] for req in self.model.requests], [message("/mx")])
+
     def test_bracketed_paste_preserves_tabs_and_newlines(self):
         with self.launch() as term:
             os.write(term.fd, b"\x1b[200~//plan\tkeep\tspacing\r\nsecond line\nPASTE-LAST-LINE\x1b[201~")
@@ -427,6 +438,9 @@ class CompactE2E(unittest.TestCase):
 
     def test_shortened_marker_cannot_release_paste_enter(self):
         self.check_split_late_close((b"LATE-TAIL\x1b[20", b"~\r"), b"\x1b[201~")
+
+    def test_missing_marker_digit_cannot_release_paste_enter(self):
+        self.check_split_late_close((b"LATE-TAIL\x1b[21~\r",), b"\x1b[201~")
 
     def test_split_left_key_moves_cursor_after_paste_expiry(self):
         with self.launch() as term:
