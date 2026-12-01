@@ -599,6 +599,56 @@ class CompactE2E(unittest.TestCase):
                 time.sleep(0.65)
             self.turn(term, "DRAFTX-", keys=b"DX\r")
 
+    def test_frame_trailing_escape_holds_slow_damaged_fragments(self):
+        with self.launch() as term:
+            os.write(term.fd, b"DRAFT-\x1b[200~abandoned\x1b")
+            term.wait_for(lambda: b"DRAFT-" in term.screen, "draft before paste expiry")
+            time.sleep(1.25)
+            term.screen = b""
+            for fragment in (b"[", b"20", b"x\r"):
+                os.write(term.fd, fragment)
+                time.sleep(0.65)
+
+            def submitted():
+                return b"\x1b[?25l" in term.screen or self.archives() or self.model.requests
+
+            self.assertFalse(term.poll_until(submitted, timeout=0.5), "slow damaged close submitted the draft")
+            os.write(term.fd, b"\x1b[201~KEPT")
+            term.wait_for(lambda: b"KEPT" in term.screen, "keys after the old close")
+            self.assertFalse(term.poll_until(submitted, timeout=0.25), "old close submitted the draft")
+            self.turn(term, "DRAFT-KEPT", keys=b"\r")
+
+    def test_dispatched_escape_is_not_borrowed_by_late_opener(self):
+        with self.launch() as term:
+            os.write(term.fd, b"/m\t")
+            term.wait_for(lambda: "Enter 填入".encode() in term.screen, "completion choices")
+            os.write(term.fd, b"\x1b[200~abandoned")
+            time.sleep(1.25)
+            os.write(term.fd, b"\x1b")
+            term.wait_for(lambda: "已关闭候选".encode() in term.screen, "Escape closed completion")
+            term.screen = b""
+            # An opener without its own Escape cannot be a fresh paste; the late close still matches.
+            self.turn(term, "/mKEPT", keys=b"[200~OLD-TAIL\r\x1b[201~KEPT\r")
+            self.assertNotIn(b"OLD-TAIL", term.screen, "late opener was pasted into the draft")
+
+    def test_second_lone_escape_after_release_reaches_app(self):
+        with self.launch() as term:
+            os.write(term.fd, b"/m\t")
+            term.wait_for(lambda: "Enter 填入".encode() in term.screen, "completion choices")
+            os.write(term.fd, b"\x1b[200~abandoned")
+            time.sleep(1.25)
+            os.write(term.fd, b"\x1b")
+            term.wait_for(lambda: "已关闭候选".encode() in term.screen, "first Escape closed completion")
+            os.write(term.fd, b"\x1b")
+            time.sleep(1.25)  # The second Escape expires while no completion is open.
+            term.screen = b""
+            os.write(term.fd, b"x\r")
+            # With no completion open, go-tui's TextArea blurs on Escape and drops later keys;
+            # a submitted /mx here would mean the second Escape never reached the app.
+            term.poll_until(lambda: False, timeout=0.8)
+            self.assertIsNone(term.process.poll(), "app exited")
+            self.assertEqual(self.model.requests, [], "second Escape was swallowed; x and Enter went through")
+
     def test_split_ss3_arrow_joins_after_paste_expiry(self):
         with self.launch() as term:
             os.write(term.fd, b"DRAFT-\x1b[200~abandoned")

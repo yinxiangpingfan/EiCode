@@ -300,7 +300,7 @@ func (r *terminalInput) collectLatePaste(fresh []byte) {
 		r.finishRecovery(bytes.Clone(p.bytes[prefixEnd-len(after):]))
 		return
 	}
-	if p.suspectAt >= p.replayFrom && p.suspectAt < prefixEnd {
+	if p.suspectAt >= 0 && (p.suspectAt >= p.replayFrom || p.retainedScannable()) && p.suspectAt < prefixEnd {
 		tail := p.bytes[p.suspectAt:prefixEnd]
 		before := p.bytes[min(p.replayFrom, p.suspectAt):p.suspectAt]
 		if size := recoveryReportLen(tail); size != 0 && canReplayBeforeReport(before) {
@@ -453,7 +453,8 @@ func (r *terminalInput) expireRecovery() {
 		r.finishRecovery(p.bytes[p.replayFrom:])
 		return
 	}
-	if !p.escReleased && bytes.Equal(p.bytes[p.suspectAt:], []byte("\x1b")) && canReplayBeforeReport(p.bytes[min(p.replayFrom, p.suspectAt):p.suspectAt]) {
+	// Only a new suspect is dispatched; the retained Escape below replayFrom already was.
+	if p.suspectAt >= p.replayFrom && bytes.Equal(p.bytes[p.suspectAt:], []byte("\x1b")) && canReplayBeforeReport(p.bytes[p.replayFrom:p.suspectAt]) {
 		r.releaseEscape(p, nil)
 		return
 	}
@@ -483,7 +484,8 @@ func (r *terminalInput) releaseEscape(p *pasteRecovery, rest []byte) {
 	rest = bytes.Clone(rest)
 	r.recovery = nil
 	if len(rest) == 0 {
-		r.recovery = &pasteRecovery{bytes: []byte("\x1b"), replayFrom: 1, suspectAt: -1, prefixExpired: true, escReleased: true}
+		// The dispatched Escape may only complete an old close; a fresh paste brings its own.
+		r.recovery = &pasteRecovery{bytes: []byte("\x1b"), replayFrom: 1, newStartFrom: 1, suspectAt: -1, prefixExpired: true, escReleased: true}
 		r.trailingEscapes++
 	} else if r.lastRead.Sub(p.suspectRead) < escapeJoinWait && rest[0] >= ' ' && rest[0] != 0x7f {
 		// Only a printable rune forms an Alt chord; another Escape stays available for markers.

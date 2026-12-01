@@ -765,6 +765,79 @@ func TestTerminalInputSplitKeyPrefixWaitsFromLatestFragment(t *testing.T) {
 	reader.Close()
 }
 
+func TestTerminalInputRetainedEscapeRenewsAcrossSlowDamageFragments(t *testing.T) {
+	reader, stdin := testTerminalInput(t)
+	writeInput(t, stdin, pasteStart+"abandoned\x1b")
+	if ev, ok := reader.PollEvent(0); ok {
+		t.Fatalf("incomplete paste emitted an event: %+v", ev)
+	}
+	reader.lastRead = time.Now().Add(-pasteIdleWait)
+	if ev, ok := reader.PollEvent(pasteIdleWait + time.Second); ok {
+		t.Fatalf("frame-trailing Escape was dispatched: %+v", ev)
+	}
+	for _, fragment := range []string{"[", "20", "x\r"} {
+		time.Sleep(650 * time.Millisecond)
+		writeInput(t, stdin, fragment)
+		if ev, ok := reader.PollEvent(100 * time.Millisecond); ok {
+			t.Fatalf("fragment %q released an event: %+v", fragment, ev)
+		}
+	}
+	writeInput(t, stdin, pasteEnd+"y\r")
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'y'})
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
+}
+
+func TestTerminalInputDispatchedEscapeIsNotBorrowedByNewPaste(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		want        []tui.Event
+	}{
+		{"opener without its own Escape", "[200~OLD-TAIL\r\x1b[201~KEPT\r", []tui.Event{
+			tui.KeyEvent{Key: tui.KeyRune, Rune: 'K'}, tui.KeyEvent{Key: tui.KeyRune, Rune: 'E'},
+			tui.KeyEvent{Key: tui.KeyRune, Rune: 'P'}, tui.KeyEvent{Key: tui.KeyRune, Rune: 'T'}, tui.KeyEvent{Key: tui.KeyEnter},
+		}},
+		{"paste with its own Escape", "\x1b[200~NEW\x1b[201~", []tui.Event{pasteEvent{text: "NEW"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader, stdin := testTerminalInput(t)
+			writeInput(t, stdin, pasteStart+"old paste")
+			if ev, ok := reader.PollEvent(0); ok {
+				t.Fatalf("incomplete paste emitted an event: %+v", ev)
+			}
+			reader.lastRead = time.Now().Add(-pasteIdleWait)
+			writeInput(t, stdin, "\x1b")
+			if ev, ok := reader.PollEvent(pasteIdleWait + time.Second); !ok || ev != (tui.KeyEvent{Key: tui.KeyEscape}) {
+				t.Fatalf("lone Escape after paste expiry was not delivered: %+v", ev)
+			}
+			writeInput(t, stdin, tc.input)
+			for _, want := range tc.want {
+				wantInput(t, reader, want)
+			}
+			if ev, ok := reader.PollEvent(0); ok {
+				t.Fatalf("unexpected extra event: %+v", ev)
+			}
+		})
+	}
+}
+
+func TestTerminalInputSecondLoneEscapeAfterReleaseIsDelivered(t *testing.T) {
+	reader, stdin := testTerminalInput(t)
+	writeInput(t, stdin, pasteStart+"old paste")
+	if ev, ok := reader.PollEvent(0); ok {
+		t.Fatalf("incomplete paste emitted an event: %+v", ev)
+	}
+	reader.lastRead = time.Now().Add(-pasteIdleWait)
+	for i := 1; i <= 2; i++ {
+		writeInput(t, stdin, "\x1b")
+		if ev, ok := reader.PollEvent(pasteIdleWait + time.Second); !ok || ev != (tui.KeyEvent{Key: tui.KeyEscape}) {
+			t.Fatalf("Escape #%d after paste expiry was not delivered: %+v", i, ev)
+		}
+	}
+	writeInput(t, stdin, "x\r")
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'x'})
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
+}
+
 func TestTerminalInputNavigationDoesNotReleaseSuspectPasteTail(t *testing.T) {
 	for _, parts := range [][2]string{{"\x1b", "[D"}, {"\x1bO", "D"}} {
 		t.Run(strconv.Quote(parts[0]), func(t *testing.T) {
