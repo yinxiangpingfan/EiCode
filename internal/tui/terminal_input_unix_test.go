@@ -240,6 +240,73 @@ func TestTerminalInputResumesPasteRecoveryAfterInterrupt(t *testing.T) {
 	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
 }
 
+func TestTerminalInputHoldsSplitPasteClosePastKeyJoin(t *testing.T) {
+	for cut := 1; cut < len(pasteEnd); cut++ {
+		t.Run(strconv.Itoa(cut), func(t *testing.T) {
+			t.Parallel()
+			reader, stdin := testTerminalInput(t)
+			writeInput(t, stdin, pasteStart+"old paste")
+			if ev, ok := reader.PollEvent(0); ok {
+				t.Fatalf("incomplete paste emitted an event: %+v", ev)
+			}
+			reader.lastRead = time.Now().Add(-pasteIdleWait)
+			writeInput(t, stdin, "late\r\x03"+pasteEnd[:cut])
+			if ev, ok := reader.PollEvent(4 * escapeJoinWait); ok {
+				t.Fatalf("unconfirmed paste tail emitted an event: %+v", ev)
+			}
+			writeInput(t, stdin, pasteEnd[cut:]+"x"+pasteStart+"new paste"+pasteEnd+"\r")
+			wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'x'})
+			wantInput(t, reader, pasteEvent{text: "new paste"})
+			wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
+		})
+	}
+}
+
+func TestTerminalInputTreatsSplitNewStartAsFreshInput(t *testing.T) {
+	reader, stdin := testTerminalInput(t)
+	writeInput(t, stdin, pasteStart+"old paste")
+	if ev, ok := reader.PollEvent(0); ok {
+		t.Fatalf("incomplete paste emitted an event: %+v", ev)
+	}
+	reader.lastRead = time.Now().Add(-pasteIdleWait)
+	writeInput(t, stdin, "x\r"+pasteStart[:4])
+	if ev, ok := reader.PollEvent(4 * escapeJoinWait); ok {
+		t.Fatalf("unconfirmed marker emitted an event: %+v", ev)
+	}
+	writeInput(t, stdin, pasteStart[4:]+"new paste"+pasteEnd)
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'x'})
+	wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
+	wantInput(t, reader, pasteEvent{text: "new paste"})
+}
+
+func TestTerminalInputDoesNotReplayAnExpiredClosePrefix(t *testing.T) {
+	for _, complete := range []bool{false, true} {
+		t.Run(strconv.FormatBool(complete), func(t *testing.T) {
+			reader, stdin := testTerminalInput(t)
+			writeInput(t, stdin, pasteStart+"old paste")
+			if ev, ok := reader.PollEvent(0); ok {
+				t.Fatalf("incomplete paste emitted an event: %+v", ev)
+			}
+			reader.lastRead = time.Now().Add(-pasteIdleWait)
+			writeInput(t, stdin, "late\r\x03"+pasteEnd[:4])
+			if ev, ok := reader.PollEvent(0); ok || reader.recovery == nil {
+				t.Fatalf("partial close must stay buffered: %+v", ev)
+			}
+			reader.recovery.until = time.Now().Add(-time.Second)
+			input := "x\r"
+			if complete {
+				input = pasteEnd[4:] + input
+			}
+			writeInput(t, stdin, input)
+			wantInput(t, reader, tui.KeyEvent{Key: tui.KeyRune, Rune: 'x'})
+			wantInput(t, reader, tui.KeyEvent{Key: tui.KeyEnter})
+			if ev, ok := reader.PollEvent(0); ok {
+				t.Fatalf("expired tail emitted an extra event: %+v", ev)
+			}
+		})
+	}
+}
+
 func TestTerminalInputJoinsSplitKeyAfterLateClose(t *testing.T) {
 	reader, stdin := testTerminalInput(t)
 	writeInput(t, stdin, pasteStart+"old paste")

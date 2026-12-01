@@ -381,6 +381,27 @@ class CompactE2E(unittest.TestCase):
             self.turn(term, "DRAFT-KEPT", keys=b"\r")
             self.assertEqual([req["messages"][-1] for req in self.model.requests], [message("DRAFT-KEPT")])
 
+    def test_delayed_late_close_keeps_following_keys_and_paste(self):
+        with self.launch() as term:
+            os.write(term.fd, b"DRAFT-\x1b[200~abandoned")
+            term.wait_for(lambda: b"DRAFT-" in term.screen, "draft before paste expiry")
+            time.sleep(1.25)
+            term.screen = b""
+
+            def submitted():
+                return (b"\x1b[?25l" in term.screen or term.process.poll() is not None
+                        or bool(self.archives()) or bool(self.model.requests))
+
+            os.write(term.fd, b"LATE-TAIL\r\x1b[20")
+            self.assertFalse(term.poll_until(submitted, timeout=0.06), "partial close leaked a paste Enter")
+            os.write(term.fd, b"1~KEPT-\x1b[200~NEW\tPASTE\r\nLINE\x1b[201~")
+            term.wait_for(lambda: b"NEW PASTE" in term.screen or submitted(), "keys and new paste after the old close")
+            self.assertFalse(term.poll_until(submitted, timeout=0.25), "paste sent the draft")
+            self.assertNotIn(b"LATE-TAIL", term.screen)
+            prompt = "DRAFT-KEPT-NEW\tPASTE\nLINE"
+            self.turn(term, prompt, keys=b"\r")
+            self.assertEqual([req["messages"][-1] for req in self.model.requests], [message(prompt)])
+
     def test_drafts_do_not_archive_until_first_send(self):
         with self.launch() as term:
             self.assertEqual(self.archives(), [])
