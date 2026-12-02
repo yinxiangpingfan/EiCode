@@ -21,7 +21,9 @@ depends-on: [eicode-tool, eicode-prompts]
 - 依赖:tool(仅受限校验导出 CheckPlanCommand/SplitPipeline)、prompts(模型面文案)。
   不依赖 agent/tui/store;agent 持引擎并在派发前判定。
 - 不做:OS 级沙箱(Seatbelt/landlock,Codex 路线,后续日程)、MCP 连接与元信息的来源
-  (cmd 经 `SetToolMeta` 注入:只读标注、所属 server、auto_approve)、审批 UI(在 TUI)。
+  (cmd 经 `SetToolMeta` 注入:只读标注、所属 server、auto_approve)、审批 UI(在 TUI)、
+  hook 规则的求值与执行(在 `eicode-hook`;hook 只能追加 deny,由 agent 在本链返回非 deny 之后、
+  弹审批之前调用,见下)。
 
 ## 判定链(Engine.Evaluate 单次顺序执行)
 
@@ -42,6 +44,10 @@ depends-on: [eicode-tool, eicode-prompts]
 5b. `auto_approve` 的 MCP server:default 档放行其全部工具(ruleID `mcp.auto_approve.<server>`);显式 deny/ask 规则已在前生效。
 6. allow 规则:local → project → user 首个命中层放行。
 7. 未命中 → 采用 ④ 基线。
+
+**Hook 拒绝的位置**:`eicode-agent` 在本链返回 Allow 或 Ask 后调用 `eicode-hook` 的 pre_tool_use
+规则,任一规则 `reject` 即以 `hook.<id>` 拒绝并回灌拼接原因,不再弹审批;本链返回 Deny 的调用
+不触发 hook。hook 只能追加 deny,不能放行或解除审批,下列不变式不受影响。
 
 档位由 TUI 会话内 `/mode` 切换、不持久化;启动档位取用户级 permissions.yaml 的 mode。
 

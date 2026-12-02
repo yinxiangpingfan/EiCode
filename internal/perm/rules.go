@@ -335,44 +335,53 @@ func globMatch(pattern, subj string) bool {
 	return globSegs(strings.Split(pattern, "/"), strings.Split(subj, "/"))
 }
 
+// GlobMatch 导出路径形通配匹配供 hook 引擎的条件表达式复用(与规则匹配同一实现)。
+func GlobMatch(pattern, subj string) bool { return globMatch(pattern, subj) }
+
 func globSegs(pat, s []string) bool {
-	if len(pat) == 0 {
-		return len(s) == 0
-	}
-	if pat[0] == "**" {
-		for k := 0; k <= len(s); k++ {
-			if globSegs(pat[1:], s[k:]) {
-				return true
-			}
+	p, i := 0, 0
+	star, consumed := -1, 0
+	for i < len(s) {
+		switch {
+		case p < len(pat) && pat[p] == "**":
+			star, consumed = p, i
+			p++
+		case p < len(pat) && segMatch(pat[p], s[i]):
+			p++
+			i++
+		case star >= 0:
+			consumed++
+			p, i = star+1, consumed
+		default:
+			return false
 		}
-		return false
 	}
-	if len(s) == 0 {
-		return false
+	for p < len(pat) && pat[p] == "**" {
+		p++
 	}
-	return segMatch(pat[0], s[0]) && globSegs(pat[1:], s[1:])
+	return p == len(pat)
 }
 
 func segMatch(pat, s string) bool {
-	// 单段内 * 与 ? 的简单匹配。
-	var match func(p, str string) bool
-	match = func(p, str string) bool {
-		if p == "" {
-			return str == ""
-		}
-		switch p[0] {
-		case '*':
-			for k := 0; k <= len(str); k++ {
-				if match(p[1:], str[k:]) {
-					return true
-				}
-			}
-			return false
-		case '?':
-			return len(str) > 0 && match(p[1:], str[1:])
+	p, i := 0, 0
+	star, consumed := -1, 0
+	for i < len(s) {
+		switch {
+		case p < len(pat) && pat[p] == '*':
+			star, consumed = p, i
+			p++
+		case p < len(pat) && (pat[p] == '?' || pat[p] == s[i]):
+			p++
+			i++
+		case star >= 0:
+			consumed++
+			p, i = star+1, consumed
 		default:
-			return len(str) > 0 && p[0] == str[0] && match(p[1:], str[1:])
+			return false
 		}
 	}
-	return match(pat, s)
+	for p < len(pat) && pat[p] == '*' {
+		p++
+	}
+	return p == len(pat)
 }

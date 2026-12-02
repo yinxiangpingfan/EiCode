@@ -4,3 +4,5 @@
 # 环境与编辑器
 .env
 .DS_Store
+# Python 测试缓存
+__pycache__/

@@ -9,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"eicode/internal/agent"
 	"eicode/internal/codemode"
 	"eicode/internal/config"
 	"eicode/internal/envsnap"
+	"eicode/internal/hook"
 	"eicode/internal/llm"
 	"eicode/internal/llm/anthropic"
 	"eicode/internal/llm/openaichat"
@@ -103,6 +105,14 @@ func main() {
 	ag := agent.New(provider, tools, engine)
 	ag.EnableToolExecutor(mcpExecutor(mcpMgr)) // 脚本里的嵌套调用与直接调用走同一条权限路径
 	ag.SetMCPSource(codemodeSource{mcpMgr})    // 系统提示词 server 段与变化提醒
+	// hook 规则引擎:两层 hooks.yaml,项目级受 /trust 门槛;运行记录经适配器送 TUI。
+	hooks := buildHookEngine(cwd, projectKey, engine)
+	var hookAdp *hooksAdapter
+	if hooks != nil {
+		hookAdp = newHooksAdapter(hooks)
+	}
+	ag.SetHooks(hooks)
+	ag.SetRuntime(cwd, cfg.Model)
 	// 会话级上下文:AGENTS.md 指令(项目级受 /trust 门槛,用户级始终加载)与记忆索引,
 	// 每个请求前现取,紧跟 <env> 之后送入,不进历史、不参与压缩。
 	ctxSrc := newContextSource(projectKey, engine)
@@ -148,6 +158,18 @@ func main() {
 		if ctxSrc.extractor != nil {
 			ctxSrc.extractor.SetTrusted(trusted)
 		}
+		if trusted && hookAdp != nil { // 项目级 hook 规则随信任生效;加载失败在转录区提示
+			hooks.Reload()
+			hookAdp.postHookError(hookAdp.LoadErrors())
+		}
+	})
+	app.SetHooks(hookAdp)
+	app.SetSessionHook(func(sessionID, source string) { // hook:session_start(后台,首个请求前等它)
+		fireHook(hooks, context.Background(), hook.SessionStart, hook.Context{
+			"session_id": sessionID, "source": source, "cwd": cwd,
+			"mode": string(perm.ModeDefault), "model": cfg.Model, "provider": provider.Name(),
+			"project_trusted": projectTrusted(engine),
+		})
 	})
 	// 会话列表/恢复与后台语义摘要(可经 session_summary.enabled 关闭;与自动记忆无关)。
 	app.SetSessions(sessionController{cwd: cwd, provider: provider.Name(), model: cfg.Model})
@@ -159,9 +181,18 @@ func main() {
 		})
 	}
 	app.LoadHistory()
+	fireHook(hooks, context.Background(), hook.AppStart, hook.Context{ // hook:app_start(后台,首个请求前等它)
+		"cwd": cwd, "model": cfg.Model, "provider": provider.Name(), "project_trusted": projectTrusted(engine),
+	})
 	if err := app.Run(); err != nil {
 		die(err)
 	}
+	// hook:app_exit 同步跑,总预算 3 秒(动作缺省 1 秒);TUI 已退出,记录只进日志。
+	exctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	fireHook(hooks, exctx, hook.AppExit, hook.Context{
+		"cwd": cwd, "model": cfg.Model, "provider": provider.Name(), "project_trusted": projectTrusted(engine),
+	})
+	cancel()
 	logx.Usage().Info("退出")
 }
 

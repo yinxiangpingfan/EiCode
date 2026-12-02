@@ -13,13 +13,14 @@ status: draft
 ## 模块图
 
 ```
-cmd/eicode ──> internal/config, internal/logx, internal/llm/<adapters>, internal/tool, internal/perm, internal/compact, internal/agent, internal/mcp, internal/codemode, internal/store, internal/tui, internal/instructions, internal/memory
+cmd/eicode ──> internal/config, internal/logx, internal/llm/<adapters>, internal/tool, internal/perm, internal/hook, internal/compact, internal/agent, internal/mcp, internal/codemode, internal/store, internal/tui, internal/instructions, internal/memory
 internal/command ──> 标准库(仅经 Env 控制接口触达外部能力)
 internal/tui ──> internal/command(斜杠命令解析与分发)、internal/agent(事件与会话入口)、internal/compact(仅 token 估算)、internal/perm(档位/信任/规则来源快照)、internal/store、internal/llm(仅类型)
-internal/agent ──> internal/llm、internal/tool、internal/perm、internal/compact、internal/logx、internal/prompts
+internal/agent ──> internal/llm、internal/tool、internal/perm、internal/hook、internal/compact、internal/logx、internal/prompts
 internal/store ──> internal/llm、internal/logx、internal/compact(仅决策记录类型)
 internal/compact ──> internal/llm、internal/prompts、internal/logx
 internal/perm ──> internal/tool(仅受限校验导出)、internal/prompts
+internal/hook ──> internal/perm(仅导出的 glob 匹配)、internal/prompts、internal/logx
 internal/tool ──> internal/llm(仅 ToolDef 类型)、internal/prompts
 internal/instructions ──> 标准库(工作树根与信任由 cmd 传入)
 internal/memory ──> internal/llm(Provider/Request)、internal/tool(Tool 类型,按需读取工具)、internal/prompts、internal/logx
@@ -33,6 +34,8 @@ internal/llm/<adapters> ──> internal/llm(接口与 SSE 解析)、internal/co
 MCP 与 codemode 的方向铁律:agent/tui/perm/store 不 import mcp/codemode。cmd 是唯一同时认识它们的地方——工具目录、server 摘要、嵌套调用执行入口、权限元信息都由 cmd 用适配器注入;TUI 只认 `MCPController` 接口,agent 只认 `MCPSource`/`ToolExecutor`,codemode 只认 `Catalog` 与 ctx 里的 `tool.NestedCaller`。
 
 指令与记忆的方向铁律:agent/tui 不 import instructions/memory——TUI 只认 `ContextController`/`SessionController`/`TurnObserver`,agent 只认 `ContextSource`(每请求前现取 `[]llm.Message`),全部由 cmd 的 `contextSource` 适配;记忆的 `memory` 工具经 `Registry.Register` 挂进工具表,tool 包不认识 memory。
+
+Hook 的方向铁律:hook 不 import agent/tui/mcp/codemode。agent 直接持有引擎(与 perm 相同)并触发循环内的事件;cmd 构造引擎、触发进程起止事件、经 TUI 的 `SetSessionHook` 回调接收会话开始,并以 `HookController`(运行记录推送与 `/hooks` 快照)把状态交给 TUI;TUI 不 import hook。
 
 依赖方向铁律:**TUI 不 import 具体适配器**,由 `cmd/eicode` 按 `config.provider` 装配——新增后端只动 `internal/llm/` 且不改 TUI。
 
@@ -91,6 +94,7 @@ session_summary:        # 会话列表的后台语义摘要(默认开启;与自�
 - 位置 `~/.eicode/config.yaml`,`--config` 可覆盖;`EICODE_API_KEY` 环境变量覆盖 api_key。
 - 校验:provider 枚举合法、model/base_url/api_key 非空、max_model_calls 为正整数,否则带清晰报错退出。
 - MCP server 列表:`mcp.servers` 按名称映射,字段与校验见 `eicode-mcp`;另有项目级 `<项目>/.eicode/mcp.yaml`(同样的结构,同名整项覆盖用户级),只在 `/trust` 信任项目后参与(信任标记与 permissions 共用,见 `eicode-perm`)。
+- Hook 规则文件:用户级 `~/.eicode/hooks.yaml` 与项目级 `<项目>/.eicode/hooks.yaml` 两层,项目级只在 `/trust` 信任项目后参与;结构与校验见 `eicode-hook`。
 
 ## 存储(internal/store)
 
@@ -98,6 +102,7 @@ session_summary:        # 会话列表的后台语义摘要(默认开启;与自�
 ~/.eicode/
   config.yaml
   AGENTS.md             # 用户级手写指令(eicode-instructions)
+  hooks.yaml            # 用户级 hook 规则(eicode-hook)
   memory.yaml           # 自动记忆开关与版本(eicode-memory)
   memory/               # 用户级自动记忆:user、feedback(每条一个 .md + MEMORY.md 索引)
   mcp-auth.json          # MCP 的 OAuth 令牌与动态注册结果(0600,按 server 分条,自动刷新)
@@ -110,6 +115,7 @@ session_summary:        # 会话列表的后台语义摘要(默认开启;与自�
 <工作树根>/
   AGENTS.md             # 项目级手写指令(受 /trust 门槛)
   .eicode/memory/       # 项目级自动记忆:project、reference(项目可 .gitignore 或提交)
+  .eicode/hooks.yaml    # 项目级 hook 规则(受 /trust 门槛,eicode-hook)
 ```
 
 - 会话文件首行 `meta`(session id、时间、cwd、provider、model、版本),之后每轮一行:`user 文本 + assistant blocks + usage + 耗时 + 错误(如有)`。会话文件即使用记录。容错回放、单写入者和会话元数据合并见 `eicode-store`。记忆文件的跨进程提交与清空见 `eicode-memory`。
@@ -123,8 +129,9 @@ GSX 描述全屏布局，go-tui 主线程处理键鼠、Agent 增量及视口渲
 ## 工具与循环拓扑
 
 - `internal/tool` 统一 Tool 接口与注册层:Registry.Execute 三步链(参数 JSON 对象 → Validate 无副作用预检 → Execute),错误文案即工具结果回灌;edit 唯一匹配语义;结果 50KB 截断;详见其 SPEC。
-- `internal/agent` ReAct 循环:流式 → 归一化结束信号判定 → 见 ToolUse 分批执行(连续 CanParallel 并发、不可并行独占,结果按原 tool_use 顺序回灌)→ 回灌再请求,直到无工具调用/触顶/取消/截止/请求或协议错误;对 TUI 只暴露事件 channel。每次用户请求有模型调用上限(默认 100,`max_model_calls` 可调),触顶最后一轮无工具文字收尾。派发前每工具过 `internal/perm` 权限引擎:拒绝回灌、询问挂起(ApprovalAsk/Done 事件 + ReplyApproval)、放行执行(plan 档受限 bash走专用入口);判定 ruleId+原因随工具记录落 JSONL。子 agent 委派为后续日程。
+- `internal/agent` ReAct 循环:流式 → 归一化结束信号判定 → 见 ToolUse 分批执行(连续 CanParallel 并发、不可并行独占,结果按原 tool_use 顺序回灌)→ 回灌再请求,直到无工具调用/触顶/取消/截止/请求或协议错误;对 TUI 只暴露事件 channel。每次用户请求有模型调用上限(默认 100,`max_model_calls` 可调),触顶最后一轮无工具文字收尾。派发前每工具先过 `internal/perm` 权限引擎,再过 `internal/hook`:perm 拒绝回灌、询问挂起(ApprovalAsk/Done 事件 + ReplyApproval)、放行执行(plan 档受限 bash走专用入口);hook 的 pre_tool_use 规则在 perm 硬拒绝之后、审批之前运行,只能拒绝(`hook.<id>` 作为 ruleId 回灌);判定 ruleId+原因随工具记录落 JSONL。子 agent 委派为后续日程。
 - `internal/perm` 权限引擎:档位(plan/default/strict/yolo)、三层规则(含目录信任门槛)、危险命令两级集、工作区硬沙箱、审批判定链——契约见其 SPEC。
+- **Hook 规则引擎**(`internal/hook`):YAML 规则「事件 + 条件 + 动作」,嵌入会话开始、用户轮起止、每次模型请求前后、工具执行前后、压缩完成与进程起止;拒绝只收紧、fail-open;注入经补充消息通道在请求边界投递;详见其 SPEC。
 - **MCP 与 codemode**:`internal/mcp` 为每个 server 持一个长生命周期客户端对象(配置、工具目录、凭据、会话句柄;stdio 是子进程,新版 HTTP 没有会话只是句柄),启动后台连接、断开惰性重连;`internal/codemode` 在 goja 里跑模型写的 JavaScript,`tools.<name>(args)` 经 ctx 里的 `tool.NestedCaller` 回到 agent 的判定与审批路径(与直接调用同一条),工具调用在脚本与宿主之间往返、不经过模型,只有脚本输出回灌。远端工具的参数按服务端 `inputSchema` 在发送前预检,错误附完整签名。
 - 工具命名对齐 Claude Code(read/write/edit/glob/grep/bash)。内置系统指令、工具说明与回灌文案由 `eicode-prompts` 统一维护；指令选择、工具权限和执行留在各自的模块。
 
@@ -167,3 +174,4 @@ GSX 描述全屏布局，go-tui 主线程处理键鼠、Agent 增量及视口渲
 - **自动记忆:type 独自决定作用域,长期 feedback 可跨项目**:用户要求「纠正反馈跟人走」,故 `user`/`feedback` 存用户级、`project`/`reference` 存项目级,不做「项目专属 feedback」的额外作用域——改为要求正文保留适用条件,避免把仓库约定误当通用规则。项目记忆放进仓库 `<工作树根>/.eicode/memory/`(用户选择,可团队共享),EiCode 不改 `.gitignore`、不提交。索引而非正文注入(200 行/25 KiB),正文经只读 `memory` 工具按需读取。去重交给模型，程序负责字段校验、作用域路由与并发提交校验（见 `eicode-memory`）。
 - **斜杠命令统一注册,未知命令也发给模型**(2026-11,用户定稿):所有 `/` 输入经 `internal/command` 一份注册表解析与分发,帮助、Tab 补全与状态栏提示由它派生,避免硬编码列表与分发脱节(旧实现里 `/skip` 就没进提示)。未注册名称与参数语法错误先在界面提示再**原样**作为用户消息发送——拼错的命令不丢输入,用户也能聊 `/plan` 这个词;`//` 转义把开头的绝对路径或同名正文交给模型。Tab 只在命令名末尾触发,多候选时 Enter 只填入不提交,防止切档/信任/退出被一次回车误触。`/compact [说明]` 的说明只附进本次摘要请求:压缩是有损的一次性动作,说明是「这次重点看什么」而非长期指令,不进历史也不影响自动压缩。
 - **容错续聊保留会话 ID**。对话继续追加在原归档，独占写入下记录恢复边界和新的可回放序列坐标。TUI 可以查看原本的转录，模型只接收安全的投影，meta sidecar 继续提供列表展示字段。
+- **Hook 规则引擎只收紧、fail-open、Codex 式投递**(2026-12,调研 Claude Code / Codex / Gemini CLI / pi 后定稿):hook 只能拒绝、不能放行或解除审批(Gemini 的 `decision: ask` 能改写策略判定,否决),拒绝排在 perm 硬拒绝之后、审批之前;拒绝原因取规则里的静态 `reason`(Claude Code 的退出码 2 + stdout 动态原因否决,脚本偶然退出 2 就误拒);hook 失败一律放行并提示(Claude Code 的 `onFailure: block` 否决:hook 的 bug 不该挡住工具,提示让用户知道策略没生效);`command` 动作可标 `inject: true`,stdout 与 `inject` 文本都在下一个安全点(当前请求及其工具批次之后)以 system-reminder 注入并持久化(Codex 式;Claude Code 的 fire-and-forget 与 asyncRewake 否决);异步同样受超时约束、每会话 8 个并发、退出最多等 1 秒(pi 移除超时的做法否决);`once` 不允许用在拦截事件上(跑一次后策略失效);条件用带括号的表达式(`&&` 优先于 `||`,推翻最初「all/any 二选一不混用」的想法);模型可控文本进模板时强制单引号转义并拒绝占位符紧邻引号(否则 `'{{x}}'` 的开引号会抵消转义)。

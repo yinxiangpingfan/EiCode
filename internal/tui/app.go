@@ -32,8 +32,9 @@ type msgView struct {
 	Streaming bool
 	Tool      *toolView
 	Approval  *approvalView
-	Notice    string // 界面通知(/mcp 输出、登录链接):仅显示,不进会话
-	Compact   string // 压缩分割线:非空时渲染为一条居中的分隔(触发方式 + 释放量)
+	Hook      *hookView // hook 运行记录:仅显示,不进会话
+	Notice    string    // 界面通知(/mcp 输出、登录链接):仅显示,不进会话
+	Compact   string    // 压缩分割线:非空时渲染为一条居中的分隔(触发方式 + 释放量)
 }
 
 // approvalView 权限询问卡片:工具 + 主体摘要 + 判定证据 + 选项;
@@ -119,6 +120,8 @@ type ChatApp struct {
 	turnObserver  func(sessionID string, turnSeq int, user, assistant string) // 自动记忆观察者
 	turnSeq       int                                                         // 轮次序号在进程内递增，切换会话不会重用
 	trustHook     func(trusted bool)                                          // /trust 后的通知
+	hooks         HookController                                              // 可为 nil:未装配
+	sessionHook   func(sessionID, source string)                              // 会话开始(new/resume)通知 cmd 触发 hook
 	sessions      SessionController                                           // 可为 nil:未装配
 	summaryHook   func(archive string, turns int, firstUser, recent string)   // 后台摘要触发器(可为 nil)
 	timeGapNoted  bool                                                        // 本次打开已提示过时间跨度
@@ -132,6 +135,7 @@ type preparedTurn struct {
 	history    []llm.Message
 	opts       agent.RunOpts
 	archiveErr error
+	draft      bool // 草稿的首次发送(会话开始)
 }
 
 func (c *ChatApp) busy() bool { return c.preparing != nil || c.turn != nil }
@@ -400,6 +404,11 @@ func (c *ChatApp) toggle(i int, action rowAction) {
 	case toggleThinking:
 		v.Collapsed = !v.Collapsed
 		expanded = !v.Collapsed
+	case toggleHook:
+		if v.Hook != nil {
+			v.Hook.Expanded = !v.Hook.Expanded
+			expanded = v.Hook.Expanded
+		}
 	}
 	if expanded {
 		c.chat.reveal(i, action)
@@ -452,7 +461,7 @@ func (c *ChatApp) startTurn(ctx context.Context, user llm.Message, opts agent.Ru
 	if c.mcp != nil && c.firstTurn {
 		ready = c.mcp.Ready()
 	}
-	prep := preparedTurn{ctx: ctx, user: user, opts: opts}
+	prep := preparedTurn{ctx: ctx, user: user, opts: opts, draft: draft}
 	if !draft {
 		prep.history, prep.opts.RawOffset, prep.opts.SyntheticPrefix = session.ModelHistory()
 		prep.history = append(prep.history, user)
@@ -503,6 +512,9 @@ func (c *ChatApp) onTurnPrepared(prep preparedTurn) {
 	}
 	c.reply()
 	c.setStatus("请求中…")
+	if prep.draft && c.sessionHook != nil { // hook:session_start(new),与首轮准备并行,首个请求前等它
+		c.sessionHook(c.session.ID, "new")
+	}
 	c.turn = c.agent.Run(prep.ctx, prep.history, prep.opts)
 }
 
@@ -632,6 +644,9 @@ func (c *ChatApp) switchSession(s *store.Session, msg string) {
 	c.session = s
 	c.resetSessionState()
 	c.LoadHistory()
+	if c.sessionHook != nil { // hook:session_start(resume)
+		c.sessionHook(s.ID, "resume")
+	}
 	if msg != "" {
 		c.notice(msg)
 	}
@@ -963,6 +978,10 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 		c.onCompact(&ev)
 	case agent.EventCompactDone:
 		c.onCompactDone(ev)
+	case agent.EventHook:
+		c.addHookRun(HookRun{RuleID: ev.HookRuleID, Event: ev.HookEvent, Actions: ev.HookActions, ElapsedMS: ev.ElapsedMS, Status: ev.HookStatus, Output: ev.HookOutput})
+		c.chat.invalidate(len(c.chat.entries) - 1)
+		c.redraw()
 	case agent.EventTurnDone:
 		saveErr := c.saveTurn(ev)
 		c.finishStream()
@@ -1123,6 +1142,13 @@ func (c *ChatApp) Run() error {
 	if c.mcp != nil {
 		mcpUpdates = c.mcp.Updates()
 	}
+	var hookUpdates <-chan HookRun
+	if c.hooks != nil {
+		hookUpdates = c.hooks.Updates()
+		for _, e := range c.hooks.LoadErrors() { // hook 文件加载失败:转录区提示(整层不生效)
+			c.notice("hook 规则未生效: " + e)
+		}
+	}
 	for {
 		select {
 		case <-app.StopCh():
@@ -1131,6 +1157,10 @@ func (c *ChatApp) Run() error {
 			c.onMcpUpdate()
 			c.drainNotices()
 			app.Render()
+		case r := <-hookUpdates:
+			c.addHookRun(r)
+			c.drainNotices()
+			c.redraw()
 		case r := <-c.loginDone:
 			c.drainNotices() // 授权链接先于结果通知显示
 			c.onLoginDone(r.name, r.err)
