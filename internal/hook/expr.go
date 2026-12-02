@@ -5,6 +5,7 @@ package hook
 import (
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"regexp"
 	"strconv"
 	"strings"
@@ -254,12 +255,12 @@ const (
 )
 
 type literal struct {
-	kind  litKind
-	s     string
-	n     float64
-	b     bool
-	isInt bool  // 数字字面量没有小数点:按整数比较,保留精度
-	i     int64 // isInt 时的整数值
+	kind    litKind
+	s       string
+	b       bool
+	isInt   bool   // 数字字面量没有小数点:按整数比较
+	i       int64  // isInt 时的整数值
+	numText string // 小数字面量的原文:按十进制精确比较,不经 float64 舍入
 }
 
 // cmpNode 一个比较:字段 op 字面量。=~ 的正则与 ~= 的 glob 在加载时准备好。
@@ -289,6 +290,8 @@ func (n *cmpNode) eval(c Context) bool {
 }
 
 // equals 按字面量类型比较;ok=false 表示字段的运行时类型与字面量不同或字段缺失。
+// 数字一律经 big.Float 精确比较:整数不经 float64 舍入,小数字面量按十进制原文解析,
+// 9007199254740993 与 9007199254740992 不会因为舍入而相等。
 func (n *cmpNode) equals(v any) (eq, ok bool) {
 	switch n.lit.kind {
 	case litString:
@@ -298,74 +301,60 @@ func (n *cmpNode) equals(v any) (eq, ok bool) {
 		b, ok := v.(bool)
 		return b == n.lit.b, ok
 	}
+	lit := new(big.Float)
 	if n.lit.isInt {
-		if i, ok := toInt(v); ok {
-			return i == n.lit.i, true
-		}
-		if isFloat(v) {
-			f, _ := toFloat(v)
-			return f == float64(n.lit.i), true
-		}
-		// 整数字面量通不过整数值(如超出 int64 的 uint64):视为类型不符
+		lit.SetInt64(n.lit.i)
+	} else if _, _, err := lit.Parse(n.lit.numText, 10); err != nil {
 		return false, false
 	}
-	f, ok := toFloat(v)
-	return ok && f == n.lit.n, ok
+	val, ok := bigValue(v)
+	if !ok {
+		return false, false
+	}
+	return val.Cmp(lit) == 0, true
 }
 
-// isFloat 报告值是否为浮点类型(整数字面量只对浮点值回退到浮点比较)。
-func isFloat(v any) bool {
+// bigValue 把 Context 里的数值精确转成 big.Float;非数值返回 ok=false。
+func bigValue(v any) (*big.Float, bool) {
+	f := new(big.Float)
 	switch x := v.(type) {
-	case float32, float64:
-		return true
+	case int:
+		f.SetInt64(int64(x))
+	case int8:
+		f.SetInt64(int64(x))
+	case int16:
+		f.SetInt64(int64(x))
+	case int32:
+		f.SetInt64(int64(x))
+	case int64:
+		f.SetInt64(x)
+	case uint:
+		f.SetUint64(uint64(x))
+	case uint8:
+		f.SetUint64(uint64(x))
+	case uint16:
+		f.SetUint64(uint64(x))
+	case uint32:
+		f.SetUint64(uint64(x))
+	case uint64:
+		f.SetUint64(x)
+	case float32:
+		f.SetFloat64(float64(x))
+	case float64:
+		f.SetFloat64(x)
 	case json.Number:
-		return strings.ContainsAny(string(x), ".eE")
+		if i, err := x.Int64(); err == nil {
+			f.SetInt64(i)
+		} else if _, _, err := f.Parse(x.String(), 10); err != nil {
+			return nil, false
+		}
+	default:
+		return nil, false
 	}
-	return false
+	return f, true
 }
 
 func (n *cmpNode) cmps() []*cmpNode { return []*cmpNode{n} }
-
-// toInt 把 Context 里的整数值统一成 int64(浮点值不算整数)。
-func toInt(v any) (int64, bool) {
-	switch x := v.(type) {
-	case int:
-		return int64(x), true
-	case int64:
-		return x, true
-	case int32:
-		return int64(x), true
-	case uint64:
-		if x <= 1<<63-1 {
-			return int64(x), true
-		}
-		return 0, false
-	case json.Number:
-		i, err := x.Int64()
-		return i, err == nil
-	}
-	return 0, false
-}
-
-// toFloat 把 Context 里可能出现的数值类型统一成 float64。
-func toFloat(v any) (float64, bool) {
-	switch f := v.(type) {
-	case float64:
-		return f, true
-	case float32:
-		return float64(f), true
-	case int:
-		return float64(f), true
-	case int64:
-		return float64(f), true
-	case uint64:
-		return float64(f), true
-	case json.Number:
-		n, err := f.Float64()
-		return n, err == nil
-	}
-	return 0, false
-}
 
 // ────────────────────────────── 解析 ──────────────────────────────
 
@@ -521,13 +510,12 @@ func numberLiteral(text string) (literal, error) {
 		if err != nil {
 			return literal{}, fmt.Errorf("数字字面量 %q 超出整数范围", text)
 		}
-		return literal{kind: litNumber, isInt: true, i: i, n: float64(i)}, nil
+		return literal{kind: litNumber, isInt: true, i: i, numText: text}, nil
 	}
-	f, err := strconv.ParseFloat(text, 64)
-	if err != nil {
+	if _, _, err := new(big.Float).Parse(text, 10); err != nil {
 		return literal{}, fmt.Errorf("数字字面量 %q 无效", text)
 	}
-	return literal{kind: litNumber, n: f}, nil
+	return literal{kind: litNumber, numText: text}, nil
 }
 
 // compileExpr 解析并按事件校验:字段须存在且是标量,=~ 与 ~= 只用于字符串。

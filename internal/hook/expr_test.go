@@ -2,7 +2,6 @@ package hook
 
 import (
 	"encoding/json"
-	"errors"
 	"testing"
 )
 
@@ -89,16 +88,29 @@ func TestCompileExprOperators(t *testing.T) {
 }
 
 func TestCompileExprNumberPrecision(t *testing.T) {
-	ctx := Context{"tool_input": map[string]any{"id": int64(9007199254740992), "f": 2.5, "big": uint64(1 << 63)}}
+	ctx := Context{"tool_input": map[string]any{
+		"id": int64(9007199254740992), "f": 2.5, "big": uint64(1 << 63),
+		"count": int32(2), "fl": float32(2), "u": uint(3), "jn": json.Number("9007199254740992"),
+	}}
 	for src, want := range map[string]bool{
-		`tool_input.id == 9007199254740993`:     false,
-		`tool_input.id == 9007199254740992`:     true,
-		`tool_input.id != 9007199254740993`:     true,
-		`tool_input.id != 9007199254740992`:     false,
-		`tool_input.f == 2.5`:                   true,
-		`tool_input.f == 2`:                     false,
-		`tool_input.big == 9223372036854775807`: false, // 超出 int64 的运行时值不与整数字面量匹配
-		`tool_input.big != 9223372036854775807`: false, // 类型不符的 != 同样为假
+		`tool_input.id == 9007199254740993`:       false,
+		`tool_input.id == 9007199254740992`:       true,
+		`tool_input.id != 9007199254740993`:       true,
+		`tool_input.id != 9007199254740992`:       false,
+		`tool_input.f == 2.5`:                     true,
+		`tool_input.f == 2`:                       false,
+		`tool_input.big == 9223372036854775807`:   false, // uint64 全范围精确比较
+		`tool_input.big != 9223372036854775807`:   true,
+		`tool_input.big == 9223372036854775808.0`: true,  // 小数字面量按原文精确解析,能匹配 2^63
+		`tool_input.id == 9007199254740993.0`:     false, // 小数字面量按十进制原文精确比较,不随 float64 舍入
+		`tool_input.id == 9007199254740992.0`:     true,
+		`tool_input.jn == 9007199254740993.0`:     false,
+		`tool_input.jn == 9007199254740992`:       true,
+		`tool_input.count == 2`:                   true, // int32 走整数路径
+		`tool_input.count == 2.0`:                 true, // 也走小数路径
+		`tool_input.fl == 2`:                      true,
+		`tool_input.u == 3`:                       true,
+		`tool_input.f == 2.50`:                    true,
 	} {
 		n, err := compileExpr(src, PreToolUse)
 		if err != nil {
@@ -212,20 +224,5 @@ func TestLookup(t *testing.T) {
 		if got := lookup(c, p); got != nil {
 			t.Errorf("%s 应为 nil,得到 %v", p, got)
 		}
-	}
-}
-
-func TestToFloat(t *testing.T) {
-	for _, v := range []any{float64(2), int(2), int64(2), uint64(2), json.Number("2"), float32(2)} {
-		if f, ok := toFloat(v); !ok || f != 2 {
-			t.Errorf("%T: %v %v", v, f, ok)
-		}
-	}
-	if _, ok := toFloat("2"); ok {
-		t.Error("字符串不是数字")
-	}
-	var err error = errors.New("x")
-	if _, ok := toFloat(err); ok {
-		t.Error("error 不是数字")
 	}
 }

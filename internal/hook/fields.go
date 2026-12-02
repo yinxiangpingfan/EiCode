@@ -99,12 +99,15 @@ func fieldOf(ev Event, path string) (fieldType, bool) {
 	if path == "" {
 		return 0, false
 	}
-	root, rest, _ := strings.Cut(path, ".")
+	root, rest, hasDot := strings.Cut(path, ".")
+	if hasDot && rest == "" {
+		return 0, false // 形如 tool_name. 的空子路径
+	}
 	t, ok := eventFields[ev][root]
 	if !ok {
 		t, ok = commonFields[root]
 	}
-	if !ok || rest == "" {
+	if !ok || !hasDot {
 		return t, ok
 	}
 	if t != fObject || strings.Contains(rest, ".") {

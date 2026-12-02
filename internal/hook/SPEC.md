@@ -84,9 +84,9 @@ hooks:
 | pre_tool_use | `tool_name`、`tool_input`(对象)、`nested`、`parent_tool`、`perm_rule` |
 | post_tool_use | 同上,另加 `is_error`、`result_preview`(≤2 KiB)、`duration_ms`、`spill` |
 | user_prompt_submit | `user_text` |
-| stop | `end_reason`、`error`、`model_calls`、`usage` |
+| stop | `end_reason`、`error`、`model_calls`、`usage`(对象:`input_tokens`、`output_tokens`、`cached_tokens`、`cache_write_tokens`、`elapsed_ms`,均为数字) |
 | pre_model_request | `request_kind`、`history_messages` |
-| post_model_request | `assistant_text`、`tool_calls`、`usage` |
+| post_model_request | `assistant_text`、`tool_calls`、`usage`(同上) |
 | session_start | `source` |
 | post_compact | `trigger`、`before_tokens`、`after_tokens` |
 
@@ -101,9 +101,12 @@ hooks:
   布尔字面量;`==`/`!=` 按字面量类型比较,`=~`/`~=` 只用于字符串;不做大小比较。
 - 逻辑组合用 `&&`、`||` 与括号,`&&` 优先于 `||`(与 C 和 Go 相同)。加载时编译成求值树,
   正则预编译。
-- 条件只能引用标量字段:`tool_input.<参数名>` 是标量,`tool_input` 对象与 `tool_calls` 数组只作
-  模板与 stdin 数据。引用事件没有的字段、或字段类型与操作符不符,加载时报错并定位到规则——
-  写错的规则在加载时暴露,不会变成一条永不触发的规则。
+- 条件只能引用标量字段:`tool_input.<参数名>` 是标量(参数名开放),`usage.<子字段>` 限上表五个,
+  `tool_input` 对象与 `tool_calls` 数组只作模板与 stdin 数据。引用事件没有的字段、或字段类型
+  与操作符或字面量不符,加载时报错并定位到规则——写错的规则在加载时暴露,不会变成一条永不触发
+  的规则。数字比较按十进制原文精确进行(整数字面量不转 float64,`9007199254740993` 不等于
+  `9007199254740992`);字段缺失或类型不符时 `==` 与 `!=` 都为假。`if` 省略才是无条件,显式
+  空串报错。
 
 ## 动作
 
