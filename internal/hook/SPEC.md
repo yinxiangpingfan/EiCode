@@ -3,7 +3,7 @@ id: eicode-hook
 parent: eicode-arch
 type: module-design
 title: Hook 规则引擎
-status: draft
+status: active
 depends-on: [eicode-prompts, eicode-perm, eicode-store]
 ---
 
