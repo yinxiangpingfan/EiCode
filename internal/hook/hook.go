@@ -201,7 +201,9 @@ func (e *Engine) fireBackground(ctx context.Context, ev Event, c Context, rules 
 	go func() {
 		defer close(ch)
 		defer e.startupWG.Done()
-		e.fireSync(bg, ev, c, rules) // 运行记录由 fireSync 经 emit 交给 sink
+		for _, run := range e.fireSync(bg, ev, c, rules).Runs { // 后台事件没有调用方接收 Outcome,记录经 sink 投递
+			e.emit(run)
+		}
 	}()
 }
 
@@ -239,14 +241,14 @@ func (e *Engine) fireSync(ctx context.Context, ev Event, c Context, rules []*rul
 			if r.Reject {
 				run.Status = statusDenied
 			}
-			out.Runs = append(out.Runs, run)
-			e.emit(run)
+			out.Runs = append(out.Runs, run) // 同步记录交给触发方(agent 经 EventHook 交给 TUI),不走 sink
+			logRun(run)
 		}
 		// 只拦截、没有动作的规则也要留一条记录,转录区才看得到这次拒绝
 		if r.Reject && len(r.Actions) == 0 {
 			run := Run{RuleID: r.ID, Event: ev, Status: statusDenied}
 			out.Runs = append(out.Runs, run)
-			e.emit(run)
+			logRun(run)
 		}
 	}
 	out.Reason = clip(out.Reason, 2<<10)

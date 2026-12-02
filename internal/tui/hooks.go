@@ -56,6 +56,7 @@ func (c *ChatApp) addHookRun(r HookRun) {
 	c.sealReply()
 	c.chat.follow = true
 	c.chat.append(msgView{Hook: &hookView{ID: r.RuleID, Event: r.Event, Actions: r.Actions, Status: r.Status, Output: r.Output, ElapsedMS: r.ElapsedMS}})
+	c.redraw()
 }
 
 // hooksReport /hooks 的报告文本。

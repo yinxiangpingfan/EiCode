@@ -1160,7 +1160,7 @@ func (c *ChatApp) Run() error {
 		case r := <-hookUpdates:
 			c.addHookRun(r)
 			c.drainNotices()
-			app.Render()
+			c.redraw()
 		case r := <-c.loginDone:
 			c.drainNotices() // 授权链接先于结果通知显示
 			c.onLoginDone(r.name, r.err)
