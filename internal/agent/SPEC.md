@@ -13,9 +13,9 @@ ReAct 循环与工具执行调度;对 TUI 只暴露事件 channel,不暴露 Prov
 
 ## 边界
 
-- 拥有：Run 循环（档位、轮数预算、终止语义）、工具分批调度与权限判定接入（`eicode-perm` 引擎:拒绝回灌/询问挂起/放行执行）、审批询问与应答路由、复合工具内部嵌套调用的判定/审批/执行与记录、对 TUI 的事件契约、系统提示词（稳定模块 + 会话级 MCP server 段）与运行时补充消息的注入（Plan 节奏、git 变更探测与补发、MCP server 变化、触顶收尾）、会话级上下文来源（`ContextSource`,每请求前现取 → `Request.Prefix`）、每次请求前调用 `eicode-compact` 执行两层压缩流水线（**L1 只生成请求视图；L2 只压缩模型上下文，完整会话保留原始消息**）、API 上下文超限时的响应式紧急压缩重试、手动压缩入口（`Agent.Compact(ctx, history, focus, prefix…)`，`focus` 为 `/compact` 后的可选压缩说明，空则走默认摘要；说明只透传给本次摘要请求，不创建用户轮、不写入历史）。
-- 依赖：llm(Provider/消息类型/结束信号)、tool(Registry 与 NestedCaller)、compact(两层压缩与熔断)、logx、`eicode-prompts`(内置模型文案)、`eicode-envsnap`(环境采集与 git 探测)。不依赖 mcp/codemode:MCP server 摘要经 `MCPSource`、嵌套调用的执行入口经 `ToolExecutor` 由 cmd 注入。
-- 不做：权限判定语义(在 perm 引擎)、子 agent 委派、压缩算法与摘要策略细节(在 `eicode-compact`)、MCP 连接与脚本执行(在 mcp/codemode)。
+- 拥有：Run 循环（档位、轮数预算、终止语义）、工具分批调度与权限判定接入（`eicode-perm` 引擎:拒绝回灌/询问挂起/放行执行）、审批询问与应答路由、复合工具内部嵌套调用的判定/审批/执行与记录、对 TUI 的事件契约、系统提示词（稳定模块 + 会话级 MCP server 段）与运行时补充消息的注入（Plan 节奏、git 变更探测与补发、MCP server 变化、触顶收尾）、会话级上下文来源（`ContextSource`,每请求前现取 → `Request.Prefix`）、每次请求前调用 `eicode-compact` 执行两层压缩流水线（**L1 只生成请求视图；L2 只压缩模型上下文，完整会话保留原始消息**）、API 上下文超限时的响应式紧急压缩重试、手动压缩入口（`Agent.Compact(ctx, history, focus, prefix…)`，`focus` 为 `/compact` 后的可选压缩说明，空则走默认摘要；说明只透传给本次摘要请求，不创建用户轮、不写入历史）、`eicode-hook` 的接入（引擎由 agent 持有：pre_tool_use 在权限硬拒绝之后、审批之前运行并可拒绝；post_tool_use、用户轮起止、每次请求前后、压缩完成的触发；注入投递队列在请求边界排空）。
+- 依赖：llm(Provider/消息类型/结束信号)、tool(Registry 与 NestedCaller)、compact(两层压缩与熔断)、hook(规则引擎)、logx、`eicode-prompts`(内置模型文案)、`eicode-envsnap`(环境采集与 git 探测)。不依赖 mcp/codemode:MCP server 摘要经 `MCPSource`、嵌套调用的执行入口经 `ToolExecutor` 由 cmd 注入。
+- 不做：权限判定语义(在 perm 引擎)、hook 规则的解析/求值/执行(在 `eicode-hook`)、子 agent 委派、压缩算法与摘要策略细节(在 `eicode-compact`)、MCP 连接与脚本执行(在 mcp/codemode)。
 
 ## 上下文压缩接入
 
@@ -35,6 +35,13 @@ ReAct 循环与工具执行调度;对 TUI 只暴露事件 channel,不暴露 Prov
   - Git 以模型历史中最后出现的 Git 状态补充或环境快照为比较基线，包括追加在旧轮次之后的快照；恢复会话不重排历史。探测失败不补发也不更新基线。状态未知、补充无法解析或基线可能已被压缩替换时，下次有效探测补报当前状态；已有可用基线且状态相同则不重复。没有环境历史的独立调用沿用内存基线。`Origin=env` 消息由 `eicode-envsnap` 采集，Agent 不改写。
 - cmd 的 `ContextSource` 在普通请求与超限重试前提供 `Request.Prefix`，适配器将其放在 `<env>` 之后。内容为 `eicode-instructions`、`eicode-memory` 管理的会话快照，独立于 `Turn`、L1、L2 和持久化。打开或切换会话时刷新快照，信任与记忆开关控制后续请求可见的内容。
 
+## Hook 接入
+
+- 引擎由 agent 持有(`eicode-hook`),agent 负责循环内的七个触发点:`user_prompt_submit`(Run 开始,紧随用户输入)、`stop`(TurnDone 前,带终止原因)、`pre_model_request`(Request 组装完毕、调用 Provider 之前;`request_kind` 区分 normal/final/retry,触顶收尾与超限重试也触发)、`post_model_request`(Done 之后、派发工具之前)、`pre_tool_use`/`post_tool_use`、`post_compact`(压缩成功后)。`app_start`/`app_exit` 由 cmd 触发,`session_start` 由 TUI 经回调交给 cmd。
+- **工具派发顺序**:perm.Evaluate → Deny 直接回灌(不触发 hook)→ `hook.Fire(pre_tool_use)` → 有 reject 则以 `hook.<id>` 作为 ruleId、拼接原因回灌错误结果,不弹审批 → 否则按 perm 判定(Ask 挂起、Allow 执行)。嵌套调用走同一路径,上下文带 `nested` 与 `parent_tool`。hook 超时或失败按放行处理(fail-open),运行记录随事件流交付。
+- **注入投递**:hook Outcome 里的 reminder 进入投递队列,只在请求边界排空——工具结果追加完毕之后、下一次 `Provider.Stream` 之前——以 `<system-reminder>` user 消息(Origin=reminder)追加并随 Turn 落盘;`post_model_request` 的注入不会插在助手消息与 tool_result 之间。`stop`、`post_compact` 的注入排在下一轮轮首;首轮请求前等待在途的 `app_start`/`session_start` hook(最多到各自超时)。
+- **运行记录**:每次 hook 运行以 `EventHook`(规则 id、事件、动作类型、耗时、ok/failed/denied、stdout/stderr 摘要)随事件流交付,TUI 画一行;拒绝证据经 `perm_rule`/`perm_reason` 随 ToolResult 落盘。ctx 取消时在途的同步 hook 一起取消,按失败处理。
+
 ## 嵌套调用
 
 复合工具(如 `eicode-codemode`)执行期间经 ctx 里的 `tool.NestedCaller` 调用其它工具:runner 把调用器放进工具执行的 ctx,每次嵌套调用与直接调用走同一条判定链——deny 回灌、ask 挂起等审批(审批卡与直接调用相同,外层工具行保持运行中)、allow 执行——最后交给 cmd 注入的 `ToolExecutor`。没有执行入口时调用以「不可用」失败。每次调用的名字、参数、结果、判定证据与耗时记入 `ToolResult.Calls`(随 `ToolEnd` 事件给 TUI、随会话落盘);`codemode` 的脚本源码随 `ToolEnd.ToolScript` 交付。`summarizeToolArgs` 对 codemode 用脚本首行作参数摘要。
@@ -45,7 +52,7 @@ ReAct 循环与工具执行调度;对 TUI 只暴露事件 channel,不暴露 Prov
 
 ## 事件契约(对 TUI)
 
-八种:User(轮首用户消息,供非 TUI 消费者;TUI 已自行渲染,不重复)、ThinkingDelta/TextDelta(透传)、ToolStart/ToolEnd(带 ToolID:并行时各行独立更新;Start 带原始参数及摘要,End 带多行结果、结果摘要、是否错误、耗时及**权限证据 ruleId/原因**;End 另带 `ToolScript`(codemode 脚本)、`ToolCalls`(嵌套调用记录,含每次带回的图片数)、`Spill`(超限结果的落盘路径)与 `ToolImages`(工具结果里的图片,随 ToolResult.Images 进模型))、ApprovalAsk/ApprovalDone(权限询问:agent 挂起该工具等应答;Done 带 once/always/reject/cancel/save_failed)、CompactPending(API 报上下文超限、即将紧急压缩的状态提示)、Compact(一次压缩完成:自动/响应式,随本轮事件流交付,带 Trigger/Summary/Messages/Dropped/KeptFrom,上层持久化并画分割线)、CompactDone(手动 `/compact` 的终止事件)、TurnDone(唯一终止事件:最终消息 + `Turn` 本轮新增消息切片 + 有效模型 History + 整轮累计 Usage + 终止原因 End,请求/协议错误附 Err)。channel 必关;消费者须消费到关闭,失联时事件被丢弃以避免 goroutine 泄漏。
+十二种:User(轮首用户消息,供非 TUI 消费者;TUI 已自行渲染,不重复)、ThinkingDelta/TextDelta(透传)、ToolStart/ToolEnd(带 ToolID:并行时各行独立更新;Start 带原始参数及摘要,End 带多行结果、结果摘要、是否错误、耗时及**权限证据 ruleId/原因**;End 另带 `ToolScript`(codemode 脚本)、`ToolCalls`(嵌套调用记录,含每次带回的图片数)、`Spill`(超限结果的落盘路径)与 `ToolImages`(工具结果里的图片,随 ToolResult.Images 进模型))、ApprovalAsk/ApprovalDone(权限询问:agent 挂起该工具等应答;Done 带 once/always/reject/cancel/save_failed)、CompactPending(API 报上下文超限、即将紧急压缩的状态提示)、Compact(一次压缩完成:自动/响应式,随本轮事件流交付,带 Trigger/Summary/Messages/Dropped/KeptFrom,上层持久化并画分割线)、CompactDone(手动 `/compact` 的终止事件)、Hook(一次 hook 运行:规则 id、事件、动作类型、耗时、状态 ok/failed/denied 与输出摘要,供转录区画一行)、TurnDone(唯一终止事件:最终消息 + `Turn` 本轮新增消息切片 + 有效模型 History + 整轮累计 Usage + 终止原因 End,请求/协议错误附 Err)。channel 必关;消费者须消费到关闭,失联时事件被丢弃以避免 goroutine 泄漏。
 
 `TurnDone.Turn` 是本轮完整原始消息，可追加到会话；`TurnDone.History` 是 L2 投影后的有效模型上下文，不能替代持久历史。两者均不含 L1 才生成的短预览。
 
