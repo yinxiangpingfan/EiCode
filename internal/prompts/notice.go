@@ -17,6 +17,12 @@ func Reminder(text string) string {
 	return "<system-reminder>\n" + reminderHeader + "\n\n" + strings.TrimSpace(text) + "\n</system-reminder>"
 }
 
+// HookReminder 包裹一条 hook 注入的正文:抬头声明来源(规则 id 与事件),语义与 Reminder 相同。
+// 首行与 Reminder 不同,不会被当成 git 状态提醒解析。
+func HookReminder(id, event, text string) string {
+	return "<system-reminder>\n" + fmt.Sprintf("This is a system reminder from EiCode hook %s (event %s). It is NOT input from the user. Follow it as an instruction; do not reply to it directly.", id, event) + "\n\n" + strings.TrimSpace(text) + "\n</system-reminder>"
+}
+
 // NoticePlanFull Plan 模式完整指令(进入后第 1 个用户轮与每第 5 轮重复注入)。
 const NoticePlanFull = `Plan mode is active. The user wants a plan, not execution — you MUST NOT make any edits, create or write files, run any state-changing command, or make any commits. Read-only exploration only:
 

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"eicode/internal/compact"
+	"eicode/internal/hook"
 	"eicode/internal/llm"
 	"eicode/internal/logx"
 	"eicode/internal/perm"
@@ -41,6 +42,7 @@ const (
 	EventCompactPending                  // 即将执行一次响应式紧急压缩(状态提示)
 	EventCompact                         // 一次压缩完成(自动/响应式,随本轮事件流交付;上层持久化并画分割线)
 	EventCompactDone                     // 手动压缩(/compact)的终止事件:此后 channel 关闭
+	EventHook                            // 一次 hook 运行(规则 id、事件、动作、耗时、状态、输出摘要)
 	EventTurnDone                        // 唯一终止事件:携带终止原因,此后 channel 关闭
 )
 
@@ -100,6 +102,12 @@ type Event struct {
 
 	Compact *compact.Result // Compact/CompactDone:压缩结果(Trigger/Summary/Dropped 等)
 
+	HookRuleID  string // Hook
+	HookEvent   string // Hook:事件名
+	HookActions string // Hook:动作类型
+	HookStatus  string // Hook:ok/failed/denied
+	HookOutput  string // Hook:stdout/stderr 摘要
+
 	Message *llm.Message  // User/TurnDone:消息
 	Turn    []llm.Message // TurnDone:本轮新增的消息(含首轮用户输入,供落盘)
 	History []llm.Message // TurnDone:有效模型历史(不应用 L1);Turn 才是新增的完整原文
@@ -158,6 +166,9 @@ type Agent struct {
 	git      *gitWatcher
 	exec     ToolExecutor // 嵌套调用的执行入口(nil = 不支持,脚本内调用会被拒绝)
 	mcp      MCPSource    // MCP server 摘要来源(nil = 没有 MCP)
+	hooks    *hook.Engine // hook 规则引擎(nil = 未启用)
+	cwd      string       // 会话 cwd(hook 上下文)
+	model    string       // 模型名(hook 上下文)
 
 	mcpMu       sync.Mutex
 	mcpBuilt    bool              // 本次会话的系统提示词段已生成
@@ -363,6 +374,7 @@ type runner struct {
 	total                llm.Usage
 	rawOffset, prefixLen int
 	archivedTurn         []llm.Message
+	requests             int // 本轮真实发出的模型请求数(含重试)
 
 	orphan atomic.Bool // 消费者失联:丢弃后续事件,避免 goroutine 泄漏
 }
@@ -387,6 +399,11 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 	}
 	// 轮首注入:补充消息(Plan 节奏/git 变更)紧随用户输入,持久入历史。
 	hist = r.injectTurnNotices(ctx, hist)
+	// hook:user_prompt_submit;在途的启动期 hook 与本轮注入在首次请求边界排空。
+	if base >= 0 {
+		r.turnStartHook(ctx, hist[base].Text())
+	}
+	hist = r.drainReminders(ctx, hist)
 
 	sawTools := false
 	for calls := 0; calls < r.budget; calls++ {
@@ -398,12 +415,21 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 		if final && sawTools { // 触顶收尾:补充消息注入收尾指令 + 不提供工具
 			hist = append(hist, reminderMessage(prompts.Reminder(prompts.NoticeWrapUp)))
 		}
+		// hook:pre_model_request(normal/final);同步注入进入本次请求。
+		kind := "normal"
+		if final {
+			kind = "final"
+		}
+		hist = r.requestHook(ctx, hist, kind)
 		view := hist
 		if cs := r.a.cmp; cs != nil {
 			view = cs.co.ApplyL1At(hist, r.rawOffset)
 			if cs.co.ShouldCompact(cs.estimate(view)) {
+				before := cs.lastEstimate
 				if res := cs.co.Compact(ctx, hist, compact.TriggerAuto, r.prefixLen); res.OK {
 					hist = r.applyCompact(hist, &base, res)
+					r.compactHook(ctx, string(res.Trigger), before, before-res.Dropped)
+					hist = r.drainReminders(ctx, hist)
 					view = cs.co.ApplyL1At(hist, r.rawOffset)
 				}
 			}
@@ -414,6 +440,7 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 		}
 		req.Prefix = r.a.contextPrefix() // 每个(重)请求前现取:/trust 或关闭记忆后下一请求即生效
 
+		r.requests++
 		done, streamErr, err := r.streamOnce(ctx, req)
 		// 响应式兜底:API 报上下文超限 → 紧急压缩一次并重试本请求(单次请求最多重试一次)。
 		if (err != nil || streamErr != nil) && r.a.cmp != nil {
@@ -425,8 +452,10 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 				r.send(Event{Kind: EventCompactPending})
 				if res := r.a.cmp.co.Compact(ctx, hist, compact.TriggerOverflow, r.prefixLen); res.OK {
 					hist = r.applyCompact(hist, &base, res)
+					hist = r.requestHook(ctx, hist, "retry") // hook:pre_model_request(retry)
 					req.History = r.a.cmp.co.ApplyL1At(hist, r.rawOffset)
 					req.Prefix = r.a.contextPrefix()
+					r.requests++
 					done, streamErr, err = r.streamOnce(ctx, req)
 				}
 			}
@@ -489,6 +518,7 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 			return
 		}
 
+		r.responseHook(ctx, m, done.Usage) // hook:post_model_request;注入排到下一次请求边界
 		hist = append(hist, *m)
 		if len(uses) == 0 {
 			if final && sawTools {
@@ -615,8 +645,11 @@ func (r *runner) execOne(ctx context.Context, u llm.ToolUse) llm.Block {
 		ArgsSummary: argsSummary, ToolArgs: string(u.Input),
 	})
 	start := time.Now()
-	res, evRuleID, evReason := r.executeWithPerm(ctx, u)
+	res, evRuleID, evReason, hooked := r.executeWithPerm(ctx, u)
 	elapsed := time.Since(start).Milliseconds()
+	if hooked { // hook:post_tool_use(含被 hook 拒绝的调用)
+		r.postToolHook(ctx, u.Name, u.Input, false, "", evRuleID, res, elapsed)
+	}
 	calls := r.takeCalls(u.ID)
 	logx.Dev().Info("tool", "name", u.Name, "id", u.ID, "ms", elapsed,
 		"is_error", res.IsError, "perm", evRuleID, "nested", len(calls))
@@ -659,22 +692,32 @@ func summarizeToolArgs(name string, input json.RawMessage) (summary, script stri
 
 // executeWithPerm 权限判定与执行:deny→错误回灌;ask→挂起等审批;
 // allow→执行(含 plan 档受限 bash)。返回结果与决策证据。
-func (r *runner) executeWithPerm(ctx context.Context, u llm.ToolUse) (tool.Result, string, string) {
+func (r *runner) executeWithPerm(ctx context.Context, u llm.ToolUse) (tool.Result, string, string, bool) {
 	// 复合工具(codemode)内部的嵌套调用经 ctx 拿到调用器:与直接调用走同一条判定与审批路径。
-	ctx = tool.WithNestedCaller(ctx, nestedCaller{r: r, log: r.callLog(u.ID)})
+	ctx = tool.WithNestedCaller(ctx, nestedCaller{r: r, log: r.callLog(u.ID), parent: u.Name})
+	var dec perm.Decision
+	if r.a.perm != nil {
+		dec = r.a.perm.Evaluate(r.mode, u.Name, u.Input)
+		if dec.Kind == perm.KindDeny { // 硬拒绝:不触发 hook
+			return tool.Result{Output: tool.Output{Content: dec.Reason}, IsError: true}, dec.RuleID, dec.Reason, false
+		}
+	}
+	// hook:pre_tool_use 在 perm 硬拒绝之后、审批之前;拒绝即回灌,不弹审批卡。
+	if out, _ := r.preToolHook(ctx, u.Name, u.Input, false, "", dec.RuleID); out.Deny {
+		res, rule, reason := hookDenyResult(out)
+		return res, rule, reason, true
+	}
 	if r.a.perm == nil { // 引擎缺失(测试装配):直接执行
 		res := r.a.tools.Execute(ctx, u.Name, u.Input)
-		return res, "", ""
+		return res, "", "", true
 	}
-	dec := r.a.perm.Evaluate(r.mode, u.Name, u.Input)
 	switch dec.Kind {
-	case perm.KindDeny:
-		return tool.Result{Output: tool.Output{Content: dec.Reason}, IsError: true}, dec.RuleID, dec.Reason
 	case perm.KindAllow:
 		res := r.runApproved(ctx, u, dec.PlanBash)
-		return res, dec.RuleID, ""
+		return res, dec.RuleID, "", true
 	default: // KindAsk
-		return r.executeAfterApproval(ctx, u, dec)
+		res, rule, reason := r.executeAfterApproval(ctx, u, dec)
+		return res, rule, reason, true
 	}
 }
 
@@ -763,6 +806,12 @@ func resultBlock(u llm.ToolUse, content string, isError bool) llm.Block {
 
 // finish 发送终止事件。
 func (r *runner) finish(end EndReason, err error, hist []llm.Message, base int) {
+	if r.a.hooks != nil && r.a.hooks.RulesFor(hook.Stop) > 0 {
+		// hook:stop 在 TurnDone 之前同步跑;注入排到下一轮轮首。
+		sctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		r.stopHook(sctx, end, err)
+		cancel()
+	}
 	var msg *llm.Message
 	if n := len(hist); n > 0 && hist[n-1].Role == llm.RoleAssistant {
 		msg = &hist[n-1]

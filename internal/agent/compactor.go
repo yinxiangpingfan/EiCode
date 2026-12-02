@@ -130,6 +130,9 @@ func (a *Agent) Compact(ctx context.Context, history []llm.Message, focus string
 		ev := Event{Kind: EventCompactDone, Err: res.Err}
 		if ok {
 			ev.Compact = &res
+			if a.hooks != nil {
+				(&runner{a: a}).compactHook(ctx, string(res.Trigger), 0, 0) // 手动压缩没有轮次上下文:会话 id 为空
+			}
 		} else if res.Err == nil {
 			ev.Err = fmt.Errorf("没有可压缩的旧历史")
 		}
