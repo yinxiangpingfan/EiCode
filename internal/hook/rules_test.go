@@ -180,6 +180,11 @@ hooks:
 	if len(errs) != 2 {
 		t.Errorf("应报两处错误: %v", errs)
 	}
+	// 显式空 if 的错误文案要告诉作者怎么改成无条件
+	_, errs = parseHooks([]byte("hooks:\n  - { id: a, event: stop, if: \"\" }"), "hooks.yaml", "user", map[string]string{})
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "if 不能为空") {
+		t.Errorf("显式空 if 应报「不能为空」: %v", errs)
+	}
 }
 
 func TestParseHooksIDUniqueAcrossLayers(t *testing.T) {
