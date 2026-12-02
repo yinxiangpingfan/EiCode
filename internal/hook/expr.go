@@ -216,7 +216,8 @@ func (l *lexer) lexIdent() (token, error) {
 		}
 		l.pos += size
 		if l.pos < len(l.src) && l.src[l.pos] == '.' {
-			if l.pos+1 >= len(l.src) || !isIdentStart(rune(l.src[l.pos+1])) {
+			next, _ := utf8.DecodeRuneInString(l.src[l.pos+1:])
+			if l.pos+1 >= len(l.src) || !isIdentStart(next) {
 				return token{}, fmt.Errorf("位置 %d: 字段路径的 . 后面必须是字段名", l.pos)
 			}
 			l.pos++
@@ -253,10 +254,12 @@ const (
 )
 
 type literal struct {
-	kind litKind
-	s    string
-	n    float64
-	b    bool
+	kind  litKind
+	s     string
+	n     float64
+	b     bool
+	isInt bool  // 数字字面量没有小数点:按整数比较,保留精度
+	i     int64 // isInt 时的整数值
 }
 
 // cmpNode 一个比较:字段 op 字面量。=~ 的正则与 ~= 的 glob 在加载时准备好。
@@ -277,25 +280,72 @@ func (n *cmpNode) eval(c Context) bool {
 		s, ok := v.(string)
 		return ok && perm.GlobMatch(n.lit.s, s)
 	}
-	var eq bool
+	// 字段缺失或类型不符时 == 与 != 都为假:!= 只对有效的比较结果取反。
+	eq, ok := n.equals(v)
+	if n.op == "!=" {
+		return ok && !eq
+	}
+	return ok && eq
+}
+
+// equals 按字面量类型比较;ok=false 表示字段的运行时类型与字面量不同或字段缺失。
+func (n *cmpNode) equals(v any) (eq, ok bool) {
 	switch n.lit.kind {
 	case litString:
 		s, ok := v.(string)
-		eq = ok && s == n.lit.s
+		return s == n.lit.s, ok
 	case litBool:
 		b, ok := v.(bool)
-		eq = ok && b == n.lit.b
-	case litNumber:
-		f, ok := toFloat(v)
-		eq = ok && f == n.lit.n
+		return b == n.lit.b, ok
 	}
-	if n.op == "!=" {
-		return !eq
+	if n.lit.isInt {
+		if i, ok := toInt(v); ok {
+			return i == n.lit.i, true
+		}
+		if isFloat(v) {
+			f, _ := toFloat(v)
+			return f == float64(n.lit.i), true
+		}
+		// 整数字面量通不过整数值(如超出 int64 的 uint64):视为类型不符
+		return false, false
 	}
-	return eq
+	f, ok := toFloat(v)
+	return ok && f == n.lit.n, ok
+}
+
+// isFloat 报告值是否为浮点类型(整数字面量只对浮点值回退到浮点比较)。
+func isFloat(v any) bool {
+	switch x := v.(type) {
+	case float32, float64:
+		return true
+	case json.Number:
+		return strings.ContainsAny(string(x), ".eE")
+	}
+	return false
 }
 
 func (n *cmpNode) cmps() []*cmpNode { return []*cmpNode{n} }
+
+// toInt 把 Context 里的整数值统一成 int64(浮点值不算整数)。
+func toInt(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true
+	case int64:
+		return x, true
+	case int32:
+		return int64(x), true
+	case uint64:
+		if x <= 1<<63-1 {
+			return int64(x), true
+		}
+		return 0, false
+	case json.Number:
+		i, err := x.Int64()
+		return i, err == nil
+	}
+	return 0, false
+}
 
 // toFloat 把 Context 里可能出现的数值类型统一成 float64。
 func toFloat(v any) (float64, bool) {
@@ -440,39 +490,44 @@ func (p *parser) parsePrimary() (exprNode, error) {
 		return nil, err
 	}
 	switch {
-	case op.text == "=~" && lit.kind == tokRegex:
+	case op.text == "=~" && (lit.kind == tokRegex || lit.kind == tokString):
 		re, err := regexp.Compile(lit.text)
 		if err != nil {
 			return nil, fmt.Errorf("位置 %d: 正则无法编译: %v", lit.pos, err)
 		}
 		node.re, node.lit = re, literal{kind: litString, s: lit.text}
-	case op.text == "~=" && (lit.kind == tokString || lit.kind == tokNumber):
+	case op.text == "~=" && lit.kind == tokString:
 		node.lit = literal{kind: litString, s: lit.text}
 	case (op.text == "==" || op.text == "!=") && lit.kind == tokString:
 		node.lit = literal{kind: litString, s: lit.text}
 	case (op.text == "==" || op.text == "!=") && lit.kind == tokNumber:
-		f, err := strconv.ParseFloat(lit.text, 64)
+		l, err := numberLiteral(lit.text)
 		if err != nil {
-			return nil, fmt.Errorf("位置 %d: 数字字面量无效", lit.pos)
+			return nil, fmt.Errorf("位置 %d: %v", lit.pos, err)
 		}
-		node.lit = literal{kind: litNumber, n: f}
+		node.lit = l
 	case (op.text == "==" || op.text == "!=") && lit.kind == tokBool:
 		node.lit = literal{kind: litBool, b: lit.text == "true"}
-	case lit.kind == tokString && (op.text == "=~" || op.text == "~="):
-		// 正则与 glob 也接受引号字符串,便于在 YAML 里写
-		if op.text == "=~" {
-			re, err := regexp.Compile(lit.text)
-			if err != nil {
-				return nil, fmt.Errorf("位置 %d: 正则无法编译: %v", lit.pos, err)
-			}
-			node.re, node.lit = re, literal{kind: litString, s: lit.text}
-		} else {
-			node.lit = literal{kind: litString, s: lit.text}
-		}
 	default:
 		return nil, fmt.Errorf("位置 %d: 操作符 %s 后面的字面量类型不对(得到 %q)", lit.pos, op.text, lit.text)
 	}
 	return node, nil
+}
+
+// numberLiteral 解析数字字面量:没有小数点的按 int64 保留精度,否则按 float64。
+func numberLiteral(text string) (literal, error) {
+	if !strings.ContainsAny(text, ".eE") {
+		i, err := strconv.ParseInt(text, 10, 64)
+		if err != nil {
+			return literal{}, fmt.Errorf("数字字面量 %q 超出整数范围", text)
+		}
+		return literal{kind: litNumber, isInt: true, i: i, n: float64(i)}, nil
+	}
+	f, err := strconv.ParseFloat(text, 64)
+	if err != nil {
+		return literal{}, fmt.Errorf("数字字面量 %q 无效", text)
+	}
+	return literal{kind: litNumber, n: f}, nil
 }
 
 // compileExpr 解析并按事件校验:字段须存在且是标量,=~ 与 ~= 只用于字符串。

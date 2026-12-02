@@ -87,8 +87,14 @@ var eventFields = map[Event]map[string]fieldType{
 	PostCompact:  {"trigger": fString, "before_tokens": fNumber, "after_tokens": fNumber},
 }
 
+// usageFields `usage` 对象的子字段(stop / post_model_request)。
+var usageFields = map[string]fieldType{
+	"input_tokens": fNumber, "output_tokens": fNumber, "cached_tokens": fNumber,
+	"cache_write_tokens": fNumber, "elapsed_ms": fNumber,
+}
+
 // fieldOf 查事件 ev 上字段 path 的类型;第二个返回值说明字段是否存在。
-// 对象字段的子路径(a.b)按 fAny 返回;数组字段没有子路径。
+// 只有工具参数(tool_input.<参数名>)的子路径是开放的,按 fAny 返回;usage 的子字段固定。
 func fieldOf(ev Event, path string) (fieldType, bool) {
 	if path == "" {
 		return 0, false
@@ -101,8 +107,15 @@ func fieldOf(ev Event, path string) (fieldType, bool) {
 	if !ok || rest == "" {
 		return t, ok
 	}
-	if t == fObject {
+	if t != fObject || strings.Contains(rest, ".") {
+		return 0, false
+	}
+	switch root {
+	case "tool_input":
 		return fAny, true
+	case "usage":
+		sub, ok := usageFields[rest]
+		return sub, ok
 	}
 	return 0, false
 }

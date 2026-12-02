@@ -7,24 +7,29 @@ import (
 )
 
 func TestParseExprPrecedence(t *testing.T) {
-	// a || b && c 等价于 a || (b && c):a 为假、b 为假、c 为真时整体为假;b 为真时为真。
-	ctx := Context{"a": false, "b": false, "c": true}
+	// a=true b=false c=false:a || b && c 为真(&& 优先,等价于 a || (b && c));若错解成 (a || b) && c 则为假。
+	ctx := Context{"a": true, "b": false, "c": false}
 	n, err := parseExpr(`a == true || b == true && c == true`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n.eval(ctx) {
-		t.Fatal("a || b && c 在 a=false b=false 时应为假(&& 优先于 ||)")
-	}
-	ctx["b"] = true
 	if !n.eval(ctx) {
-		t.Fatal("b=true 时 a || b && c 应为真")
+		t.Error("a || b && c 在 a=true c=false 时应为真(&& 优先于 ||)")
 	}
-	// 括号改变优先级:(a || b) && c
+	// 显式括号改变分组:(a || b) && c 为假;忽略括号的解析器会得到真。
 	n, _ = parseExpr(`(a == true || b == true) && c == true`)
-	ctx["a"], ctx["b"] = false, false
 	if n.eval(ctx) {
-		t.Fatal("(a || b) && c 在 a=b=false 时应为假")
+		t.Error("(a || b) && c 在 a=true c=false 时应为假")
+	}
+	// 再用 b || a && c(a=false b=true)区分:正确为真,错解成 (b || a) && c 为假。
+	ctx["a"], ctx["b"], ctx["c"] = false, true, false
+	n, _ = parseExpr(`b == true || a == true && c == true`)
+	if !n.eval(ctx) {
+		t.Error("b || a && c 在 a=false b=true c=false 时应为真")
+	}
+	ctx["c"] = true
+	if !n.eval(ctx) {
+		t.Error("b || a && c 在 c=true 时应为真")
 	}
 }
 
@@ -66,8 +71,8 @@ func TestCompileExprOperators(t *testing.T) {
 	if _, err := compileExpr(`tool_name contains "rm"`, PreToolUse); err == nil {
 		t.Error("未知操作符应解析失败")
 	}
-	// 不存在的字段:加载校验拒绝;只经 parseExpr 时求值为不相等
-	for src, want := range map[string]bool{`missing_field == "x"`: false, `missing_field != "x"`: true} {
+	// 不存在的字段:加载校验拒绝;只经 parseExpr 时 == 与 != 都为假(不对缺失值取反)
+	for src, want := range map[string]bool{`missing_field == "x"`: false, `missing_field != "x"`: false} {
 		if _, err := compileExpr(src, PreToolUse); err == nil {
 			t.Errorf("%s: 不存在的字段应校验失败", src)
 		}
@@ -75,6 +80,64 @@ func TestCompileExprOperators(t *testing.T) {
 		if got := n.eval(ctx); got != want {
 			t.Errorf("%s: got %v want %v", src, got, want)
 		}
+	}
+	// 类型不符的 != 也不命中:tool_input.timeout_ms 是数字,与字符串比较无论 == 还是 != 都为假
+	n, _ := parseExpr(`tool_input.timeout_ms != "5000"`)
+	if n.eval(ctx) {
+		t.Error("类型不符的 != 应为假")
+	}
+}
+
+func TestCompileExprNumberPrecision(t *testing.T) {
+	ctx := Context{"tool_input": map[string]any{"id": int64(9007199254740992), "f": 2.5, "big": uint64(1 << 63)}}
+	for src, want := range map[string]bool{
+		`tool_input.id == 9007199254740993`:     false,
+		`tool_input.id == 9007199254740992`:     true,
+		`tool_input.id != 9007199254740993`:     true,
+		`tool_input.id != 9007199254740992`:     false,
+		`tool_input.f == 2.5`:                   true,
+		`tool_input.f == 2`:                     false,
+		`tool_input.big == 9223372036854775807`: false, // 超出 int64 的运行时值不与整数字面量匹配
+		`tool_input.big != 9223372036854775807`: false, // 类型不符的 != 同样为假
+	} {
+		n, err := compileExpr(src, PreToolUse)
+		if err != nil {
+			t.Fatalf("%s: %v", src, err)
+		}
+		if got := n.eval(ctx); got != want {
+			t.Errorf("%s: got %v want %v", src, got, want)
+		}
+	}
+	if _, err := compileExpr(`tool_name ~= 123`, PreToolUse); err == nil {
+		t.Error("~= 的右值只能是字符串")
+	}
+	if _, err := compileExpr(`tool_name == 99999999999999999999`, PreToolUse); err == nil {
+		t.Error("超出 int64 的整数字面量应报错")
+	}
+}
+
+func TestCompileExprUnicodeParam(t *testing.T) {
+	n, err := compileExpr(`tool_input.שם == "x"`, PreToolUse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !n.eval(Context{"tool_input": map[string]any{"שם": "x"}}) {
+		t.Error("unicode 参数名应能取值")
+	}
+}
+
+func TestFieldOfUsageSubfields(t *testing.T) {
+	if _, ok := fieldOf(Stop, "usage.input_tokens"); !ok {
+		t.Error("usage.input_tokens 应存在")
+	}
+	if _, ok := fieldOf(Stop, "usage.input_toknes"); ok {
+		t.Error("拼错的 usage 子字段应被拒绝")
+	}
+	if _, ok := fieldOf(Stop, "usage.input_tokens.x"); ok {
+		t.Error("usage 子字段没有更深层")
+	}
+	if _, ok := fieldOf(PreToolUse, "tool_input.x.y"); ok {
+		t.Error("tool_input 只开放一层子路径")
 	}
 }
 
@@ -85,6 +148,7 @@ func TestCompileExprFieldCatalog(t *testing.T) {
 		PostToolUse:      {`duration_ms =~ /1/`, `is_error == "true"`, `tool_input == 1`},
 		PreModelRequest:  {`history_messages == "3"`},
 		UserPromptSubmit: {`user_text == 3`, `nested == true`},
+		Stop:             {`usage.input_toknes == 10`, `usage == 1`},
 	}
 	for ev, srcs := range bad {
 		for _, src := range srcs {
