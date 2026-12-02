@@ -335,6 +335,9 @@ func globMatch(pattern, subj string) bool {
 	return globSegs(strings.Split(pattern, "/"), strings.Split(subj, "/"))
 }
 
+// GlobMatch 导出路径形通配匹配供 hook 引擎的条件表达式复用(与规则匹配同一实现)。
+func GlobMatch(pattern, subj string) bool { return globMatch(pattern, subj) }
+
 func globSegs(pat, s []string) bool {
 	if len(pat) == 0 {
 		return len(s) == 0

@@ -1,0 +1,528 @@
+// expr.go 规则的条件表达式(`if`):字段 == != =~ ~= 字面量,用 && || 与括号组合,
+// && 优先于 ||。加载时解析成求值树并按事件的字段目录校验;正则预编译。
+package hook
+
+import (
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"eicode/internal/perm"
+)
+
+// Context 一次事件触发的上下文;字段路径 a.b.c 对应嵌套 map 的键。
+type Context map[string]any
+
+// lookup 按路径取值;任一层不存在返回 nil。
+func lookup(c Context, path string) any {
+	var cur any = map[string]any(c)
+	for _, seg := range strings.Split(path, ".") {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil
+		}
+		if cur, ok = m[seg]; !ok {
+			return nil
+		}
+	}
+	return cur
+}
+
+// ────────────────────────────── 词法 ──────────────────────────────
+
+type tokKind int
+
+const (
+	tokEOF tokKind = iota
+	tokIdent
+	tokString
+	tokNumber
+	tokRegex
+	tokBool
+	tokOp
+	tokLParen
+	tokRParen
+)
+
+type token struct {
+	kind tokKind
+	text string
+	pos  int
+}
+
+type lexer struct {
+	src string
+	pos int
+}
+
+func (l *lexer) next() (token, error) {
+	for l.pos < len(l.src) && unicode.IsSpace(rune(l.src[l.pos])) {
+		l.pos++
+	}
+	if l.pos >= len(l.src) {
+		return token{kind: tokEOF, pos: l.pos}, nil
+	}
+	start := l.pos
+	ch := l.src[l.pos]
+	switch {
+	case ch == '(':
+		l.pos++
+		return token{kind: tokLParen, text: "(", pos: start}, nil
+	case ch == ')':
+		l.pos++
+		return token{kind: tokRParen, text: ")", pos: start}, nil
+	case ch == '"' || ch == '\'':
+		return l.lexString(ch)
+	case ch == '/':
+		return l.lexRegex()
+	case ch == '=' || ch == '!' || ch == '~' || ch == '&' || ch == '|':
+		if l.pos+1 >= len(l.src) {
+			return token{}, fmt.Errorf("位置 %d: 不完整的运算符 %q", start, string(ch))
+		}
+		two := l.src[l.pos : l.pos+2]
+		switch two {
+		case "==", "!=", "=~", "~=", "&&", "||":
+			l.pos += 2
+			return token{kind: tokOp, text: two, pos: start}, nil
+		}
+		return token{}, fmt.Errorf("位置 %d: 无法识别的运算符(从 %q 开始)", start, two)
+	case ch == '-' || (ch >= '0' && ch <= '9'):
+		return l.lexNumber()
+	case isIdentStart(rune(ch)):
+		return l.lexIdent()
+	}
+	return token{}, fmt.Errorf("位置 %d: 意外字符 %q", start, string(ch))
+}
+
+func (l *lexer) lexString(quote byte) (token, error) {
+	start := l.pos
+	l.pos++
+	var b strings.Builder
+	for l.pos < len(l.src) {
+		ch := l.src[l.pos]
+		switch ch {
+		case quote:
+			l.pos++
+			return token{kind: tokString, text: b.String(), pos: start}, nil
+		case '\\':
+			if l.pos+1 >= len(l.src) {
+				return token{}, fmt.Errorf("位置 %d: 字符串字面量没有结束", start)
+			}
+			l.pos++
+			switch l.src[l.pos] {
+			case 'n':
+				b.WriteByte('\n')
+			case 't':
+				b.WriteByte('\t')
+			case 'r':
+				b.WriteByte('\r')
+			case '\\':
+				b.WriteByte('\\')
+			case '"':
+				b.WriteByte('"')
+			case '\'':
+				b.WriteByte('\'')
+			default:
+				return token{}, fmt.Errorf("位置 %d: 字符串里无法识别的转义 \\%c", l.pos-1, l.src[l.pos])
+			}
+			l.pos++
+		case '\n':
+			return token{}, fmt.Errorf("位置 %d: 字符串字面量不能跨行", start)
+		default:
+			b.WriteByte(ch)
+			l.pos++
+		}
+	}
+	return token{}, fmt.Errorf("位置 %d: 字符串字面量没有结束", start)
+}
+
+func (l *lexer) lexRegex() (token, error) {
+	start := l.pos
+	l.pos++
+	var b strings.Builder
+	for l.pos < len(l.src) {
+		ch := l.src[l.pos]
+		switch ch {
+		case '/':
+			l.pos++
+			return token{kind: tokRegex, text: b.String(), pos: start}, nil
+		case '\\':
+			if l.pos+1 >= len(l.src) {
+				return token{}, fmt.Errorf("位置 %d: 正则字面量没有结束", start)
+			}
+			if l.src[l.pos+1] == '/' {
+				b.WriteByte('/')
+			} else {
+				b.WriteByte('\\')
+				b.WriteByte(l.src[l.pos+1])
+			}
+			l.pos += 2
+		case '\n':
+			return token{}, fmt.Errorf("位置 %d: 正则字面量不能跨行", start)
+		default:
+			b.WriteByte(ch)
+			l.pos++
+		}
+	}
+	return token{}, fmt.Errorf("位置 %d: 正则字面量没有结束", start)
+}
+
+func (l *lexer) lexNumber() (token, error) {
+	start := l.pos
+	if l.src[l.pos] == '-' {
+		l.pos++
+	}
+	digits := false
+	for l.pos < len(l.src) && l.src[l.pos] >= '0' && l.src[l.pos] <= '9' {
+		digits = true
+		l.pos++
+	}
+	if l.pos < len(l.src) && l.src[l.pos] == '.' {
+		l.pos++
+		frac := false
+		for l.pos < len(l.src) && l.src[l.pos] >= '0' && l.src[l.pos] <= '9' {
+			frac = true
+			l.pos++
+		}
+		if !frac {
+			return token{}, fmt.Errorf("位置 %d: 小数点后面没有数字", start)
+		}
+	}
+	if !digits {
+		return token{}, fmt.Errorf("位置 %d: 数字字面量没有数字", start)
+	}
+	return token{kind: tokNumber, text: l.src[start:l.pos], pos: start}, nil
+}
+
+func isIdentStart(r rune) bool {
+	return r == '_' || unicode.IsLetter(r)
+}
+
+func isIdentPart(r rune) bool {
+	return r == '_' || r == '-' || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+// lexIdent 读一个字段路径:a、a.b、tool_input.command;true/false 是布尔字面量。
+func (l *lexer) lexIdent() (token, error) {
+	start := l.pos
+	for l.pos < len(l.src) {
+		r, size := utf8.DecodeRuneInString(l.src[l.pos:])
+		if size == 0 || !isIdentPart(r) {
+			break
+		}
+		l.pos += size
+		if l.pos < len(l.src) && l.src[l.pos] == '.' {
+			if l.pos+1 >= len(l.src) || !isIdentStart(rune(l.src[l.pos+1])) {
+				return token{}, fmt.Errorf("位置 %d: 字段路径的 . 后面必须是字段名", l.pos)
+			}
+			l.pos++
+		}
+	}
+	text := l.src[start:l.pos]
+	if text == "true" || text == "false" {
+		return token{kind: tokBool, text: text, pos: start}, nil
+	}
+	return token{kind: tokIdent, text: text, pos: start}, nil
+}
+
+// ────────────────────────────── 语法树与求值 ──────────────────────────────
+
+type exprNode interface {
+	eval(c Context) bool
+	cmps() []*cmpNode
+}
+
+type orNode struct{ l, r exprNode }
+type andNode struct{ l, r exprNode }
+
+func (n *orNode) eval(c Context) bool  { return n.l.eval(c) || n.r.eval(c) }
+func (n *andNode) eval(c Context) bool { return n.l.eval(c) && n.r.eval(c) }
+func (n *orNode) cmps() []*cmpNode     { return append(n.l.cmps(), n.r.cmps()...) }
+func (n *andNode) cmps() []*cmpNode    { return append(n.l.cmps(), n.r.cmps()...) }
+
+type litKind int
+
+const (
+	litString litKind = iota
+	litNumber
+	litBool
+)
+
+type literal struct {
+	kind litKind
+	s    string
+	n    float64
+	b    bool
+}
+
+// cmpNode 一个比较:字段 op 字面量。=~ 的正则与 ~= 的 glob 在加载时准备好。
+type cmpNode struct {
+	field string
+	op    string
+	lit   literal
+	re    *regexp.Regexp
+}
+
+func (n *cmpNode) eval(c Context) bool {
+	v := lookup(c, n.field)
+	switch n.op {
+	case "=~":
+		s, ok := v.(string)
+		return ok && n.re != nil && n.re.MatchString(s)
+	case "~=":
+		s, ok := v.(string)
+		return ok && perm.GlobMatch(n.lit.s, s)
+	}
+	var eq bool
+	switch n.lit.kind {
+	case litString:
+		s, ok := v.(string)
+		eq = ok && s == n.lit.s
+	case litBool:
+		b, ok := v.(bool)
+		eq = ok && b == n.lit.b
+	case litNumber:
+		f, ok := toFloat(v)
+		eq = ok && f == n.lit.n
+	}
+	if n.op == "!=" {
+		return !eq
+	}
+	return eq
+}
+
+func (n *cmpNode) cmps() []*cmpNode { return []*cmpNode{n} }
+
+// toFloat 把 Context 里可能出现的数值类型统一成 float64。
+func toFloat(v any) (float64, bool) {
+	switch f := v.(type) {
+	case float64:
+		return f, true
+	case float32:
+		return float64(f), true
+	case int:
+		return float64(f), true
+	case int64:
+		return float64(f), true
+	case uint64:
+		return float64(f), true
+	case json.Number:
+		n, err := f.Float64()
+		return n, err == nil
+	}
+	return 0, false
+}
+
+// ────────────────────────────── 解析 ──────────────────────────────
+
+type parser struct {
+	lx   *lexer
+	peek *token
+}
+
+func (p *parser) next() (token, error) {
+	if p.peek != nil {
+		t := *p.peek
+		p.peek = nil
+		return t, nil
+	}
+	return p.lx.next()
+}
+
+func (p *parser) expect(kind tokKind, text string) (token, error) {
+	t, err := p.next()
+	if err != nil {
+		return t, err
+	}
+	if t.kind != kind || (text != "" && t.text != text) {
+		return t, fmt.Errorf("位置 %d: 期望 %s,得到 %q", t.pos, text, t.text)
+	}
+	return t, nil
+}
+
+// parseExpr 解析一条 if 表达式;空串表示无条件(返回 nil)。
+func parseExpr(src string) (exprNode, error) {
+	if strings.TrimSpace(src) == "" {
+		return nil, nil
+	}
+	p := &parser{lx: &lexer{src: src}}
+	n, err := p.parseOr()
+	if err != nil {
+		return nil, err
+	}
+	t, err := p.next()
+	if err != nil {
+		return nil, err
+	}
+	if t.kind != tokEOF {
+		return nil, fmt.Errorf("位置 %d: 多出的 %q", t.pos, t.text)
+	}
+	return n, nil
+}
+
+// parseOr: and ( '||' and )* —— && 优先于 ||。
+func (p *parser) parseOr() (exprNode, error) {
+	l, err := p.parseAnd()
+	if err != nil {
+		return nil, err
+	}
+	for {
+		t, err := p.next()
+		if err != nil {
+			return nil, err
+		}
+		if t.kind != tokOp || t.text != "||" {
+			p.peek = &t
+			return l, nil
+		}
+		r, err := p.parseAnd()
+		if err != nil {
+			return nil, err
+		}
+		l = &orNode{l: l, r: r}
+	}
+}
+
+func (p *parser) parseAnd() (exprNode, error) {
+	l, err := p.parsePrimary()
+	if err != nil {
+		return nil, err
+	}
+	for {
+		t, err := p.next()
+		if err != nil {
+			return nil, err
+		}
+		if t.kind != tokOp || t.text != "&&" {
+			p.peek = &t
+			return l, nil
+		}
+		r, err := p.parsePrimary()
+		if err != nil {
+			return nil, err
+		}
+		l = &andNode{l: l, r: r}
+	}
+}
+
+func (p *parser) parsePrimary() (exprNode, error) {
+	t, err := p.next()
+	if err != nil {
+		return nil, err
+	}
+	if t.kind == tokLParen {
+		n, err := p.parseOr()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(tokRParen, ")"); err != nil {
+			return nil, err
+		}
+		return n, nil
+	}
+	if t.kind != tokIdent {
+		return nil, fmt.Errorf("位置 %d: 期望字段名,得到 %q", t.pos, t.text)
+	}
+	op, err := p.next()
+	if err != nil {
+		return nil, err
+	}
+	if op.kind != tokOp || op.text == "&&" || op.text == "||" {
+		return nil, fmt.Errorf("位置 %d: 字段 %s 后面期望比较操作符(== != =~ ~=),得到 %q", op.pos, t.text, op.text)
+	}
+	node := &cmpNode{field: t.text, op: op.text}
+	lit, err := p.next()
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case op.text == "=~" && lit.kind == tokRegex:
+		re, err := regexp.Compile(lit.text)
+		if err != nil {
+			return nil, fmt.Errorf("位置 %d: 正则无法编译: %v", lit.pos, err)
+		}
+		node.re, node.lit = re, literal{kind: litString, s: lit.text}
+	case op.text == "~=" && (lit.kind == tokString || lit.kind == tokNumber):
+		node.lit = literal{kind: litString, s: lit.text}
+	case (op.text == "==" || op.text == "!=") && lit.kind == tokString:
+		node.lit = literal{kind: litString, s: lit.text}
+	case (op.text == "==" || op.text == "!=") && lit.kind == tokNumber:
+		f, err := strconv.ParseFloat(lit.text, 64)
+		if err != nil {
+			return nil, fmt.Errorf("位置 %d: 数字字面量无效", lit.pos)
+		}
+		node.lit = literal{kind: litNumber, n: f}
+	case (op.text == "==" || op.text == "!=") && lit.kind == tokBool:
+		node.lit = literal{kind: litBool, b: lit.text == "true"}
+	case lit.kind == tokString && (op.text == "=~" || op.text == "~="):
+		// 正则与 glob 也接受引号字符串,便于在 YAML 里写
+		if op.text == "=~" {
+			re, err := regexp.Compile(lit.text)
+			if err != nil {
+				return nil, fmt.Errorf("位置 %d: 正则无法编译: %v", lit.pos, err)
+			}
+			node.re, node.lit = re, literal{kind: litString, s: lit.text}
+		} else {
+			node.lit = literal{kind: litString, s: lit.text}
+		}
+	default:
+		return nil, fmt.Errorf("位置 %d: 操作符 %s 后面的字面量类型不对(得到 %q)", lit.pos, op.text, lit.text)
+	}
+	return node, nil
+}
+
+// compileExpr 解析并按事件校验:字段须存在且是标量,=~ 与 ~= 只用于字符串。
+func compileExpr(src string, ev Event) (exprNode, error) {
+	n, err := parseExpr(src)
+	if err != nil {
+		return nil, fmt.Errorf("if 表达式无效: %v", err)
+	}
+	if n == nil {
+		return nil, nil
+	}
+	for _, c := range n.cmps() {
+		t, ok := fieldOf(ev, c.field)
+		if !ok {
+			return nil, fmt.Errorf("事件 %s 没有字段 %q", ev, c.field)
+		}
+		if t == fObject || t == fArray {
+			return nil, fmt.Errorf("字段 %q 是%s,条件只能引用标量字段(可写 %s.<子字段>)", c.field, t, c.field)
+		}
+		if (c.op == "=~" || c.op == "~=") && t != fString && t != fAny {
+			return nil, fmt.Errorf("操作符 %s 只用于字符串字段,%q 是%s", c.op, c.field, t)
+		}
+		if c.op == "==" || c.op == "!=" {
+			if !literalMatches(t, c.lit.kind) {
+				return nil, fmt.Errorf("字段 %q 是%s,不能与%s字面量比较", c.field, t, c.lit.kind)
+			}
+		}
+	}
+	return n, nil
+}
+
+// literalMatches 字段类型与 ==/!= 右值字面量是否同类;fAny 在运行时按实际值比较。
+func literalMatches(t fieldType, k litKind) bool {
+	switch t {
+	case fString:
+		return k == litString
+	case fNumber:
+		return k == litNumber
+	case fBool:
+		return k == litBool
+	}
+	return true
+}
+
+func (k litKind) String() string {
+	switch k {
+	case litString:
+		return "字符串"
+	case litNumber:
+		return "数字"
+	}
+	return "布尔"
+}
