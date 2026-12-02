@@ -18,8 +18,12 @@ def zh(text):
 
 
 def call(name, args, call_id):
+    return call_json(name, json.dumps(args), call_id)
+
+
+def call_json(name, arguments, call_id):
     return {"tool_calls": [{"id": call_id, "index": 0, "type": "function",
-                           "function": {"name": name, "arguments": json.dumps(args)}}]}, "tool_calls"
+                           "function": {"name": name, "arguments": arguments}}]}, "tool_calls"
 
 
 class HookModel:
@@ -35,6 +39,13 @@ class HookModel:
                        if m["role"] == "user" and not m["content"].startswith("<system-reminder>")), None)
         if last["role"] == "tool" and "E2E_RM_DENY" in last["content"]:
             return output("AFTERDENYOK")
+        if prompt in self.numeric_writes:
+            if last["role"] == "tool":
+                return output("NUMERICWRITEDONE")
+            number, path = self.numeric_writes[prompt]
+            args = json.dumps({"path": path, "content": "fixture\n"})
+            args = args[:-1] + ', "n": ' + number + "}"
+            return call_json("write", args, "call_" + path.split(".")[0])
         if prompt == "delete it":
             return call("bash", {"command": "rm -rf ./build"}, "call_rm")
         if prompt == "write it":
@@ -47,6 +58,7 @@ class HookModel:
 
     def __init__(self):
         self.requests = []
+        self.numeric_writes = {}
 
 
 USER_HOOKS = """hooks:
@@ -83,6 +95,7 @@ class HooksE2E(unittest.TestCase):
     launch = CompactE2E.launch
     archives = CompactE2E.archives
     records = CompactE2E.records
+    turn = CompactE2E.turn
 
     def setUp(self):
         CompactE2E.setUp(self)
@@ -137,6 +150,36 @@ class HooksE2E(unittest.TestCase):
             term.wait_for(lambda: b"SAWPROJECTOK" in term.screen, "project reminder reached the model")
             term.send("/hooks")
             term.wait_for(lambda: b"project" in term.screen and zh("1 条规则") in term.screen, "project layer loaded in /hooks")
+
+    def test_zero_with_json_exponent_is_denied(self):
+        hooks = self.home / ".eicode" / "hooks.yaml"
+        hooks.write_text('''hooks:
+  - id: deny-zero
+    event: pre_tool_use
+    if: tool_name == "write" && tool_input.n == 0
+    reject: true
+    reason: "E2E_ZERO_DENIED"
+''')
+        self.model.numeric_writes = {
+            "write plain zero": ("0", "plain.txt"),
+            "write exponent zero": ("0e-400", "exponent.txt"),
+            "write nonzero": ("1e0", "nonzero.txt"),
+        }
+        with self.launch() as term:
+            for prompt, (number, path) in self.model.numeric_writes.items():
+                record = self.turn(term, prompt)
+                results = [b for m in record["messages"] for b in m["blocks"] if b["kind"] == "tool_result"]
+                self.assertEqual(len(results), 1)
+                result = results[0]
+                with self.subTest(number=number):
+                    if path == "nonzero.txt":
+                        self.assertFalse(result.get("is_error"))
+                        self.assertEqual((self.project / path).read_text(), "fixture\n")
+                    else:
+                        self.assertTrue(result.get("is_error"), result)
+                        self.assertEqual(result["perm_rule"], "hook.deny-zero")
+                        self.assertEqual(result["content"], "E2E_ZERO_DENIED")
+                        self.assertFalse((self.project / path).exists())
 
     def test_hooks_file_errors_are_reported(self):
         (self.home / ".eicode" / "hooks.yaml").write_text("hooks:\n  - { id: broken, event: nope }\n")

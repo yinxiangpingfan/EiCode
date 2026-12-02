@@ -3,6 +3,7 @@ package hook
 import (
 	"encoding/json"
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -160,6 +161,36 @@ func TestCompileExprNumberPrecision(t *testing.T) {
 	}
 	if _, err := compileExpr(`tool_input.id == 18446744073709551616`, PreToolUse); err == nil {
 		t.Error("超出 uint64 的整数字面量应报错")
+	}
+}
+
+func TestCompileExprNormalizesJSONExponents(t *testing.T) {
+	for _, tt := range []struct {
+		input, literal string
+		match          bool
+		valid          bool
+	}{
+		{"0", "0", true, true},
+		{"0e-400", "0", true, true},
+		{"-0.00E+99999999999999999999", "0", true, true},
+		{"1" + strings.Repeat("0", 400) + "e-400", "1", true, true},
+		{"0." + strings.Repeat("0", 400) + "1E+401", "1", true, true},
+		{"-1200.00e-3", "-1.2", true, true},
+		{"1.01e0", "1", false, true},
+		{"1e-400", "0", false, false},
+		{"1e309", "0", false, false},
+		{"[0]", "0", false, false},
+	} {
+		ctx := Context{"tool_input": map[string]any{"n": json.Number(tt.input)}}
+		for op, want := range map[string]bool{"==": tt.match, "!=": tt.valid && !tt.match} {
+			n, err := compileExpr("tool_input.n "+op+" "+tt.literal, PreToolUse)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := n.eval(ctx); got != want {
+				t.Errorf("%s %s %s = %v, want %v", tt.input, op, tt.literal, got, want)
+			}
+		}
 	}
 }
 

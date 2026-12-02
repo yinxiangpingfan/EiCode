@@ -345,20 +345,48 @@ func decimalFloat(value float64, bits int) *big.Rat {
 
 func jsonNumberValue(value json.Number) *big.Rat {
 	text := value.String()
-	if !json.Valid([]byte(text)) {
+	if text == "" || (text[0] != '-' && (text[0] < '0' || text[0] > '9')) ||
+		strings.TrimSpace(text) != text || !json.Valid([]byte(text)) {
 		return nil
 	}
-	if _, err := value.Float64(); err != nil {
-		return nil
+
+	mantissa, exponentText, hasExponent := strings.Cut(strings.ToLower(text), "e")
+	mantissa, negative := strings.CutPrefix(mantissa, "-")
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := whole + fraction
+	significant := strings.Trim(digits, "0")
+	if significant == "" {
+		return new(big.Rat)
 	}
-	if i := strings.IndexAny(text, "eE"); i >= 0 {
-		// Limit exponent expansion before constructing the rational denominator.
-		exponent, err := strconv.Atoi(text[i+1:])
-		if err != nil || exponent < -324 || exponent > 324 {
+
+	// Bound the normalized exponent. Zeros already present in the mantissa
+	// can cancel a large written exponent without increasing the expansion.
+	exponent := 0
+	if hasExponent {
+		var err error
+		exponent, err = strconv.Atoi(exponentText)
+		if err != nil {
 			return nil
 		}
 	}
-	r, _ := new(big.Rat).SetString(text)
+	leadingZeros := len(digits) - len(strings.TrimLeft(digits, "0"))
+	offset := len(whole) - leadingZeros - 1
+	const maxExponent = 324
+	if exponent < -maxExponent-offset || exponent > maxExponent-offset {
+		return nil
+	}
+	normalized := significant[:1]
+	if len(significant) > 1 {
+		normalized += "." + significant[1:]
+	}
+	if negative {
+		normalized = "-" + normalized
+	}
+	normalized += "e" + strconv.Itoa(exponent+offset)
+	if _, err := strconv.ParseFloat(normalized, 64); err != nil {
+		return nil
+	}
+	r, _ := new(big.Rat).SetString(normalized)
 	return r
 }
 
