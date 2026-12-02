@@ -23,7 +23,7 @@ TUI 里所有 `/` 开头的输入都经本包解析与分发。`Builtins` 声明
 
 执行类型（`Mode`）：
 
-- **Local**：只读查询，结果以界面通知呈现（`/help`、`/status`、`/permissions`）。
+- **Local**：只读查询，结果以界面通知呈现（`/help`、`/status`、`/permissions`、`/hooks`）。
 - **UI**：经控制接口改变界面或会话状态（`/new`、`/mode`、`/trust`、`/compact`、`/exit` …）。带查询与操作两种形式的命令按操作注册，`/mcp` 由 `Validate` 区分子命令。
 - **Prompt**：用预设内容与参数生成用户文本，走普通对话入口发送。
 

@@ -20,6 +20,7 @@ parent: eicode-arch
 
 - `Reminder(text)` 统一包裹：`<system-reminder>` 标签 + 固定抬头（声明非用户输入、不直接回复）。
 - 注入时机与持久化归 `eicode-agent`。Git 状态在环境快照和系统补充消息中用同一格式描述；恢复时可从已持久化的快照或提醒提取状态，认得旧版提醒文案。
+- Hook 注入：`HookReminder(id, event, text)` 包裹 hook 注入的正文，抬头声明来源（规则 id 与事件）、非用户输入、不直接回复；`inject` 动作的静态文本与 `command` 动作标 `inject: true` 的 stdout 共用这一种包裹。注入时机与持久化归 `eicode-agent`，投递队列归 `eicode-hook`。
 
 ## 会话级上下文（Request.Prefix）
 
