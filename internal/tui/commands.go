@@ -27,7 +27,7 @@ func (c *ChatApp) commandActions() command.Actions {
 		NewSession: c.newSession, Resume: c.resumeCommand, Rename: c.renameCommand, Compact: c.compactNow,
 		EnterPlan: c.enterPlan, ExitPlan: c.exitPlan, SetMode: c.modeCommand,
 		ValidMode:         func(s string) bool { _, ok := perm.ParseMode(s); return ok },
-		PermissionsReport: c.permissionsReport, StatusReport: c.statusReport,
+		PermissionsReport: c.permissionsReport, StatusReport: c.statusReport, HooksReport: c.hooksReport,
 		Trust: c.trustProject, Skip: c.skipTrustPrompt, Memory: c.memoryPrompt,
 		MCPReport: c.mcpReport, MCPLogin: c.mcpLogin, MCPLogout: c.mcpLogout, Exit: c.exit,
 	}

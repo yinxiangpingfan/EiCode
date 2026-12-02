@@ -15,6 +15,7 @@ type Actions struct {
 	SetMode           func(string)
 	PermissionsReport func() string
 	StatusReport      func() string
+	HooksReport       func() string
 	Trust             func()
 	Skip              func()
 	Memory            func()
@@ -61,6 +62,9 @@ func Builtins(a Actions) *Registry {
 	r.MustRegister(Spec{Name: "permissions", Aliases: []string{"perm"}, Mode: Local,
 		Desc: "查看当前权限档位、项目信任与三层规则来源", Validate: noArgs,
 		Run: report(a.PermissionsReport, "权限概览见上方 · /mode 切档 · /trust 信任")})
+	r.MustRegister(Spec{Name: "hooks", Mode: Local,
+		Desc: "查看 hook 规则的两层文件、生效规则数与最近一次加载错误", Validate: noArgs,
+		Run: report(a.HooksReport, "hook 规则见上方 · 修改文件后重启或 /trust 重载")})
 	r.MustRegister(Spec{Name: "status", Mode: Local,
 		Desc: "查看会话、档位、上下文估算、用量与 MCP/记忆概览", Validate: noArgs,
 		Run: report(a.StatusReport, "状态概览见上方")})

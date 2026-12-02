@@ -23,6 +23,7 @@ const (
 	noAction rowAction = iota
 	toggleTool
 	toggleThinking
+	toggleHook
 )
 
 type chatRow struct {
@@ -217,6 +218,33 @@ func (tr *transcript) renderEntry(v msgView, width int) []chatRow {
 		pad := max(0, (width-tui.StringWidth(label))/2)
 		rows = append(rows, chatRow{text: strings.Repeat(" ", pad) + clipLine(label, width), style: tui.NewStyle().Foreground(tui.Yellow).Dim()})
 		return append(rows, chatRow{})
+	}
+	if h := v.Hook; h != nil {
+		dim, red, yellow := tui.NewStyle().Dim(), tui.NewStyle().Foreground(tui.Red), tui.NewStyle().Foreground(tui.Yellow)
+		style, status := dim, h.Status
+		switch h.Status {
+		case "failed":
+			style, status = red, "失败"
+		case "denied":
+			style, status = yellow, "已拒绝"
+		}
+		arrow := "▸"
+		if h.Expanded {
+			arrow = "▾"
+		}
+		text := fmt.Sprintf("%s ⚙ hook %s · %s", arrow, h.ID, h.Event)
+		if h.Actions != "" {
+			text += " · " + h.Actions
+		}
+		text += " · " + status
+		if h.ElapsedMS > 0 {
+			text += fmt.Sprintf(" %.1fs", float64(h.ElapsedMS)/1000)
+		}
+		line(text, style, toggleHook)
+		if h.Expanded && h.Output != "" {
+			rows = appendPlain(rows, limitDetail(h.Output, 2000), "  ", width, dim)
+		}
+		return rows
 	}
 	if a := v.Approval; a != nil {
 		yellow := tui.NewStyle().Foreground(tui.Yellow).Bold()

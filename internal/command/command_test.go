@@ -384,3 +384,24 @@ func TestDiscoverHelpCompleteHints(t *testing.T) {
 		t.Fatalf("StatusHints = %v", hints)
 	}
 }
+
+// /hooks:只读报告走 Notice 与状态行;带参数按语法错误回退给模型。
+func TestHooksCommand(t *testing.T) {
+	r := Builtins(Actions{HooksReport: func() string { return "hook 规则: 2 条" }})
+	env := newEnv(r)
+	Dispatch(r, env, "/hooks")
+	if len(env.notices) != 1 || env.notices[0] != "hook 规则: 2 条" || len(env.statuses) != 1 || !strings.Contains(env.statuses[0], "/trust") {
+		t.Fatalf("通知与状态: %v %v", env.notices, env.statuses)
+	}
+	if spec, ok := r.Lookup("hooks"); !ok || spec.Mode != Local {
+		t.Fatalf("/hooks 应为 Local 命令: %+v %v", spec, ok)
+	}
+	env = newEnv(r)
+	Dispatch(r, env, "/hooks extra")
+	if len(env.submitted) != 1 || env.submitted[0] != "/hooks extra" {
+		t.Fatalf("带参数应原样发给模型: %v", env.submitted)
+	}
+	if len(env.notices) != 1 || !strings.Contains(env.notices[0], "/hooks") {
+		t.Fatalf("应提示用法: %v", env.notices)
+	}
+}
