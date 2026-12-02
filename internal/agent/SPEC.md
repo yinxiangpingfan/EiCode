@@ -41,6 +41,7 @@ ReAct 循环与工具执行调度;对 TUI 只暴露事件 channel,不暴露 Prov
 - **工具派发顺序**:perm.Evaluate → Deny 直接回灌(不触发 hook)→ `hook.Fire(pre_tool_use)` → 有 reject 则以 `hook.<id>` 作为 ruleId、拼接原因回灌错误结果,不弹审批 → 否则按 perm 判定(Ask 挂起、Allow 执行)。嵌套调用走同一路径,上下文带 `nested` 与 `parent_tool`。hook 超时或失败按放行处理(fail-open),运行记录随事件流交付。
 - **注入投递**:hook Outcome 里的 reminder 进入投递队列,只在请求边界排空——工具结果追加完毕之后、下一次 `Provider.Stream` 之前——以 `<system-reminder>` user 消息(Origin=reminder)追加并随 Turn 落盘;`post_model_request` 的注入不会插在助手消息与 tool_result 之间。`stop`、`post_compact` 的注入排在下一轮轮首;首轮请求前等待在途的 `app_start`/`session_start` hook(最多到各自超时)。
 - **运行记录**:每次 hook 运行以 `EventHook`(规则 id、事件、动作类型、耗时、ok/failed/denied、stdout/stderr 摘要)随事件流交付,TUI 画一行;拒绝证据经 `perm_rule`/`perm_reason` 随 ToolResult 落盘。ctx 取消时在途的同步 hook 一起取消,按失败处理。
+- `stop` 在 TurnDone 之前以 35 秒上限同步跑(各动作仍受各自超时约束);被 hook 拒绝的调用也触发 `post_tool_use`,perm 硬拒绝的不触发;手动 `/compact` 成功后的 `post_compact` 没有轮次上下文,会话 id 与 token 字段为空。
 
 ## 嵌套调用
 
