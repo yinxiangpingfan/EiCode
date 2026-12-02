@@ -18,8 +18,9 @@ depends-on: [eicode-prompts, eicode-perm, eicode-store]
 - 拥有:两层 `hooks.yaml` 的加载与校验、事件枚举与各事件的字段目录、`if` 表达式的解析与求值、
   动作执行(command / http / inject)、同步/异步/once/超时控制、拒绝判定(多规则合并)、
   注入投递队列、运行记录(供 TUI 一行展示与日志)、`/hooks` 所需的状态快照。
-  对外一个入口 `Fire(ctx, event, context) Outcome`:Outcome 含 Deny(规则 id 列表 + 拼接原因,
-  仅 pre_tool_use)、待投递的 reminder、本次运行记录;触发方决定 Outcome 怎么用。
+  对外两个入口:`Fire(ctx, event, context) Outcome`——Outcome 含 Deny(规则 id 列表 + 拼接原因,
+  仅 pre_tool_use)、本次同步产生的 reminder 与运行记录,触发方决定 Outcome 怎么用;`TakeReminders()`
+  取走到期的异步投递,触发方在请求边界调用。
 - 依赖:标准库、`eicode-prompts`(reminder 包裹)、`eicode-perm`(仅导出的 glob 匹配)、
   `eicode-store`(logx)。不 import agent/tui/mcp/codemode,不碰会话文件。
 - 不做:触发时机的选择(在 `eicode-agent`、cmd、TUI);权限判定语义(hook 在 perm 硬拒绝之后、
@@ -34,14 +35,17 @@ hooks:
   - id: no-rm-rf-system           # 必填,两层内唯一
     event: pre_tool_use           # 封闭枚举;一条规则只挂一个事件
     if: tool_name == "bash" && tool_input.command =~ /rm\s+-rf\s+(\/|~)(\s|$)/
-    reject: true                  # 只在 pre_tool_use;与 reason 成对
+    reject: true                  # 只在 pre_tool_use,与 reason 成对;该事件不允许 async/once
     reason: "禁止 rm -rf 系统路径:高危删除命令,已拦截"
-    once: false                   # 每会话一次;pre_tool_use 不允许
     timeout: 20                   # 秒,1–600;缺省按事件(见执行控制)
     action:                       # 列表,可并列多个
       - { type: command, command: "osascript -e 'display notification \"拦截了 rm -rf\"'" }
-      - { type: inject,  text: "刚写入了 {{tool_input.path}}。" }
-      - { type: http,    url: "http://127.0.0.1:7777/turn-done", body: '{"end_reason": "{{end_reason}}"}', async: true }
+  - id: turn-done-webhook
+    event: stop
+    once: false                   # 可选,每会话一次
+    action:
+      - { type: http, url: "http://127.0.0.1:7777/turn-done", method: POST,
+          body: '{"end_reason": "{{end_reason}}", "model_calls": {{model_calls}}}', async: true }
 ```
 
 - 文件:用户级 `~/.eicode/hooks.yaml`;项目级 `<工作树根>/.eicode/hooks.yaml` 须目录信任
