@@ -93,6 +93,20 @@ func roles(ms []llm.Message) []string {
 	return out
 }
 
+func TestHookToolInputPreservesJSONNumbers(t *testing.T) {
+	args := toolInputMap(json.RawMessage(`{"id":18446744073709551615,"rate":0.10000000000000001,"large":1e309}`))
+	for field, want := range map[string]json.Number{
+		"id": "18446744073709551615", "rate": "0.10000000000000001", "large": "1e309",
+	} {
+		if got := args[field]; got != want {
+			t.Errorf("%s = %v (%T), want json.Number(%q)", field, got, got, want)
+		}
+	}
+	if got := toolInputMap(json.RawMessage(`{"id":1} {"id":2}`)); len(got) != 0 {
+		t.Errorf("invalid input produced arguments: %v", got)
+	}
+}
+
 func TestHookRejectFeedsReasonBackToModel(t *testing.T) {
 	r := tool.NewRegistry(t.TempDir())
 	eng := newHookEngine(t, `

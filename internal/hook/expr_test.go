@@ -2,6 +2,7 @@ package hook
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 )
 
@@ -29,6 +30,13 @@ func TestParseExprPrecedence(t *testing.T) {
 	ctx["c"] = true
 	if !n.eval(ctx) {
 		t.Error("b || a && c 在 c=true 时应为真")
+	}
+	// a=false b=false c=true:a || b && c 为假——这是唯一能抓住「&& 忽略左操作数」的输入
+	// (若 && 只看右边就为真)。
+	ctx["a"], ctx["b"], ctx["c"] = false, false, true
+	n, _ = parseExpr(`a == true || b == true && c == true`)
+	if n.eval(ctx) {
+		t.Error("a || b && c 在 a=false b=false c=true 时应为假(&& 必须看左操作数)")
 	}
 }
 
@@ -91,26 +99,53 @@ func TestCompileExprNumberPrecision(t *testing.T) {
 	ctx := Context{"tool_input": map[string]any{
 		"id": int64(9007199254740992), "f": 2.5, "big": uint64(1 << 63),
 		"count": int32(2), "fl": float32(2), "u": uint(3), "jn": json.Number("9007199254740992"),
+		"fl64": float64(9007199254740992), "nan": math.NaN(), "inf": math.Inf(1), "badnum": json.Number("abc"),
+		"rate32": float32(0.1), "rate64": 0.1, "max": uint64(math.MaxUint64),
+		"nearMax": json.Number("18446744073709551614.9"), "overflow": json.Number("1e309"),
+		"tiny": json.Number("1e-999999999"), "exponent": json.Number("1e-1"),
 	}}
 	for src, want := range map[string]bool{
-		`tool_input.id == 9007199254740993`:       false,
-		`tool_input.id == 9007199254740992`:       true,
-		`tool_input.id != 9007199254740993`:       true,
-		`tool_input.id != 9007199254740992`:       false,
-		`tool_input.f == 2.5`:                     true,
-		`tool_input.f == 2`:                       false,
-		`tool_input.big == 9223372036854775807`:   false, // uint64 全范围精确比较
-		`tool_input.big != 9223372036854775807`:   true,
-		`tool_input.big == 9223372036854775808.0`: true,  // 小数字面量按原文精确解析,能匹配 2^63
-		`tool_input.id == 9007199254740993.0`:     false, // 小数字面量按十进制原文精确比较,不随 float64 舍入
-		`tool_input.id == 9007199254740992.0`:     true,
-		`tool_input.jn == 9007199254740993.0`:     false,
-		`tool_input.jn == 9007199254740992`:       true,
-		`tool_input.count == 2`:                   true, // int32 走整数路径
-		`tool_input.count == 2.0`:                 true, // 也走小数路径
-		`tool_input.fl == 2`:                      true,
-		`tool_input.u == 3`:                       true,
-		`tool_input.f == 2.50`:                    true,
+		`tool_input.id == 9007199254740993`:            false,
+		`tool_input.id == 9007199254740992`:            true,
+		`tool_input.id != 9007199254740993`:            true,
+		`tool_input.id != 9007199254740992`:            false,
+		`tool_input.f == 2.5`:                          true,
+		`tool_input.f == 2`:                            false,
+		`tool_input.big == 9223372036854775807`:        false, // uint64 全范围精确比较
+		`tool_input.big != 9223372036854775807`:        true,
+		`tool_input.big == 9223372036854775808.0`:      true,
+		`tool_input.big == 9223372036854775808`:        true,
+		`tool_input.big != 9223372036854775808.1`:      true,
+		`tool_input.max == 18446744073709551615`:       true,
+		`tool_input.max == 18446744073709551614.9`:     false,
+		`tool_input.max != 18446744073709551614.9`:     true,
+		`tool_input.nearMax == 18446744073709551614.9`: true,
+		`tool_input.nearMax == 18446744073709551615`:   false,
+		`tool_input.rate32 == 0.1`:                     true,
+		`tool_input.rate64 == 0.1`:                     true,
+		`tool_input.rate64 != 0.10000000000000001`:     true,
+		`tool_input.exponent == 0.1`:                   true,
+		`tool_input.count == 02`:                       true,
+		`tool_input.overflow == 0`:                     false,
+		`tool_input.overflow != 0`:                     false,
+		`tool_input.tiny != 0`:                         false,
+		`tool_input.id == 9007199254740993.0`:          false, // 小数字面量按十进制原文精确比较,不随 float64 舍入
+		`tool_input.id == 9007199254740992.0`:          true,
+		`tool_input.jn == 9007199254740993.0`:          false,
+		`tool_input.jn == 9007199254740992`:            true,
+		`tool_input.count == 2`:                        true, // int32 走整数路径
+		`tool_input.count == 2.0`:                      true, // 也走小数路径
+		`tool_input.fl == 2`:                           true,
+		`tool_input.u == 3`:                            true,
+		`tool_input.f == 2.50`:                         true,
+		`tool_input.fl64 == 9007199254740993`:          false, // float64 值与整数字面量精确比较,不随 float64 舍入
+		`tool_input.fl64 == 9007199254740992`:          true,
+		`tool_input.fl64 == 9007199254740992.0`:        true,
+		`tool_input.nan == 0`:                          false, // NaN/Inf/坏数字:类型不符,== 与 != 都为假
+		`tool_input.nan != 0`:                          false,
+		`tool_input.inf != 0`:                          false,
+		`tool_input.badnum != 0`:                       false, // json.Number 不是合法数字
+		`tool_input.badnum == 0`:                       false,
 	} {
 		n, err := compileExpr(src, PreToolUse)
 		if err != nil {
@@ -123,8 +158,8 @@ func TestCompileExprNumberPrecision(t *testing.T) {
 	if _, err := compileExpr(`tool_name ~= 123`, PreToolUse); err == nil {
 		t.Error("~= 的右值只能是字符串")
 	}
-	if _, err := compileExpr(`tool_name == 99999999999999999999`, PreToolUse); err == nil {
-		t.Error("超出 int64 的整数字面量应报错")
+	if _, err := compileExpr(`tool_input.id == 18446744073709551616`, PreToolUse); err == nil {
+		t.Error("超出 uint64 的整数字面量应报错")
 	}
 }
 

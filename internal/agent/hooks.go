@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
@@ -107,8 +108,13 @@ func (r *runner) compactHook(ctx context.Context, trigger string, before, after 
 }
 
 func toolInputMap(input json.RawMessage) map[string]any {
-	m := map[string]any{}
-	if json.Unmarshal(input, &m) != nil || m == nil {
+	if !json.Valid(input) {
+		return map[string]any{}
+	}
+	dec := json.NewDecoder(bytes.NewReader(input))
+	dec.UseNumber()
+	var m map[string]any
+	if dec.Decode(&m) != nil || m == nil {
 		return map[string]any{}
 	}
 	return m

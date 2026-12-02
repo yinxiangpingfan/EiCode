@@ -5,6 +5,7 @@ package hook
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"regexp"
 	"strconv"
@@ -255,12 +256,10 @@ const (
 )
 
 type literal struct {
-	kind    litKind
-	s       string
-	b       bool
-	isInt   bool   // 数字字面量没有小数点:按整数比较
-	i       int64  // isInt 时的整数值
-	numText string // 小数字面量的原文:按十进制精确比较,不经 float64 舍入
+	kind litKind
+	s    string
+	b    bool
+	num  *big.Rat
 }
 
 // cmpNode 一个比较:字段 op 字面量。=~ 的正则与 ~= 的 glob 在加载时准备好。
@@ -289,9 +288,7 @@ func (n *cmpNode) eval(c Context) bool {
 	return ok && eq
 }
 
-// equals 按字面量类型比较;ok=false 表示字段的运行时类型与字面量不同或字段缺失。
-// 数字一律经 big.Float 精确比较:整数不经 float64 舍入,小数字面量按十进制原文解析,
-// 9007199254740993 与 9007199254740992 不会因为舍入而相等。
+// equals 中的 ok 表示字段值可以参与这次比较。
 func (n *cmpNode) equals(v any) (eq, ok bool) {
 	switch n.lit.kind {
 	case litString:
@@ -301,57 +298,68 @@ func (n *cmpNode) equals(v any) (eq, ok bool) {
 		b, ok := v.(bool)
 		return b == n.lit.b, ok
 	}
-	lit := new(big.Float)
-	if n.lit.isInt {
-		lit.SetInt64(n.lit.i)
-	} else if _, _, err := lit.Parse(n.lit.numText, 10); err != nil {
-		return false, false
-	}
-	val, ok := bigValue(v)
-	if !ok {
-		return false, false
-	}
-	return val.Cmp(lit) == 0, true
+	val := numberValue(v)
+	return val != nil && val.Cmp(n.lit.num) == 0, val != nil
 }
 
-// bigValue 把 Context 里的数值精确转成 big.Float;非数值返回 ok=false。
-func bigValue(v any) (*big.Float, bool) {
-	f := new(big.Float)
+func numberValue(v any) *big.Rat {
+	r := new(big.Rat)
 	switch x := v.(type) {
 	case int:
-		f.SetInt64(int64(x))
+		return r.SetInt64(int64(x))
 	case int8:
-		f.SetInt64(int64(x))
+		return r.SetInt64(int64(x))
 	case int16:
-		f.SetInt64(int64(x))
+		return r.SetInt64(int64(x))
 	case int32:
-		f.SetInt64(int64(x))
+		return r.SetInt64(int64(x))
 	case int64:
-		f.SetInt64(x)
+		return r.SetInt64(x)
 	case uint:
-		f.SetUint64(uint64(x))
+		return r.SetUint64(uint64(x))
 	case uint8:
-		f.SetUint64(uint64(x))
+		return r.SetUint64(uint64(x))
 	case uint16:
-		f.SetUint64(uint64(x))
+		return r.SetUint64(uint64(x))
 	case uint32:
-		f.SetUint64(uint64(x))
+		return r.SetUint64(uint64(x))
 	case uint64:
-		f.SetUint64(x)
+		return r.SetUint64(x)
 	case float32:
-		f.SetFloat64(float64(x))
+		return decimalFloat(float64(x), 32)
 	case float64:
-		f.SetFloat64(x)
+		return decimalFloat(x, 64)
 	case json.Number:
-		if i, err := x.Int64(); err == nil {
-			f.SetInt64(i)
-		} else if _, _, err := f.Parse(x.String(), 10); err != nil {
-			return nil, false
-		}
-	default:
-		return nil, false
+		return jsonNumberValue(x)
 	}
-	return f, true
+	return nil
+}
+
+func decimalFloat(value float64, bits int) *big.Rat {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return nil
+	}
+	r, _ := new(big.Rat).SetString(strconv.FormatFloat(value, 'f', -1, bits))
+	return r
+}
+
+func jsonNumberValue(value json.Number) *big.Rat {
+	text := value.String()
+	if !json.Valid([]byte(text)) {
+		return nil
+	}
+	if _, err := value.Float64(); err != nil {
+		return nil
+	}
+	if i := strings.IndexAny(text, "eE"); i >= 0 {
+		// Limit exponent expansion before constructing the rational denominator.
+		exponent, err := strconv.Atoi(text[i+1:])
+		if err != nil || exponent < -324 || exponent > 324 {
+			return nil
+		}
+	}
+	r, _ := new(big.Rat).SetString(text)
+	return r
 }
 
 func (n *cmpNode) cmps() []*cmpNode { return []*cmpNode{n} }
@@ -503,19 +511,19 @@ func (p *parser) parsePrimary() (exprNode, error) {
 	return node, nil
 }
 
-// numberLiteral 解析数字字面量:没有小数点的按 int64 保留精度,否则按 float64。
 func numberLiteral(text string) (literal, error) {
-	if !strings.ContainsAny(text, ".eE") {
-		i, err := strconv.ParseInt(text, 10, 64)
-		if err != nil {
+	if !strings.Contains(text, ".") {
+		i, ok := new(big.Int).SetString(text, 10)
+		if !ok || (!i.IsInt64() && !i.IsUint64()) {
 			return literal{}, fmt.Errorf("数字字面量 %q 超出整数范围", text)
 		}
-		return literal{kind: litNumber, isInt: true, i: i, numText: text}, nil
+		return literal{kind: litNumber, num: new(big.Rat).SetInt(i)}, nil
 	}
-	if _, _, err := new(big.Float).Parse(text, 10); err != nil {
+	r, ok := new(big.Rat).SetString(text)
+	if !ok {
 		return literal{}, fmt.Errorf("数字字面量 %q 无效", text)
 	}
-	return literal{kind: litNumber, numText: text}, nil
+	return literal{kind: litNumber, num: r}, nil
 }
 
 // compileExpr 解析并按事件校验:字段须存在且是标量,=~ 与 ~= 只用于字符串。
