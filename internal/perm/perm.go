@@ -21,6 +21,7 @@ package perm
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -143,9 +144,43 @@ func (e *Engine) AddReadOnlyRoot(path string) {
 	e.sb.AddReadOnlyRoots(path)
 }
 
+// Cwd 返回权限引擎当前的沙箱工作目录。
+func (e *Engine) Cwd() string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.cwd
+}
+
+// Rebind 动态重绑权限引擎的沙箱根目录与项目级规则目录（供 Worktree 切换使用）。
+// keepTrust=true 时保持原 Trust 标记路径不变（托管 Worktree 继承主仓库 /trust 授权）；
+// 重绑后保留已注册的 readOnlyRoots 并重载三层规则。
+func (e *Engine) Rebind(cwd, projectDir string, keepTrust bool) error {
+	if projectDir == "" {
+		projectDir = cwd
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p := e.layers.paths
+	p.Project = filepath.Join(projectDir, ".eicode", "permissions.yaml")
+	p.Local = filepath.Join(projectDir, ".eicode", "permissions.local.yaml")
+	if !keepTrust {
+		p.Trust = ""
+	}
+	layers, err := LoadLayers(p)
+	if err != nil {
+		return err
+	}
+	e.cwd = cwd
+	e.applyLayers(layers)
+	return nil
+}
+
 // Reload 重新加载三层规则(写入「始终允许」后调用)。
 func (e *Engine) Reload() error {
-	layers, err := LoadLayers(e.layers.paths)
+	e.mu.RLock()
+	paths := e.layers.paths
+	e.mu.RUnlock()
+	layers, err := LoadLayers(paths)
 	if err != nil {
 		return err
 	}
@@ -214,7 +249,10 @@ func (e *Engine) Summaries() []LayerSummary {
 
 // Trust 标记信任当前项目并重载(项目内两层自此生效)。
 func (e *Engine) Trust() error {
-	if err := e.layers.MarkTrusted(); err != nil {
+	e.mu.RLock()
+	layers := e.layers
+	e.mu.RUnlock()
+	if err := layers.MarkTrusted(); err != nil {
 		return err
 	}
 	return e.Reload()
@@ -223,12 +261,15 @@ func (e *Engine) Trust() error {
 // WriteAlways 把「始终允许」的提议规则写入本地层并重载。
 // 用户按下「始终允许」是显式信任动作:一并落信任标记(项目内两层自此生效)。
 func (e *Engine) WriteAlways(r Rule) error {
-	if err := e.layers.AppendAlways(r); err != nil {
+	e.mu.RLock()
+	layers := e.layers
+	e.mu.RUnlock()
+	if err := layers.AppendAlways(r); err != nil {
 		return err
 	}
 	// 无条件落信任标记:显式审批即信任(幂等;亦覆盖首次写入前文件不存在
 	// 导致 NeedTrust 尚为 false、写入后反被门槛拦截的时序)。
-	if err := e.layers.MarkTrusted(); err != nil {
+	if err := layers.MarkTrusted(); err != nil {
 		return err
 	}
 	return e.Reload()
@@ -404,13 +445,18 @@ func SubjectOf(toolName string, args json.RawMessage) (string, bool) {
 }
 
 // subject 从参数里抽取判定主体:bash→command、read/write/edit→path、
-// glob→pattern、grep→path(缺省回落 pattern)。
+// glob→pattern、grep→path(缺省回落 pattern)、enter_worktree→name、exit_worktree→action。
 func subject(toolName string, args json.RawMessage) (string, bool) {
 	var m map[string]any
 	if len(args) > 0 && json.Unmarshal(args, &m) == nil {
 		keys := []string{"command", "path", "pattern"}
-		if toolName == "grep" {
+		switch toolName {
+		case "grep":
 			keys = []string{"path", "pattern"}
+		case "enter_worktree":
+			keys = []string{"name"}
+		case "exit_worktree":
+			keys = []string{"action"}
 		}
 		for _, k := range keys {
 			if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {

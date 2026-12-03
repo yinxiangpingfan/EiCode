@@ -174,6 +174,31 @@ func (s *Session) replayRecord(line []byte, offset int64, rep *replayReport) boo
 			return false
 		}
 		s.customTitle = rj.Title
+	case "worktree":
+		var wj worktreeJSON
+		if json.Unmarshal(line, &wj) != nil {
+			return false
+		}
+		switch wj.Action {
+		case "enter":
+			if strings.TrimSpace(wj.Name) == "" {
+				return false
+			}
+			ts, _ := time.Parse(time.RFC3339, wj.TS)
+			s.activeWorktree = &WorktreeState{
+				Name:           wj.Name,
+				Branch:         wj.Branch,
+				Path:           wj.Path,
+				OriginalBranch: wj.OriginalBranch,
+				BaseCommit:     wj.BaseCommit,
+			}
+			s.activeWorktreeTS = ts
+		case "exit":
+			s.activeWorktree = nil
+			s.activeWorktreeTS = time.Time{}
+		default:
+			return false
+		}
 	case "repair":
 		var mark repairJSON
 		if json.Unmarshal(line, &mark) != nil || !s.needsRepair || mark.Version != 1 || mark.ID != s.ID ||

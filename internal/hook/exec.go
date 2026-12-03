@@ -60,7 +60,7 @@ func (e *Engine) runAction(ctx context.Context, ev Event, c Context, r *rule, a 
 // 超时或取消终止整个进程组;非零退出计 failed。
 func (e *Engine) runCommand(ctx context.Context, a *action, c Context, timeout time.Duration) (stdout, stderr string, status string, err error) {
 	cmd := exec.CommandContext(ctx, "bash", "-c", renderTemplate(a.Command, c, modeShell))
-	cmd.Dir = e.cwd
+	cmd.Dir = e.Cwd()
 	cmd.Env = append(os.Environ(), envVars(c)...)
 	cmd.Stdin = bytes.NewReader(buildStdin(c))
 	var out, errb bytes.Buffer

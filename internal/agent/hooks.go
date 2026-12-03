@@ -18,12 +18,24 @@ import (
 func (a *Agent) SetHooks(h *hook.Engine) { a.hooks = h }
 
 // SetRuntime 记录运行时信息(会话 cwd、模型名),供 hook 上下文的公共字段使用。
-func (a *Agent) SetRuntime(cwd, model string) { a.cwd, a.model = cwd, model }
+func (a *Agent) SetRuntime(cwd, model string) {
+	a.mu.Lock()
+	a.cwd, a.model = cwd, model
+	a.mu.Unlock()
+}
+
+func (a *Agent) runtimeInfo() (cwd, model string) {
+	a.mu.Lock()
+	cwd, model = a.cwd, a.model
+	a.mu.Unlock()
+	return cwd, model
+}
 
 // hookContext 公共字段的底稿;事件专有字段由各触发点补上。
 func (r *runner) hookContext() hook.Context {
+	cwd, model := r.a.runtimeInfo()
 	return hook.Context{
-		"session_id": r.cacheKey, "cwd": r.a.cwd, "mode": string(r.mode), "model": r.a.model,
+		"session_id": r.cacheKey, "cwd": cwd, "mode": string(r.mode), "model": model,
 		"provider": r.a.provider.Name(), "project_trusted": r.a.perm != nil && r.a.perm.Trusted(),
 	}
 }
@@ -41,8 +53,11 @@ func (r *runner) fireHook(ctx context.Context, ev hook.Event, c hook.Context) ho
 	return out
 }
 
-// drainReminders 在请求边界取走到期的注入,追加为持久化的补充消息(排在工具结果之后)。
+// drainReminders 在请求边界取走到期的运行时补充消息与 hook 注入,追加为持久化的补充消息(排在工具结果之后)。
 func (r *runner) drainReminders(ctx context.Context, hist []llm.Message) []llm.Message {
+	for _, n := range r.a.drainNotices() {
+		hist = append(hist, reminderMessage(prompts.Reminder(n)))
+	}
 	if r.a.hooks == nil {
 		return hist
 	}

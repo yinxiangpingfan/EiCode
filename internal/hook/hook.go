@@ -5,6 +5,7 @@ package hook
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -84,15 +85,39 @@ func New(cwd string, paths Paths, opts Options) *Engine {
 	return e
 }
 
-// Reload 重新加载两层文件(启动与 /trust 时调用);投递队列与 once 计数保留。
-func (e *Engine) Reload() {
-	ids := map[string]string{}
-	user := loadLayer(e.paths.User, "user", ids)
-	var project *layer
-	if e.trusted() && e.paths.Project != "" {
-		project = loadLayer(e.paths.Project, "project", ids)
+// Cwd 返回当前 hook 命令执行工作目录。
+func (e *Engine) Cwd() string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.cwd
+}
+
+// Rebind 动态切换 hook 命令执行目录与项目级 hooks.yaml 路径，并立即重载；
+// 投递队列与 once 计数保留。
+func (e *Engine) Rebind(cwd, projectDir string) {
+	e.mu.Lock()
+	e.cwd = cwd
+	if projectDir != "" {
+		e.paths.Project = filepath.Join(projectDir, ".eicode", "hooks.yaml")
 	} else {
-		project = &layer{name: "project", path: e.paths.Project}
+		e.paths.Project = ""
+	}
+	e.mu.Unlock()
+	e.Reload()
+}
+
+// Reload 重新加载两层文件(启动、/trust、Worktree 切换与 /hooks reload 时调用);投递队列与 once 计数保留。
+func (e *Engine) Reload() {
+	e.mu.RLock()
+	paths := e.paths
+	e.mu.RUnlock()
+	ids := map[string]string{}
+	user := loadLayer(paths.User, "user", ids)
+	var project *layer
+	if e.trusted() && paths.Project != "" {
+		project = loadLayer(paths.Project, "project", ids)
+	} else {
+		project = &layer{name: "project", path: paths.Project}
 	}
 	idx := map[Event][]*rule{}
 	for _, r := range append(append([]*rule{}, user.rules...), project.rules...) {

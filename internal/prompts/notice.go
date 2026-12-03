@@ -98,3 +98,19 @@ func PlanReminder(turn int) string {
 	}
 	return Reminder(NoticePlanMinimal)
 }
+
+// NoticeWorktreeEntered 告知模型已切换到隔离 Git Worktree（不修改历史 <env> 以保护前缀缓存）。
+func NoticeWorktreeEntered(name, branch, path, mainRepo string) string {
+	return fmt.Sprintf(
+		"Working directory has switched to an isolated Git worktree %q (branch %s) at %s. All file tools, bash commands, and sandbox checks now operate inside this worktree instead of the main repository (%s). Re-read files before editing if needed.",
+		name, branch, path, mainRepo,
+	)
+}
+
+// NoticeWorktreeExited 告知模型已退出隔离 Git Worktree 并返回主仓库。
+func NoticeWorktreeExited(name, cleanup, mainRepo string) string {
+	return fmt.Sprintf(
+		"Exited Git worktree %q (cleanup=%s). Working directory and sandbox have returned to the main repository at %s. Re-check files with read/glob/grep before relying on earlier worktree contents.",
+		name, cleanup, mainRepo,
+	)
+}
