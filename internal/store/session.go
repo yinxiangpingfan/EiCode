@@ -780,6 +780,26 @@ func (s *Session) ActiveWorktree() *WorktreeState {
 	return &cp
 }
 
+// SetDraftWorktree 在未归档草稿态下按协调器确认的活跃 Worktree 覆盖内存状态（已归档会话不做修改）。
+// state 为 nil 时清除草稿中继承的旧 Worktree 状态，避免恢复失败后 /new 把失效目录写入新归档。
+func (s *Session) SetDraftWorktree(state *WorktreeState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file != nil {
+		return
+	}
+	if state == nil {
+		s.activeWorktree = nil
+		s.activeWorktreeTS = time.Time{}
+		return
+	}
+	cp := *state
+	s.activeWorktree = &cp
+	if s.activeWorktreeTS.IsZero() {
+		s.activeWorktreeTS = time.Now().UTC()
+	}
+}
+
 // AppendWorktree 追加一条进入或退出托管 Worktree 的事件记录（append-only）。
 // 草稿态仅更新内存，待首次归档时连同 header 一起落盘；已归档会话立即追加到 JSONL。
 func (s *Session) AppendWorktree(rec WorktreeRecord) error {

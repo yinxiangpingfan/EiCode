@@ -700,11 +700,14 @@ func TestManagerExitPartialFailureReturnsBranchKeptResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 制造真实 Git 场景：Worktree 分离 HEAD，主仓库检出同名分支 → 删目录成功但 git branch -D 必然失败
-	runGit(t, res.Active.Path, "checkout", "--detach")
-	runGit(t, repo, "checkout", res.Active.Branch)
-
+	managedBranch := res.Active.Branch
+	// Git 不允许多处检出同一分支，因此在目录删除完成后（onExitAfterRemoveDir 钩子）让主仓库检出托管分支，
+	// 制造 git worktree remove 成功但 git branch -D 必然失败的真实场景。
+	mgr.onExitAfterRemoveDir = func(string) {
+		runGit(t, repo, "checkout", managedBranch)
+	}
 	exitRes, exitErr := mgr.Exit(ctx, CleanupRemoved, false)
+	mgr.onExitAfterRemoveDir = nil
 	if exitErr == nil {
 		t.Fatal("expected deleteBranch error when branch is checked out in main repo")
 	}
@@ -720,8 +723,150 @@ func TestManagerExitPartialFailureReturnsBranchKeptResult(t *testing.T) {
 	if _, err := os.Stat(res.Active.Path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("worktree directory should already be removed: %v", err)
 	}
-	if !branchExists(ctx, repo, res.Active.Branch) {
+	if exitRes.Branch != managedBranch {
+		t.Fatalf("部分清理结果应报告实际保留的托管分支 %s，实际 %q", managedBranch, exitRes.Branch)
+	}
+	if !branchExists(ctx, repo, managedBranch) {
 		t.Fatal("branch should remain intact when deleteBranch fails")
+	}
+}
+
+// Worktree 内切到自建分支 user-topic（与托管分支同提交、工作区干净）后，
+// InspectActive 必须判定需人工确认，非 force 的 CleanupRemoved 必须拒绝，且绝不删除 user-topic；
+// force 删除（用户两次确认）只删目录、不得连带删除托管分支。
+func TestManagerExitForeignBranchRefusesAutoCleanup(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	mgr, err := NewManager(ctx, repo, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr.Enter(ctx, "foreign-wt", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	managedBranch := res.Active.Branch
+	runGit(t, res.Active.Path, "switch", "-c", "user-topic")
+	writeFile(t, res.Active.Path+"/topic.txt", "topic\n", 0o644)
+	runGit(t, res.Active.Path, "add", "topic.txt")
+	runGit(t, res.Active.Path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "topic")
+	topicHead, _ := HeadCommit(ctx, res.Active.Path)
+
+	st, err := mgr.InspectActive(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.HasChanges() {
+		t.Fatalf("非托管分支即使工作区干净也必须判定为需人工确认: %+v", st)
+	}
+	if _, err := mgr.Exit(ctx, CleanupRemoved, false); err == nil {
+		t.Fatal("非托管分支下非 force 退出必须拒绝自动清理")
+	}
+	if _, err := os.Stat(res.Active.Path); err != nil {
+		t.Fatalf("拒绝后目录必须保留: %v", err)
+	}
+	if head, _ := HeadCommit(ctx, res.Active.Path); head != topicHead {
+		t.Fatalf("拒绝后 user-topic 提交必须保留: got %s want %s", head, topicHead)
+	}
+	// b（删目录保留分支）：保留的是实际检出的 user-topic。
+	keepRes, err := mgr.Exit(ctx, CleanupBranchKept, true)
+	if err != nil {
+		t.Fatalf("branch_kept 应成功: %v", err)
+	}
+	if keepRes.Cleanup != CleanupBranchKept || keepRes.Branch != "user-topic" {
+		t.Fatalf("branch_kept 应保留实际检出分支 user-topic，实际 %+v", keepRes)
+	}
+	if !branchExists(ctx, repo, "user-topic") || !branchExists(ctx, repo, managedBranch) {
+		t.Fatal("branch_kept 后 user-topic 与托管分支都必须保留")
+	}
+	if _, err := os.Stat(res.Active.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("branch_kept 后目录应已删除: %v", err)
+	}
+}
+
+// detached HEAD 且含独有提交时，任何自动清理都会让该提交失去唯一引用，必须全部拒绝并保留目录。
+func TestManagerExitDetachedHeadRefusesAutoCleanup(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	mgr, err := NewManager(ctx, repo, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr.Enter(ctx, "detached-wt", "cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, res.Active.Path, "checkout", "--detach")
+	writeFile(t, res.Active.Path+"/orphan.txt", "orphan\n", 0o644)
+	runGit(t, res.Active.Path, "add", "orphan.txt")
+	runGit(t, res.Active.Path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "orphan")
+	orphanHead, err := HeadCommit(ctx, res.Active.Path)
+	if err != nil || orphanHead == "" {
+		t.Fatalf("读取 detached HEAD 失败: %v", err)
+	}
+
+	st, err := mgr.InspectActive(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.HasChanges() {
+		t.Fatalf("detached HEAD 即使工作区干净也必须判定为需人工确认: %+v", st)
+	}
+	for _, force := range []bool{false} {
+		if _, err := mgr.Exit(ctx, CleanupRemoved, force); err == nil {
+			t.Fatalf("detached HEAD 下 CleanupRemoved(force=%v) 必须拒绝，避免删除唯一引用提交", force)
+		}
+	}
+	if _, err := mgr.Exit(ctx, CleanupBranchKept, false); err == nil {
+		t.Fatal("detached HEAD 下 CleanupBranchKept 必须拒绝")
+	}
+	if _, err := mgr.Exit(ctx, CleanupBranchKept, true); err == nil {
+		t.Fatal("detached HEAD 下 CleanupBranchKept(force) 同样必须拒绝：没有可保留的分支")
+	}
+	if _, err := os.Stat(res.Active.Path); err != nil {
+		t.Fatalf("拒绝后目录必须保留: %v", err)
+	}
+	if head, _ := HeadCommit(ctx, res.Active.Path); head != orphanHead {
+		t.Fatalf("拒绝后独有提交必须保留: got %s want %s", head, orphanHead)
+	}
+	if cur := CurrentBranch(ctx, res.Active.Path); cur != "" {
+		t.Fatalf("Worktree 应保持 detached HEAD，实际检出 %q", cur)
+	}
+	// 显式 keep 允许离开，且离开时不得改动任何引用。
+	keepRes, err := mgr.Exit(ctx, CleanupKept, false)
+	if err != nil {
+		t.Fatalf("detached HEAD 下显式 keep 应允许离开: %v", err)
+	}
+	if keepRes.Branch != "" {
+		t.Fatalf("detached HEAD 退出结果 Branch 应为空（UI 显示 detached HEAD），实际 %q", keepRes.Branch)
+	}
+	if mgr.Active() != nil {
+		t.Fatal("显式 keep 后应离开 Worktree")
+	}
+
+	// 用户两次确认的强制删除（d+y）允许彻底丢弃 detached HEAD 下的目录，但绝不能连带删除托管分支。
+	managedBranch := res.Active.Branch
+	if !branchExists(ctx, repo, managedBranch) {
+		t.Fatalf("前置条件：托管分支 %s 应仍存在", managedBranch)
+	}
+	if _, err := mgr.Enter(ctx, "detached-wt", "cli"); err != nil {
+		t.Fatalf("重新进入已保留的 detached HEAD Worktree 失败: %v", err)
+	}
+	if cur := CurrentBranch(ctx, res.Active.Path); cur != "" {
+		t.Fatalf("重新进入后应仍为 detached HEAD，实际 %q", cur)
+	}
+	forceRes, err := mgr.Exit(ctx, CleanupRemoved, true)
+	if err != nil {
+		t.Fatalf("d+y 强制删除应成功: %v", err)
+	}
+	if forceRes.Cleanup != CleanupRemoved {
+		t.Fatalf("expected CleanupRemoved, got %+v", forceRes)
+	}
+	if _, err := os.Stat(res.Active.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("强制删除后目录应消失: %v", err)
+	}
+	if !branchExists(ctx, repo, managedBranch) {
+		t.Fatal("强制删除 detached HEAD Worktree 不得连带删除托管分支")
 	}
 }
 

@@ -686,7 +686,7 @@ func TestDetachedEnterRollsBackAndSerializesWithSessionSwitch(t *testing.T) {
 	}
 }
 
-func TestShutdownDraftHintAndPartialExitBranchKept(t *testing.T) {
+func TestShutdownDraftHintAndForeignOrDetachedBranchKept(t *testing.T) {
 	repo := initTestGitRepo(t)
 	ctx := context.Background()
 
@@ -746,19 +746,53 @@ func TestShutdownDraftHintAndPartialExitBranchKept(t *testing.T) {
 			t.Fatalf("git %v: %v\n%s", args, err, string(out))
 		}
 	}
-	// Worktree 分离 HEAD 后在主仓库检出该分支，制造 git worktree remove 成功但 git branch -D 必然失败的真实场景
-	runGit(partPath, "checkout", "--detach")
-	runGit(repo, "checkout", partBranch)
 
-	partHint := coord.Shutdown(ctx)
-	if !strings.Contains(partHint, "已清理 Worktree partial-exit 目录") || !strings.Contains(partHint, "分支") || strings.Contains(partHint, "已保留 Worktree") {
-		t.Fatalf("部分清理退出提示应准确报告目录已删、分支保留，实际: %q", partHint)
+	// 2a. 已归档会话 + 非托管分支（用户在 Worktree 内切到自建分支 user-topic 并提交）：
+	// /exit 必须静默保留目录与分支、提示显示实际检出分支、JSONL 保持 enter 且附带完整 --resume <id>，绝不删除 user-topic。
+	runGit(partPath, "switch", "-c", "user-topic")
+	runGit(partPath, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-m", "topic")
+	topicHint := coord.Shutdown(ctx)
+	if !strings.Contains(topicHint, "已保留 Worktree partial-exit") || !strings.Contains(topicHint, "分支: user-topic") {
+		t.Fatalf("非托管分支脏退应静默保留并显示实际检出分支，实际: %q", topicHint)
 	}
-	if archSess.ActiveWorktree() != nil {
-		t.Fatalf("目录已删后会话应写入 exit(branch_kept) 记录而非留在 enter: %+v", archSess.ActiveWorktree())
+	if !strings.Contains(topicHint, "eicode --resume "+archSess.ID) {
+		t.Fatalf("已归档会话的保留提示应附带完整会话 ID，实际: %q", topicHint)
+	}
+	if aw := archSess.ActiveWorktree(); aw == nil || aw.Name != "partial-exit" {
+		t.Fatalf("保留时会话应保持 enter 记录以便 --resume 续聊，实际: %+v", aw)
+	}
+	if _, err := os.Stat(partPath); err != nil {
+		t.Fatalf("非托管分支下 /exit 绝不能删除目录: %v", err)
 	}
 	if tools.Cwd() != repo {
-		t.Fatalf("部分退出后运行时应切回主仓库，got %s", tools.Cwd())
+		t.Fatalf("/exit 后运行时应切回主仓库，got %s", tools.Cwd())
+	}
+	if out, _ := exec.Command("git", "-C", repo, "branch", "--list", "user-topic").Output(); !strings.Contains(string(out), "user-topic") {
+		t.Fatalf("user-topic 分支必须保留，实际 branch --list: %q", out)
+	}
+	if out, _ := exec.Command("git", "-C", repo, "branch", "--list", partBranch).Output(); !strings.Contains(string(out), partBranch) {
+		t.Fatalf("托管分支 %s 必须保留，实际 branch --list: %q", partBranch, out)
+	}
+
+	// 2b. detached HEAD（含独有提交）下 /exit 同样静默保留，提示显示 detached HEAD，目录与提交均不丢失。
+	if _, err := coord.EnterStartup(ctx, "partial-exit"); err != nil {
+		t.Fatalf("重新进入保留的 Worktree 失败: %v", err)
+	}
+	runGit(partPath, "checkout", "--detach")
+	runGit(partPath, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-m", "orphan")
+	orphanHead, _ := exec.Command("git", "-C", partPath, "rev-parse", "HEAD").Output()
+	detachedHint := coord.Shutdown(ctx)
+	if !strings.Contains(detachedHint, "已保留 Worktree partial-exit") || !strings.Contains(detachedHint, "detached HEAD") {
+		t.Fatalf("detached HEAD 下 /exit 应静默保留并显示 detached HEAD，实际: %q", detachedHint)
+	}
+	if _, err := os.Stat(partPath); err != nil {
+		t.Fatalf("detached HEAD 下 /exit 绝不能删除目录: %v", err)
+	}
+	if head, _ := exec.Command("git", "-C", partPath, "rev-parse", "HEAD").Output(); string(head) != string(orphanHead) {
+		t.Fatalf("detached HEAD 独有提交必须保留: got %q want %q", head, orphanHead)
+	}
+	if tools.Cwd() != repo {
+		t.Fatalf("/exit 后运行时应切回主仓库，got %s", tools.Cwd())
 	}
 }
 
@@ -1004,6 +1038,36 @@ func TestRestoreSameActiveNameFallsBackWhenDeletedExternally(t *testing.T) {
 	if !strings.Contains(reminders, "missing") {
 		t.Fatalf("缺失回退应向模型入队 exited(missing) 提醒，实际: %q", reminders)
 	}
+
+	// 恢复回退后执行 /new：新草稿必须继承协调器确认仍活跃的 Worktree（此时为空），
+	// 绝不能把旧归档里已删除的恢复目标当作 worktree: enter 写进新归档。
+	// 与 TUI 一致：NewDraft 原地重置同一个 Session 对象（NewDraft 会继承旧会话的活跃 Worktree 状态）。
+	if err := reopened.NewDraft("noop", "m"); err != nil {
+		t.Fatal(err)
+	}
+	if aw := reopened.ActiveWorktree(); aw == nil || aw.Name != "same-wt" {
+		t.Fatalf("前置条件：NewDraft 应先继承旧会话记录的 Worktree 状态，实际: %+v", aw)
+	}
+	var switched *store.Session
+	coord.OnNewSession(func() {
+		switched = reopened
+	})
+	if switched == nil {
+		t.Fatal("OnNewSession 应执行 reset 回调")
+	}
+	if aw := reopened.ActiveWorktree(); aw != nil {
+		t.Fatalf("/new 新草稿不得继承已失效的 Worktree，实际: %+v", aw)
+	}
+	if err := reopened.StartFirstPrompt("new session after fallback"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(reopened.Archive())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "\"type\":\"worktree\"") || strings.Contains(string(raw), "same-wt") {
+		t.Fatalf("/new 新归档不得写入失效 Worktree 的 enter 记录，实际 JSONL:\n%s", raw)
+	}
 }
 
 func TestOnNewSessionSerializesWithInFlightExitAndClearsNotices(t *testing.T) {
@@ -1214,6 +1278,80 @@ func TestShutdownArchivedDirtyHintIncludesSessionID(t *testing.T) {
 	wantCmd := "eicode --resume " + olderSess.ID
 	if !strings.Contains(hint, wantCmd) {
 		t.Fatalf("已归档会话脏退出提示应携带完整会话 ID (%q)，实际: %q", wantCmd, hint)
+	}
+}
+
+// 从主仓库归档进入 Worktree 后、下一轮前执行 /new（清空待投递提醒），再 /resume 回原归档：
+// 即使协调器仍持有同名 Worktree，只要目标会话已有历史，恢复成功后就必须重新入队进入提醒，
+// 确保模型下一次请求能看见当前 Worktree 路径，而不是仅依赖主仓库 <env>。
+func TestRestoreSameActiveWorktreeRequeuesEnteredNoticeAfterNew(t *testing.T) {
+	repo := initTestGitRepo(t)
+	ctx := context.Background()
+
+	sess, err := store.Open(repo, "noop", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	if err := sess.AppendTurn(store.Turn{
+		User: "main turn",
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "main turn"}}},
+			{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "ok"}}},
+		},
+		End: "done",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tools := tool.NewRegistry(repo)
+	eng, err := perm.New(repo, perm.Paths{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag := agent.New(noopTestProvider{}, tools, eng)
+	mgr, err := worktree.NewManager(ctx, repo, "", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord := newWorktreeCoord(mgr, repo, "m", tools, eng, nil, nil, nil, ag, sess)
+	defer coord.Shutdown(ctx)
+
+	if _, _, err := coord.Enter("requeue-wt"); err != nil {
+		t.Fatal(err)
+	}
+	wtPath := mgr.Active().Path
+
+	// 原归档 ID 必须在 /new 之前保存：NewDraft 会关闭旧句柄并重置会话状态。
+	archivedID := sess.ID
+	if archivedID == "" {
+		t.Fatal("前置条件：原归档应已有会话 ID")
+	}
+
+	// /new：原地重置为新草稿，并经协调器提交边界清空待投递提醒（草稿继承当前活跃 Worktree）
+	if err := sess.NewDraft("noop", "m"); err != nil {
+		t.Fatal(err)
+	}
+	coord.OnNewSession(func() {})
+	if rems := drainAgentReminders(t, ag); strings.Contains(rems, "requeue-wt") {
+		t.Fatalf("/new 后待投递提醒应被清空，实际仍有: %q", rems)
+	}
+
+	// /resume 回原归档（仍记录 requeue-wt）：协调器已持有同名 Worktree，但恢复成功后必须重新入队进入提醒
+	_ = sess.Close()
+	reopened, err := store.OpenByID(repo, archivedID, "noop", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	// 同名 Worktree 内切换会话不产生 UI "已恢复" 提示（避免噪音），但绝不能因此跳过模型提醒。
+	_ = coord.OnSessionSwitch(reopened)
+	if mgr.Active() == nil || mgr.Active().Path != wtPath {
+		t.Fatalf("恢复后应仍在原 Worktree，实际: %+v", mgr.Active())
+	}
+	rems := drainAgentReminders(t, ag)
+	if !strings.Contains(rems, "requeue-wt") || !strings.Contains(rems, wtPath) {
+		t.Fatalf("同名 Worktree 恢复后必须重新入队含当前路径的进入提醒，实际: %q", rems)
 	}
 }
 

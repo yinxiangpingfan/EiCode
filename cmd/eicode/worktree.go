@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -320,7 +321,7 @@ func (w *worktreeCoord) Enter(name string) (string, string, error) {
 		return "", "", err
 	}
 	notice := formatEnterNotice(res)
-	status := fmt.Sprintf("已进入 Worktree %s（分支 %s）", res.Active.Name, res.Active.Branch)
+	status := fmt.Sprintf("已进入 Worktree %s（分支 %s）", res.Active.Name, displayBranch(res.Active.Branch))
 	return notice, status, nil
 }
 
@@ -379,7 +380,7 @@ func (w *worktreeCoord) enterInternal(ctx context.Context, name, createdBy strin
 		}
 	}
 	if enqueueNotice && w.ag != nil {
-		w.ag.EnqueueNotice(prompts.NoticeWorktreeEntered(res.Active.Name, res.Active.Branch, res.Active.Path, w.mgr.MainRoot()))
+		w.ag.EnqueueNotice(prompts.NoticeWorktreeEntered(res.Active.Name, displayBranch(res.Active.Branch), res.Active.Path, w.mgr.MainRoot()))
 	}
 	return res, nil
 }
@@ -605,7 +606,7 @@ func (w *worktreeCoord) OnSessionSwitch(session *store.Session) string {
 
 // OnNewSession 响应 TUI /new 开启草稿会话：先递增代次使在途被脱离的 Enter 回滚，
 // 再持 opMu 等待在途 Exit 写完旧归档后才执行 reset（NewDraft 与清空旧会话提醒），
-// 防止旧归档漏写 exit 或新草稿继承已删除的 Worktree 与过期提醒。
+// 并按协调器确认仍活跃的 Worktree 同步草稿状态，防止恢复失败后把失效目录写入新归档。
 func (w *worktreeCoord) OnNewSession(reset func()) {
 	w.bumpEpoch()
 	w.opMu.Lock()
@@ -613,9 +614,33 @@ func (w *worktreeCoord) OnNewSession(reset func()) {
 	if reset != nil {
 		reset()
 	}
+	w.syncDraftWorktreeLocked()
 	if w.ag != nil {
 		w.ag.ClearNotices()
 	}
+}
+
+func (w *worktreeCoord) syncDraftWorktreeLocked() {
+	s := w.currentSession()
+	if s == nil {
+		return
+	}
+	if w.mgr == nil {
+		s.SetDraftWorktree(nil)
+		return
+	}
+	act := w.mgr.Active()
+	if act == nil {
+		s.SetDraftWorktree(nil)
+		return
+	}
+	s.SetDraftWorktree(&store.WorktreeState{
+		Name:           act.Name,
+		Branch:         act.Branch,
+		Path:           act.Path,
+		OriginalBranch: act.OriginalBranch,
+		BaseCommit:     act.BaseCommit,
+	})
 }
 
 // RestoreSession 在启动自动恢复、--resume 或 /resume 时按会话 Worktree 状态同步工作区。
@@ -686,22 +711,24 @@ func (w *worktreeCoord) restoreSessionDetail(ctx context.Context, session *store
 		return out
 	}
 	w.applyWorkspace(res.Active.Path)
+	// 只要目标会话已有历史（即使当前进程仍在同名 Worktree，先前 /new 也可能已清空待发送提醒），
+	// 恢复成功后都必须重新入队 NoticeWorktreeEntered，确保模型下一轮知晓当前工作区位于 Worktree。
+	if sessionHasHistory(session) && w.ag != nil {
+		w.ag.EnqueueNotice(prompts.NoticeWorktreeEntered(res.Active.Name, displayBranch(res.Active.Branch), res.Active.Path, w.mgr.MainRoot()))
+	}
 	if sameActive {
 		return restoreOutcome{status: restoreRestored}
 	}
-	if sessionHasHistory(session) && w.ag != nil {
-		w.ag.EnqueueNotice(prompts.NoticeWorktreeEntered(res.Active.Name, res.Active.Branch, res.Active.Path, w.mgr.MainRoot()))
-	}
 	return restoreOutcome{
 		status: restoreRestored,
-		notice: fmt.Sprintf("已恢复到 Worktree %s（分支 %s）", res.Active.Name, res.Active.Branch),
+		notice: fmt.Sprintf("已恢复到 Worktree %s（分支 %s）", res.Active.Name, displayBranch(res.Active.Branch)),
 	}
 }
 
 // Shutdown 在整个进程退出时执行（幂等）：
 //   - 干净且无新提交：静默自动清理目录、分支与元数据，并向 JSONL 追加 worktree: exit(removed)；
 //   - 目录已删但删分支失败：记录 worktree: exit(branch_kept)，提示分支保留；
-//   - 有未提交改动或新提交：静默保留目录与分支（释放 .lock 锁，保持 JSONL 末条为 enter），
+//   - 有未提交改动、新提交或已切换非托管分支：静默保留目录与分支（释放 .lock 锁，保持 JSONL 末条为 enter），
 //     并区分已归档会话（--resume <id>）与草稿（--worktree <name>）返回准确提示。
 func (w *worktreeCoord) Shutdown(ctx context.Context) string {
 	if w == nil || w.mgr == nil {
@@ -726,18 +753,25 @@ func (w *worktreeCoord) Shutdown(ctx context.Context) string {
 			return ""
 		}
 		if res != nil {
-			return fmt.Sprintf("已清理 Worktree %s 目录，但分支 %s 删除失败已保留（%v）", res.Name, res.Branch, exitErr)
+			return fmt.Sprintf("已清理 Worktree %s 目录，但分支 %s 删除失败已保留（%v）", res.Name, displayBranch(res.Branch), exitErr)
 		}
 	}
-	// 脏态、领先提交或检查/目录删除失败：保守静默保留，释放独占锁。
+	// 脏态、领先提交、非托管分支或检查/目录删除失败：保守静默保留，释放独占锁。
+	keptBranch := act.Branch
+	if _, statErr := os.Stat(act.Path); statErr == nil {
+		keptBranch = worktree.CurrentBranch(cctx, act.Path)
+	}
+	branchLabel := displayBranch(keptBranch)
 	w.mgr.ReleaseActive()
+	// 保留目录时同样必须把运行时切回主仓库：Shutdown 可能被恢复回退等路径复用，不能让组件继续绑定隔离目录。
+	w.applyWorkspace(w.mgr.MainRoot())
 	if s != nil && s.Archive() != "" {
 		if s.ID != "" {
-			return fmt.Sprintf("已保留 Worktree %s（路径: %s，分支: %s），下次可用 eicode --resume %s 继续", act.Name, act.Path, act.Branch, s.ID)
+			return fmt.Sprintf("已保留 Worktree %s（路径: %s，分支: %s），下次可用 eicode --resume %s 继续", act.Name, act.Path, branchLabel, s.ID)
 		}
-		return fmt.Sprintf("已保留 Worktree %s（路径: %s，分支: %s），下次可用 eicode --resume 继续", act.Name, act.Path, act.Branch)
+		return fmt.Sprintf("已保留 Worktree %s（路径: %s，分支: %s），下次可用 eicode --resume 继续", act.Name, act.Path, branchLabel)
 	}
-	return fmt.Sprintf("已保留 Worktree %s（路径: %s，分支: %s），当前为未归档草稿，下次可用 eicode --worktree %s 重入", act.Name, act.Path, act.Branch, act.Name)
+	return fmt.Sprintf("已保留 Worktree %s（路径: %s，分支: %s），当前为未归档草稿，下次可用 eicode --worktree %s 重入", act.Name, act.Path, branchLabel, act.Name)
 }
 
 // applyWorkspace 统一无 Chdir 切换全部目录绑定运行时组件。
@@ -915,13 +949,13 @@ func (w *worktreeCoord) registerWorktreeTools(reg *tool.Registry) error {
 			chosen := prompter(ctx, act.Name, act.Branch, act.Path, st)
 			if chosen == tui.WorktreeActionCancel {
 				return tool.Output{
-					Content: fmt.Sprintf("User canceled exiting worktree %q (branch %s). Remaining in %s.", act.Name, act.Branch, act.Path),
+					Content: fmt.Sprintf("User canceled exiting worktree %q (branch %s). Remaining in %s.", act.Name, displayBranch(act.Branch), act.Path),
 				}, nil
 			}
 			res, err := w.exitForSession(ctx, originSession, originEpoch, chosen, true)
 			if err != nil {
 				if res != nil {
-					return tool.Output{}, fmt.Errorf("Worktree %s 目录已删除并回到主仓库，但分支 %s 删除失败已保留: %w", res.Name, res.Branch, err)
+					return tool.Output{}, fmt.Errorf("Worktree %s 目录已删除并回到主仓库，但分支 %s 删除失败已保留: %w", res.Name, displayBranch(res.Branch), err)
 				}
 				return tool.Output{}, err
 			}
@@ -984,6 +1018,13 @@ func toTUIStatus(st worktree.Status) tui.WorktreeStatus {
 	}
 }
 
+func displayBranch(branch string) string {
+	if branch == "" {
+		return "detached HEAD"
+	}
+	return branch
+}
+
 func cleanupLabel(m worktree.CleanupMode) string {
 	switch m {
 	case worktree.CleanupKept:
@@ -1003,7 +1044,7 @@ func formatEnterNotice(res *worktree.EnterResult) string {
 	if res.Reused {
 		verb = "已复用并进入"
 	}
-	fmt.Fprintf(&b, "%s Worktree %s（分支 %s）\n路径: %s", verb, res.Active.Name, res.Active.Branch, res.Active.Path)
+	fmt.Fprintf(&b, "%s Worktree %s（分支 %s）\n路径: %s", verb, res.Active.Name, displayBranch(res.Active.Branch), res.Active.Path)
 	if len(res.Init.Copied) > 0 {
 		fmt.Fprintf(&b, "\n已复制: %s", strings.Join(res.Init.Copied, ", "))
 	}
@@ -1023,9 +1064,9 @@ func formatExitNotice(res *worktree.ExitResult) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "已退出 Worktree %s（%s）\n主仓库: %s", res.Name, cleanupLabel(res.Cleanup), res.RestoredCwd)
 	if res.Cleanup == worktree.CleanupKept {
-		fmt.Fprintf(&b, "\n保留路径: %s（分支 %s）", res.Path, res.Branch)
+		fmt.Fprintf(&b, "\n保留路径: %s（分支 %s）", res.Path, displayBranch(res.Branch))
 	} else if res.Cleanup == worktree.CleanupBranchKept {
-		fmt.Fprintf(&b, "\n保留分支: %s", res.Branch)
+		fmt.Fprintf(&b, "\n保留分支: %s", displayBranch(res.Branch))
 	}
 	return b.String()
 }
@@ -1033,7 +1074,7 @@ func formatExitNotice(res *worktree.ExitResult) string {
 func formatEnterToolOutput(res *worktree.EnterResult) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Entered isolated Git worktree %q\nbranch: %s\npath: %s\nbase_commit: %s\nreused: %v",
-		res.Active.Name, res.Active.Branch, res.Active.Path, res.Active.BaseCommit, res.Reused)
+		res.Active.Name, displayBranch(res.Active.Branch), res.Active.Path, res.Active.BaseCommit, res.Reused)
 	if len(res.Init.Copied) > 0 {
 		fmt.Fprintf(&b, "\ncopied: %s", strings.Join(res.Init.Copied, ", "))
 	}
@@ -1048,5 +1089,5 @@ func formatEnterToolOutput(res *worktree.EnterResult) string {
 
 func formatExitToolOutput(res *worktree.ExitResult) string {
 	return fmt.Sprintf("Exited Git worktree %q (cleanup=%s, branch=%s). Working directory restored to %s.",
-		res.Name, res.Cleanup, res.Branch, res.RestoredCwd)
+		res.Name, res.Cleanup, displayBranch(res.Branch), res.RestoredCwd)
 }

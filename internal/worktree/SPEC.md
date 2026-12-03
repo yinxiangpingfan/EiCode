@@ -14,7 +14,7 @@ tags: [worktree, isolation, git]
 
 ## 边界
 
-- 拥有：主仓库锚点解析（`git rev-parse --git-common-dir`）、名称白名单与路径遍历校验、自动短名生成、禁止嵌套校验、`.git/info/exclude` 幂等保护、`worktree.yaml` 两层解析与合并、`copy`/`symlink`/`post_create` 初始化、相对路径 `core.hooksPath` 兼容、`.meta/<name>.json` 元数据心跳与 `.meta/<name>.lock` 跨进程独占锁、dirty/ahead 状态检查、删除/保留/仅删目录保分支与四条件惰性清理。
+- 拥有：主仓库锚点解析（`git rev-parse --git-common-dir`）、名称白名单与路径遍历校验、自动短名生成、禁止嵌套校验、`.git/info/exclude` 幂等保护、`worktree.yaml` 两层解析与合并、`copy`/`symlink`/`post_create` 初始化、相对路径 `core.hooksPath` 兼容、`.meta/<name>.json` 元数据心跳与 `.meta/<name>.lock` 跨进程独占锁、dirty/ahead 状态检查、删除/保留/仅删目录保分支与五条件惰性清理。
 - 依赖：标准库、`gopkg.in/yaml.v3`、`internal/filelock`、`internal/logx`。不 import `agent`/`tui`/`perm`/`hook`/`store`/`memory`/`instructions`/`command`。
 - 不做：调用 `os.Chdir`；非 Git 目录拷贝模拟；嵌套 Worktree；自动 merge/rebase/commit；驱动权限/Hook/指令缓存切换（由 `cmd/eicode` 的 `applyWorkspace` 负责）。
 
@@ -58,13 +58,15 @@ tags: [worktree, isolation, git]
   - **额外强制确认条件**：除工作区有未提交改动、领先提交或 `AheadUnknown` 外，若目录内当前检出并非托管分支 `eicode/<name>`（含用户手动切入的普通本地分支与 `detached HEAD`，即使工作区干净且与基线同提交），一律禁止非强制自动清理并强制进入人工确认。
   - **可删除的分支口径**：确认快照与删除执行均以 `git worktree list --porcelain` 核验到的**实际检出分支**为准——选择 `removed`（强制删除 `d` + `y`）时删除目录并删除该实际检出分支（包括用户切入的非 `eicode/<name>` 普通分支）；处于 `detached HEAD` 时禁用 `branch_kept`（`b`），仅允许保留或强制仅删目录（不删分支）。
   - **目标防漂移校验（`ErrTargetChanged`）**：`InspectTarget` 采集 `(branch, head)` 快照（实际检出分支名与 Git `HEAD` 提交 ID）；`RemoveVerified` 在持有 `.meta/<name>.lock` 独占锁后复核实际分支名与 `HEAD` 提交 ID，任一变化（切分支、同分支新增提交或重写历史）均返回 `ErrTargetChanged` 并中止删除，由调用方刷新快照重新确认。
-- 惰性清理（启动后台快速扫描与 `/worktree prune`）：**四条硬条件全部满足**才删除（缺一跳过）：
+- 惰性清理（启动后台快速扫描与 `/worktree prune`）：**五条硬条件全部满足**才删除（缺一跳过）：
   1. `stale_days > 0` 且 `now - last_active_at > stale_days * 24h`；
   2. 能非阻塞获取 `.meta/<name>.lock` 独占锁；
-  3. `git status --porcelain` 为空；
-  4. `git rev-list --count <base_commit>..HEAD == 0`。
+  3. 目录内实际检出的是托管分支 `eicode/<name>`（用户切入的普通分支与 `detached HEAD` 一律跳过，因其提交可能失去唯一引用）；
+  4. `git status --porcelain` 为空；
+  5. `git rev-list --count <base_commit>..HEAD == 0` 且基线已知（`AheadUnknown` 跳过）。
+- 惰性清理只会删除托管分支 `eicode/<name>`，绝不按元数据里记录的分支名删分支，避免元数据漂移后误删用户分支。
 - 清理完毕顺带执行 `git worktree prune` 回收失效管理引用；单条失败仅记日志不阻塞启动。
 
 ## 测试
 
-- `internal/worktree/worktree_test.go`：名称白名单与路径遍历向量、`.git/info/exclude` 幂等与不改 `.gitignore`、两层 `worktree.yaml` 合并与未信任跳过项目 `post_create`、真实 `git init` 仓库的创建/进入/copy/symlink/相对 `core.hooksPath`/禁止嵌套/退出三策略（`removed`/`kept`/`branch_kept`）/惰性清理四条件逐一破坏验证。
+- `internal/worktree/worktree_test.go`：名称白名单与路径遍历向量、`.git/info/exclude` 幂等与不改 `.gitignore`、两层 `worktree.yaml` 合并与未信任跳过项目 `post_create`、真实 `git init` 仓库的创建/进入/copy/symlink/相对 `core.hooksPath`/禁止嵌套/退出三策略（`removed`/`kept`/`branch_kept`）/惰性清理五条件逐一破坏验证。

@@ -321,7 +321,7 @@ func (m *Manager) enterExistingLocked(ctx context.Context, name, wtPath string, 
 	}
 
 	branch := reg.Branch
-	if branch == "" {
+	if branch == "" && !reg.Detached {
 		branch = BranchName(name)
 	}
 	origBranch := CurrentBranch(ctx, m.repo.MainRoot)
@@ -408,7 +408,9 @@ func (m *Manager) Restore(ctx context.Context, name, recordedPath string) (*Ente
 			m.releaseActiveNoTouchLocked()
 			return nil, fmt.Errorf("路径 %s 未登记为当前仓库的有效 Git Worktree", expectedPath)
 		}
-		if reg.Branch != "" {
+		if reg.Detached {
+			m.active.Branch = ""
+		} else if reg.Branch != "" {
 			m.active.Branch = reg.Branch
 		}
 		m.touchLocked(name)
@@ -485,12 +487,22 @@ func (m *Manager) ReleaseActive() {
 // InspectActive 检查当前活跃 Worktree 的未提交改动与新提交数。
 func (m *Manager) InspectActive(ctx context.Context) (Status, error) {
 	m.mu.Lock()
-	act := m.active
-	m.mu.Unlock()
-	if act == nil {
+	if m.active == nil {
+		m.mu.Unlock()
 		return Status{}, errors.New("当前不在任何托管 Worktree 中")
 	}
-	return InspectStatus(ctx, act.Path, act.BaseCommit)
+	act := *m.active
+	m.mu.Unlock()
+	st, err := InspectStatus(ctx, act.Path, act.BaseCommit)
+	if err != nil {
+		return Status{}, err
+	}
+	// 若目录内已切换到非托管分支（不再是 eicode/<name>）或 detached HEAD，即使工作区干净且与基线同提交，
+	// 也必须禁止自动清理，强制走人工确认或静默保留。
+	if CurrentBranch(ctx, act.Path) != BranchName(act.Name) && !st.HasChanges() {
+		st.AheadUnknown = true
+	}
+	return st, nil
 }
 
 // TargetInfo 描述经 Git 与文件锁核验后的托管 Worktree 删除目标信息。
@@ -632,17 +644,24 @@ func (m *Manager) Exit(ctx context.Context, mode CleanupMode, force bool) (*Exit
 	act := *m.active
 	switch mode {
 	case CleanupKept:
+		act.Branch = CurrentBranch(ctx, act.Path)
 		m.touchLocked(act.Name)
 	case CleanupBranchKept:
-		if CurrentBranch(ctx, act.Path) == "" {
+		curBranch := CurrentBranch(ctx, act.Path)
+		if curBranch == "" {
 			return nil, fmt.Errorf("Worktree %s 当前处于 detached HEAD，没有关联分支可保留，请先为提交创建分支或显式强制删除", act.Name)
 		}
+		act.Branch = curBranch
 		if err := removeWorktreeDir(ctx, m.repo.MainRoot, act.Path, force); err != nil {
 			return nil, err
 		}
 		removeMetadata(m.repo.MainRoot, act.Name)
 	case CleanupRemoved:
+		curBranch := CurrentBranch(ctx, act.Path)
 		if !force {
+			if curBranch != BranchName(act.Name) {
+				return nil, fmt.Errorf("Worktree %s 当前检出 %s（非托管分支 %s），已取消自动清理", act.Name, displayTargetBranch(curBranch), BranchName(act.Name))
+			}
 			st, err := InspectStatus(ctx, act.Path, act.BaseCommit)
 			if err != nil {
 				return nil, fmt.Errorf("退出前核验 Worktree 状态失败: %w", err)
@@ -651,6 +670,7 @@ func (m *Manager) Exit(ctx context.Context, mode CleanupMode, force bool) (*Exit
 				return nil, fmt.Errorf("Worktree %s 存在未提交改动或新提交，已取消自动清理", act.Name)
 			}
 		}
+		act.Branch = curBranch
 		if err := removeWorktreeDir(ctx, m.repo.MainRoot, act.Path, force); err != nil {
 			return nil, err
 		}
@@ -658,16 +678,18 @@ func (m *Manager) Exit(ctx context.Context, mode CleanupMode, force bool) (*Exit
 		if m.onExitAfterRemoveDir != nil {
 			m.onExitAfterRemoveDir(act.Name)
 		}
-		// 目录已删除，使用独立有界上下文核验与删除分支，避免调用方取消导致把查询失败误判为分支不存在。
-		branchCtx, cancelBranch := detachedBranchCtx(ctx)
-		defer cancelBranch()
-		exists, checkErr := checkBranchExists(branchCtx, m.repo.MainRoot, act.Branch)
 		var branchErr error
-		if checkErr != nil {
-			branchErr = checkErr
-		} else if exists {
-			delForce := force || branchAtCommit(branchCtx, m.repo.MainRoot, act.Branch, act.BaseCommit)
-			branchErr = deleteBranch(branchCtx, m.repo.MainRoot, act.Branch, delForce)
+		if act.Branch != "" {
+			// 目录已删除，使用独立有界上下文核验与删除分支，避免调用方取消导致把查询失败误判为分支不存在。
+			branchCtx, cancelBranch := detachedBranchCtx(ctx)
+			defer cancelBranch()
+			exists, checkErr := checkBranchExists(branchCtx, m.repo.MainRoot, act.Branch)
+			if checkErr != nil {
+				branchErr = checkErr
+			} else if exists {
+				delForce := force || branchAtCommit(branchCtx, m.repo.MainRoot, act.Branch, act.BaseCommit)
+				branchErr = deleteBranch(branchCtx, m.repo.MainRoot, act.Branch, delForce)
+			}
 		}
 		if branchErr != nil {
 			// 目录已删除，必须先清理活跃状态与锁，避免留下指向已删除目录的僵尸状态；
@@ -863,7 +885,9 @@ func (m *Manager) List(ctx context.Context) ([]Info, error) {
 			it = &Info{Name: rel, Path: p, Branch: reg.Branch}
 			byName[rel] = it
 		}
-		if reg.Branch != "" {
+		if reg.Detached {
+			it.Branch = ""
+		} else if reg.Branch != "" {
 			it.Branch = reg.Branch
 		}
 	}
@@ -983,6 +1007,11 @@ func (m *Manager) Prune(ctx context.Context) PruneReport {
 				rep.Removed = append(rep.Removed, name)
 				return
 			}
+			// 安全兜底：已切换到非托管分支或 detached HEAD 时绝不自动清理。
+			if curBranch := CurrentBranch(ctx, wtPath); curBranch != BranchName(name) {
+				rep.Skipped[name] = fmt.Sprintf("当前检出 %s（非托管分支）", displayTargetBranch(curBranch))
+				return
+			}
 			st, err := InspectStatus(ctx, wtPath, lockedMeta.BaseCommit)
 			if err != nil {
 				rep.Skipped[name] = "状态检查失败"
@@ -1003,10 +1032,7 @@ func (m *Manager) Prune(ctx context.Context) PruneReport {
 				rep.Skipped[name] = "删除目录失败"
 				return
 			}
-			branch := lockedMeta.Branch
-			if branch == "" {
-				branch = BranchName(name)
-			}
+			branch := BranchName(name)
 			branchCtx, cancelBranch := detachedBranchCtx(ctx)
 			if exists, checkErr := checkBranchExists(branchCtx, m.repo.MainRoot, branch); checkErr != nil {
 				logx.Dev().Info("惰性清理检查 worktree 分支失败", "name", name, "branch", branch, "err", checkErr.Error())
