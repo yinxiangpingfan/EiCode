@@ -457,12 +457,12 @@ func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 		c.SetWorktree(wt)
 		c.beginWorktreePrompts()
 		defer c.endWorktreePrompts()
-		c.beginWorktreeTurn()
+		turnCtx := c.beginWorktreeTurn(context.Background())
 		c.turn = make(chan agent.Event) // 模拟活跃回合
 
 		done := make(chan WorktreeExitAction, 1)
 		go func() {
-			done <- c.PromptWorktreeExit(context.Background(), "feat-tool", "eicode/feat-tool", "/repo/.eicode/worktrees/feat-tool", WorktreeStatus{Dirty: true, ModifiedFiles: 1})
+			done <- c.PromptWorktreeExit(turnCtx, "feat-tool", "eicode/feat-tool", "/repo/.eicode/worktrees/feat-tool", WorktreeStatus{Dirty: true, ModifiedFiles: 1})
 		}()
 
 		select {
@@ -519,7 +519,7 @@ func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 		// 2) 工具确认卡刚打开就按 n 应立即取消并回复 cancel
 		c.beginWorktreePrompts()
 		defer c.endWorktreePrompts()
-		c.beginWorktreeTurn()
+		_ = c.beginWorktreeTurn(context.Background())
 		c.turn = make(chan agent.Event)
 		_, turnID, _ := c.worktreeTurnSnapshot()
 		reply := make(chan WorktreeExitAction, 1)
@@ -546,46 +546,123 @@ func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 		}
 	})
 
-	t.Run("cross-turn independent context request is canceled and rejected", func(t *testing.T) {
+	t.Run("cross-turn token binding and deterministic turnDone unblocking", func(t *testing.T) {
 		c, _ := newTrustTestApp(t, true, false)
 		c.beginWorktreePrompts()
 		defer c.endWorktreePrompts()
 
-		// 无活跃回合时 PromptWorktreeExit 应立即返回 cancel
+		// 1) 无活跃回合时 PromptWorktreeExit 应立即返回 cancel
 		if act := c.PromptWorktreeExit(context.Background(), "no-turn", "eicode/no-turn", "/repo/.eicode/worktrees/no-turn", WorktreeStatus{Dirty: true}); act != WorktreeActionCancel {
 			t.Fatalf("无活跃回合调用应立即返回 cancel，got %q", act)
 		}
 
-		// 1) 回合 1 启动，使用独立 context.Background() 发起 PromptWorktreeExit 并在通道阻塞；回合 1 结束时必须立即解除阻塞返回 cancel
-		c.beginWorktreeTurn()
+		// 2) 回合 1 活跃期间，缺少发起回合标识的裸 context.Background() 或其他 ChatApp 的 token 均必须在入队前被拒绝
+		turn1Ctx := c.beginWorktreeTurn(context.Background())
 		c.turn = make(chan agent.Event)
 		_, turn1ID, _ := c.worktreeTurnSnapshot()
+		if act := c.PromptWorktreeExit(context.Background(), "unbound", "eicode/unbound", "/repo/.eicode/worktrees/unbound", WorktreeStatus{Dirty: true}); act != WorktreeActionCancel {
+			t.Fatalf("缺少回合标识的调用必须在入队前返回 cancel，got %q", act)
+		}
+		otherApp, _ := newTrustTestApp(t, true, false)
+		otherTurnCtx := otherApp.beginWorktreeTurn(context.Background())
+		if act := c.PromptWorktreeExit(otherTurnCtx, "wrong-app", "eicode/wrong-app", "/repo/.eicode/worktrees/wrong-app", WorktreeStatus{Dirty: true}); act != WorktreeActionCancel {
+			t.Fatalf("其他 ChatApp 的回合标识必须在入队前返回 cancel，got %q", act)
+		}
+		if len(c.wtPrompts) != 0 {
+			t.Fatalf("被拒绝的无标识调用绝不能入队，len=%d", len(c.wtPrompts))
+		}
 
-		// 占满缓冲槽使 PromptWorktreeExit 停在入队 select 上
-		blockerReply := make(chan WorktreeExitAction, 1)
-		c.wtPrompts <- WorktreePromptRequest{Ctx: context.Background(), TurnID: turn1ID, Name: "blocker", Reply: blockerReply}
-
-		done := make(chan WorktreeExitAction, 1)
-		go func() {
-			done <- c.PromptWorktreeExit(context.Background(), "turn1-bg", "eicode/turn1-bg", "/repo/.eicode/worktrees/turn1-bg", WorktreeStatus{Dirty: true})
-		}()
-		time.Sleep(20 * time.Millisecond)
-
+		// 3) 回合 1 派发时绑定了标识的独立（未取消）context，若被调度延迟到回合 2 才进入 PromptWorktreeExit，
+		//    必须在入队前被拒绝，绝不能被误标成回合 2 并弹出确认卡
+		delayedTurn1Ctx := context.WithoutCancel(turn1Ctx)
 		c.finishStream()
+		_ = c.beginWorktreeTurn(context.Background())
+		c.turn = make(chan agent.Event)
+		if act := c.PromptWorktreeExit(delayedTurn1Ctx, "delayed-turn1", "eicode/delayed-turn1", "/repo/.eicode/worktrees/delayed-turn1", WorktreeStatus{Dirty: true}); act != WorktreeActionCancel {
+			t.Fatalf("延迟到回合 2 的回合 1 独立 context 调用必须返回 cancel，got %q", act)
+		}
+		if len(c.wtPrompts) != 0 || c.pendingWT != nil {
+			t.Fatalf("过期回合调用不得入队或弹卡: queued=%d pending=%+v", len(c.wtPrompts), c.pendingWT)
+		}
+		c.finishStream()
+
+		// 4) 同步点验证入队阶段阻塞：仅关闭 turnDone（不调用 finishStream / 不清空队列）即可解除阻塞返回 cancel
+		enqueueTurnCtx := context.WithoutCancel(c.beginWorktreeTurn(context.Background()))
+		c.turn = make(chan agent.Event)
+		_, enqueueTurnID, _ := c.worktreeTurnSnapshot()
+		blockerReply := make(chan WorktreeExitAction, 1)
+		c.wtPrompts <- WorktreePromptRequest{Ctx: context.Background(), TurnID: enqueueTurnID, Name: "blocker", Reply: blockerReply}
+
+		enteredEnqueue := make(chan struct{})
+		c.wtRunMu.Lock()
+		c.wtOnBeforeEnqueue = func() { close(enteredEnqueue) }
+		c.wtOnBeforeWaitReply = nil
+		c.wtRunMu.Unlock()
+
+		enqueueDone := make(chan WorktreeExitAction, 1)
+		go func() {
+			enqueueDone <- c.PromptWorktreeExit(enqueueTurnCtx, "block-enqueue", "eicode/block-enqueue", "/repo/.eicode/worktrees/block-enqueue", WorktreeStatus{Dirty: true})
+		}()
 		select {
-		case act := <-done:
+		case <-enteredEnqueue:
+		case <-time.After(time.Second):
+			t.Fatal("等待 PromptWorktreeExit 到达入队同步点超时")
+		}
+		// 仅关闭当前回合的 turnDone，blocker 仍留在缓冲槽里，证明确实由入队 select 的 <-turnDone 唤醒
+		c.endWorktreeTurn()
+		select {
+		case act := <-enqueueDone:
 			if act != WorktreeActionCancel {
-				t.Fatalf("回合 1 结束后独立 ctx 请求应返回 cancel，got %q", act)
+				t.Fatalf("入队阻塞遇 turnDone 关闭应返回 cancel，got %q", act)
 			}
 		case <-time.After(time.Second):
-			t.Fatal("回合 1 结束后独立 ctx 的 PromptWorktreeExit 仍被阻塞")
+			t.Fatal("turnDone 关闭后入队阻塞的 PromptWorktreeExit 仍未解除")
 		}
-		if act := <-blockerReply; act != WorktreeActionCancel {
-			t.Fatalf("finishStream 应清空排队请求，got %q", act)
+		if len(c.wtPrompts) != 1 || len(blockerReply) != 0 {
+			t.Fatalf("入队阶段测试不应清空 blocker 队列: queued=%d blockerReplied=%d", len(c.wtPrompts), len(blockerReply))
 		}
+		<-c.wtPrompts // 清理测试占位请求
+		c.turn = nil
 
-		// 2) 回合 2 已开始（c.turn != nil），此时回合 1 的旧请求晚到入队并被消费：必须被拒绝，不能在新回合弹出确认卡
-		c.beginWorktreeTurn()
+		// 5) 同步点验证等待应答阶段阻塞：入队成功并被取出但不回复 req.Reply，仅关闭 turnDone 即可解除阻塞返回 cancel
+		waitTurnCtx := context.WithoutCancel(c.beginWorktreeTurn(context.Background()))
+		c.turn = make(chan agent.Event)
+		enteredWaitReply := make(chan struct{})
+		c.wtRunMu.Lock()
+		c.wtOnBeforeEnqueue = nil
+		c.wtOnBeforeWaitReply = func() { close(enteredWaitReply) }
+		c.wtRunMu.Unlock()
+
+		waitDone := make(chan WorktreeExitAction, 1)
+		go func() {
+			waitDone <- c.PromptWorktreeExit(waitTurnCtx, "block-reply", "eicode/block-reply", "/repo/.eicode/worktrees/block-reply", WorktreeStatus{Dirty: true})
+		}()
+		select {
+		case <-enteredWaitReply:
+		case <-time.After(time.Second):
+			t.Fatal("等待 PromptWorktreeExit 到达等待应答同步点超时")
+		}
+		req := <-c.wtPrompts // 取出请求但刻意不向 req.Reply 发送应答
+		c.endWorktreeTurn()
+		select {
+		case act := <-waitDone:
+			if act != WorktreeActionCancel {
+				t.Fatalf("等待应答阻塞遇 turnDone 关闭应返回 cancel，got %q", act)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("turnDone 关闭后等待应答的 PromptWorktreeExit 仍未解除")
+		}
+		if len(req.Reply) != 0 {
+			t.Fatalf("不应通过 req.Reply 代替 turnDone 返回取消，len(req.Reply)=%d", len(req.Reply))
+		}
+		c.wtRunMu.Lock()
+		c.wtOnBeforeEnqueue = nil
+		c.wtOnBeforeWaitReply = nil
+		c.wtRunMu.Unlock()
+		c.turn = nil
+
+		// 6) 新回合已开始时，若旧回合请求晚到 openToolWorktreePrompt，必须被 TurnID 校验拒绝
+		_ = c.beginWorktreeTurn(context.Background())
 		c.turn = make(chan agent.Event)
 		staleReply := make(chan WorktreeExitAction, 1)
 		c.openToolWorktreePrompt(WorktreePromptRequest{
@@ -630,7 +707,7 @@ func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 		}
 
 		// 2) 回合活跃但请求 ctx 已取消：拒绝弹卡
-		c.beginWorktreeTurn()
+		_ = c.beginWorktreeTurn(context.Background())
 		c.turn = make(chan agent.Event)
 		_, activeTurnID, _ := c.worktreeTurnSnapshot()
 		ctx, cancel := context.WithCancel(context.Background())

@@ -136,14 +136,26 @@ func (c *ChatApp) endWorktreePrompts() {
 	c.drainWorktreePrompts()
 }
 
-func (c *ChatApp) beginWorktreeTurn() {
+type worktreeTurnKey struct{}
+
+type worktreeTurnToken struct {
+	app *ChatApp
+	id  uint64
+}
+
+func (c *ChatApp) beginWorktreeTurn(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	c.wtRunMu.Lock()
 	if c.wtTurnDone != nil {
 		close(c.wtTurnDone)
 	}
 	c.wtTurnID++
+	id := c.wtTurnID
 	c.wtTurnDone = make(chan struct{})
 	c.wtRunMu.Unlock()
+	return context.WithValue(ctx, worktreeTurnKey{}, worktreeTurnToken{app: c, id: id})
 }
 
 func (c *ChatApp) endWorktreeTurn() {
@@ -166,24 +178,38 @@ func (c *ChatApp) worktreeTurnSnapshot() (runDone <-chan struct{}, turnID uint64
 }
 
 // PromptWorktreeExit 供后台工具 goroutine 请求 TUI 主循环弹出退出保护确认卡并阻塞等待结果。
-// 请求绑定当前运行期与发起回合：若 TUI 未运行、无活跃回合、发起回合结束或 ctx 已取消，立即返回 WorktreeActionCancel，绝不跨轮弹出或永久阻塞。
+// 调用方 ctx 必须携带由 beginWorktreeTurn 在工具派发前绑定的发起回合标识；
+// 若 TUI 未运行、缺少回合标识、发起回合已过期/结束或 ctx 已取消，立即返回 WorktreeActionCancel，绝不跨轮绑定、弹出或永久阻塞。
 func (c *ChatApp) PromptWorktreeExit(ctx context.Context, name, branch, path string, st WorktreeStatus) WorktreeExitAction {
 	if c.wtPrompts == nil || ctx == nil || ctx.Err() != nil {
 		return WorktreeActionCancel
 	}
-	runDone, turnID, turnDone := c.worktreeTurnSnapshot()
-	if runDone == nil || turnDone == nil || turnID == 0 {
+	tok, ok := ctx.Value(worktreeTurnKey{}).(worktreeTurnToken)
+	if !ok || tok.app != c || tok.id == 0 {
+		return WorktreeActionCancel
+	}
+	c.wtRunMu.Lock()
+	runDone := c.wtRunDone
+	curTurnID := c.wtTurnID
+	turnDone := c.wtTurnDone
+	onBeforeEnqueue := c.wtOnBeforeEnqueue
+	onBeforeWaitReply := c.wtOnBeforeWaitReply
+	c.wtRunMu.Unlock()
+	if runDone == nil || turnDone == nil || curTurnID == 0 || tok.id != curTurnID {
 		return WorktreeActionCancel
 	}
 	reply := make(chan WorktreeExitAction, 1)
 	req := WorktreePromptRequest{
 		Ctx:    ctx,
-		TurnID: turnID,
+		TurnID: tok.id,
 		Name:   name,
 		Branch: branch,
 		Path:   path,
 		Status: st,
 		Reply:  reply,
+	}
+	if onBeforeEnqueue != nil {
+		onBeforeEnqueue()
 	}
 	select {
 	case c.wtPrompts <- req:
@@ -193,6 +219,9 @@ func (c *ChatApp) PromptWorktreeExit(ctx context.Context, name, branch, path str
 		return WorktreeActionCancel
 	case <-runDone:
 		return WorktreeActionCancel
+	}
+	if onBeforeWaitReply != nil {
+		onBeforeWaitReply()
 	}
 	select {
 	case act := <-reply:
