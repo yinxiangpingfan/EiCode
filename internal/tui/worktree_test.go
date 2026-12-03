@@ -563,9 +563,18 @@ func TestWorktreeDetachedHeadDisablesBranchKept(t *testing.T) {
 func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 	t.Run("before Run returns cancel immediately without blocking", func(t *testing.T) {
 		c, _ := newTrustTestApp(t, true, false)
-		act := c.PromptWorktreeExit(context.Background(), "feat-tool", "eicode/feat-tool", "/repo/.eicode/worktrees/feat-tool", WorktreeStatus{Dirty: true})
-		if act != WorktreeActionCancel {
-			t.Fatalf("Run 启动前调用应立即返回 cancel，got %q", act)
+		// 异步 + 短超时：若运行期校验回归让请求入队，同步调用会卡到整包超时。
+		done := make(chan WorktreeExitAction, 1)
+		go func() {
+			done <- c.PromptWorktreeExit(context.Background(), "feat-tool", "eicode/feat-tool", "/repo/.eicode/worktrees/feat-tool", WorktreeStatus{Dirty: true})
+		}()
+		select {
+		case act := <-done:
+			if act != WorktreeActionCancel {
+				t.Fatalf("Run 启动前调用应立即返回 cancel，got %q", act)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Run 启动前的调用必须立即返回，实际阻塞（疑似运行期校验回归）")
 		}
 	})
 
@@ -669,23 +678,39 @@ func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 		c.beginWorktreePrompts()
 		defer c.endWorktreePrompts()
 
-		// 1) 无活跃回合时 PromptWorktreeExit 应立即返回 cancel
-		if act := c.PromptWorktreeExit(context.Background(), "no-turn", "eicode/no-turn", "/repo/.eicode/worktrees/no-turn", WorktreeStatus{Dirty: true}); act != WorktreeActionCancel {
-			t.Fatalf("无活跃回合调用应立即返回 cancel，got %q", act)
+		// 拒绝路径一律异步发起 + 短超时：若回合校验回归让请求入队，同步调用会因无人消费/应答而卡到整包超时。
+		// mustCancelImmediately 要求调用在短时间内自行返回 cancel，且不发生入队、不弹卡。
+		mustCancelImmediately := func(label string, callCtx context.Context, name string) {
+			t.Helper()
+			queuedBefore := len(c.wtPrompts)
+			done := make(chan WorktreeExitAction, 1)
+			go func() {
+				done <- c.PromptWorktreeExit(callCtx, name, "eicode/"+name, "/repo/.eicode/worktrees/"+name, WorktreeStatus{Dirty: true})
+			}()
+			select {
+			case act := <-done:
+				if act != WorktreeActionCancel {
+					t.Fatalf("%s：应在入队前立即返回 cancel，got %q", label, act)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s：被拒绝的调用必须在入队前立即返回，实际阻塞（疑似回合校验回归导致请求入队）", label)
+			}
+			if len(c.wtPrompts) != queuedBefore || c.pendingWT != nil {
+				t.Fatalf("%s：被拒绝的调用绝不能入队或弹卡: queued=%d pending=%+v", label, len(c.wtPrompts), c.pendingWT)
+			}
 		}
+
+		// 1) 无活跃回合时 PromptWorktreeExit 应立即返回 cancel
+		mustCancelImmediately("无活跃回合", context.Background(), "no-turn")
 
 		// 2) 回合 1 活跃期间，缺少发起回合标识的裸 context.Background() 或其他 ChatApp 的 token 均必须在入队前被拒绝
 		turn1Ctx := c.beginWorktreeTurn(context.Background())
 		c.turn = make(chan agent.Event)
 		_, turn1ID, _ := c.worktreeTurnSnapshot()
-		if act := c.PromptWorktreeExit(context.Background(), "unbound", "eicode/unbound", "/repo/.eicode/worktrees/unbound", WorktreeStatus{Dirty: true}); act != WorktreeActionCancel {
-			t.Fatalf("缺少回合标识的调用必须在入队前返回 cancel，got %q", act)
-		}
+		mustCancelImmediately("缺少回合标识", context.Background(), "unbound")
 		otherApp, _ := newTrustTestApp(t, true, false)
 		otherTurnCtx := otherApp.beginWorktreeTurn(context.Background())
-		if act := c.PromptWorktreeExit(otherTurnCtx, "wrong-app", "eicode/wrong-app", "/repo/.eicode/worktrees/wrong-app", WorktreeStatus{Dirty: true}); act != WorktreeActionCancel {
-			t.Fatalf("其他 ChatApp 的回合标识必须在入队前返回 cancel，got %q", act)
-		}
+		mustCancelImmediately("其他 ChatApp 的回合标识", otherTurnCtx, "wrong-app")
 		if len(c.wtPrompts) != 0 {
 			t.Fatalf("被拒绝的无标识调用绝不能入队，len=%d", len(c.wtPrompts))
 		}
@@ -696,12 +721,7 @@ func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 		c.finishStream()
 		_ = c.beginWorktreeTurn(context.Background())
 		c.turn = make(chan agent.Event)
-		if act := c.PromptWorktreeExit(delayedTurn1Ctx, "delayed-turn1", "eicode/delayed-turn1", "/repo/.eicode/worktrees/delayed-turn1", WorktreeStatus{Dirty: true}); act != WorktreeActionCancel {
-			t.Fatalf("延迟到回合 2 的回合 1 独立 context 调用必须返回 cancel，got %q", act)
-		}
-		if len(c.wtPrompts) != 0 || c.pendingWT != nil {
-			t.Fatalf("过期回合调用不得入队或弹卡: queued=%d pending=%+v", len(c.wtPrompts), c.pendingWT)
-		}
+		mustCancelImmediately("延迟到回合 2 的回合 1 独立 context", delayedTurn1Ctx, "delayed-turn1")
 		c.finishStream()
 
 		// 4) 同步点验证入队阶段阻塞：仅关闭 turnDone（不调用 finishStream / 不清空队列）即可解除阻塞返回 cancel
