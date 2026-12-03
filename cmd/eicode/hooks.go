@@ -74,7 +74,11 @@ func (a *hooksAdapter) Updates() <-chan tui.HookRun { return a.updates }
 // postHookError 把加载错误作为一条 failed 记录推给 TUI(/trust 重载后用户能看到项目级规则没生效)。
 func (a *hooksAdapter) postHookError(errs []string) {
 	for _, e := range errs {
-		a.updates <- tui.HookRun{RuleID: "hooks.yaml", Event: "reload", Status: "failed", Output: e}
+		select {
+		case a.updates <- tui.HookRun{RuleID: "hooks.yaml", Event: "reload", Status: "failed", Output: e}:
+		default:
+			logx.Dev().Info("hook 错误记录丢弃(队列已满)", "err", e)
+		}
 	}
 }
 

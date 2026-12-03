@@ -133,6 +133,7 @@ type ChatApp struct {
 	wtPrompts     chan WorktreePromptRequest                                  // 后台工具(exit_worktree)向 TUI 主循环请求的退出确认通道
 	wtRunMu       sync.Mutex
 	wtRunDone     chan struct{}
+	exitHook      func() // Run 退出时在关闭终端后、关闭 session 前执行
 }
 
 type preparedTurn struct {
@@ -1124,8 +1125,18 @@ func (c *ChatApp) saveTurn(ev agent.Event) error {
 	return nil
 }
 
+// SetExitHook 注册退出收尾回调：在 Run 关闭终端后、关闭 session 前执行（用于 app_exit hook 与 Worktree 退出清理）。
+func (c *ChatApp) SetExitHook(fn func()) {
+	c.exitHook = fn
+}
+
 func (c *ChatApp) Run() error {
-	defer func() { _ = c.session.Close() }()
+	defer func() {
+		if c.exitHook != nil {
+			c.exitHook()
+		}
+		_ = c.session.Close()
+	}()
 	app, err := newTerminalApp(tui.WithRootComponent(c), tui.WithMouse())
 	if err != nil {
 		return err

@@ -100,6 +100,13 @@ func (c *ChatApp) SetWorktree(wt WorktreeController) {
 	c.wt = wt
 }
 
+// AddNotice 在启动阶段（Run 之前）向转录区追加一条界面通知（不写入会话历史）。
+func (c *ChatApp) AddNotice(text string) {
+	if text != "" {
+		c.notice(text)
+	}
+}
+
 func (c *ChatApp) beginWorktreePrompts() {
 	c.wtRunMu.Lock()
 	c.wtRunDone = make(chan struct{})

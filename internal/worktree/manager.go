@@ -431,6 +431,15 @@ func (m *Manager) Exit(ctx context.Context, mode CleanupMode, force bool) (*Exit
 		}
 		removeMetadata(m.repo.MainRoot, act.Name)
 	case CleanupRemoved:
+		if !force {
+			st, err := InspectStatus(ctx, act.Path, act.BaseCommit)
+			if err != nil {
+				return nil, fmt.Errorf("退出前核验 Worktree 状态失败: %w", err)
+			}
+			if st.HasChanges() {
+				return nil, fmt.Errorf("Worktree %s 存在未提交改动或新提交，已取消自动清理", act.Name)
+			}
+		}
 		if err := removeWorktreeDir(ctx, m.repo.MainRoot, act.Path, force); err != nil {
 			return nil, err
 		}
@@ -503,6 +512,20 @@ func (m *Manager) Remove(ctx context.Context, name string, mode CleanupMode, for
 		branch = reg.Branch
 	} else if metaErr == nil && meta.Branch != "" {
 		branch = meta.Branch
+	}
+
+	if mode == CleanupRemoved && !force && (isReg || statErr == nil) {
+		base := ""
+		if metaErr == nil {
+			base = meta.BaseCommit
+		}
+		st, err := InspectStatus(ctx, wtPath, base)
+		if err != nil {
+			return fmt.Errorf("删除前核验 Worktree 状态失败: %w", err)
+		}
+		if st.HasChanges() {
+			return fmt.Errorf("Worktree %s 存在未提交改动或新提交，已取消自动清理", name)
+		}
 	}
 
 	if isReg || statErr == nil {
