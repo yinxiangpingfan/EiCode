@@ -21,7 +21,7 @@ import (
 const runOutputKeep = runOutputLimit
 
 // runAction 执行一个动作,返回运行记录;注入正文进投递队列。
-func (e *Engine) runAction(ctx context.Context, ev Event, c Context, r *rule, a *action) Run {
+func (e *Engine) runAction(ctx context.Context, ev Event, c Context, r *rule, a *action, cwd string) Run {
 	run := Run{RuleID: r.ID, Event: ev, Actions: a.Type}
 	timeout := a.timeout(r, ev)
 	actx, cancel := context.WithTimeout(ctx, timeout)
@@ -30,7 +30,7 @@ func (e *Engine) runAction(ctx context.Context, ev Event, c Context, r *rule, a 
 	var text string
 	switch a.Type {
 	case actCommand:
-		stdout, stderr, status, err := e.runCommand(actx, a, c, timeout)
+		stdout, stderr, status, err := e.runCommand(actx, a, c, timeout, cwd)
 		run.Status, run.Output = status, summarizeOutput(stdout, stderr)
 		if err != nil {
 			run.Output = clip(err.Error()+"\n"+run.Output, runOutputKeep)
@@ -56,11 +56,11 @@ func (e *Engine) runAction(ctx context.Context, ev Event, c Context, r *rule, a 
 	return run
 }
 
-// runCommand 跑 bash -c:cwd 为会话目录,环境继承并追加 EICODE_*,stdin 喂上下文 JSON。
+// runCommand 跑 bash -c:cwd 为事件触发时快照的会话目录,环境继承并追加 EICODE_*,stdin 喂上下文 JSON。
 // 超时或取消终止整个进程组;非零退出计 failed。
-func (e *Engine) runCommand(ctx context.Context, a *action, c Context, timeout time.Duration) (stdout, stderr string, status string, err error) {
+func (e *Engine) runCommand(ctx context.Context, a *action, c Context, timeout time.Duration, cwd string) (stdout, stderr string, status string, err error) {
 	cmd := exec.CommandContext(ctx, "bash", "-c", renderTemplate(a.Command, c, modeShell))
-	cmd.Dir = e.Cwd()
+	cmd.Dir = cwd
 	cmd.Env = append(os.Environ(), envVars(c)...)
 	cmd.Stdin = bytes.NewReader(buildStdin(c))
 	var out, errb bytes.Buffer

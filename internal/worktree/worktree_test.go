@@ -556,3 +556,172 @@ func TestManagerPruneFourHardConditions(t *testing.T) {
 		t.Fatalf("stale_days=0 should disable prune, got %+v", rep2)
 	}
 }
+
+func TestManagerReenterKeptBranchPreservesBaseAndBlocksAutoDelete(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	mgr, err := NewManager(ctx, repo, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 创建 Worktree、提交新代码后选 b 保留分支退出
+	res1, err := mgr.Enter(ctx, "kept-br", "cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(res1.Active.Path, "feature.txt"), "important work\n", 0o644)
+	runGit(t, res1.Active.Path, "add", "feature.txt")
+	runGit(t, res1.Active.Path, "commit", "-m", "feat: keep me")
+	savedCommit := strings.TrimSpace(runGit(t, res1.Active.Path, "rev-parse", "HEAD"))
+
+	if _, err := mgr.Exit(ctx, CleanupBranchKept, false); err != nil {
+		t.Fatalf("Exit(CleanupBranchKept): %v", err)
+	}
+	if !branchExists(ctx, repo, "eicode/kept-br") {
+		t.Fatal("branch eicode/kept-br should remain after CleanupBranchKept")
+	}
+
+	// 2. 同名重入：严禁把保留分支的 HEAD 设为新基线，必须能识别 ahead=1 并拒绝非强制自动清理
+	res2, err := mgr.Enter(ctx, "kept-br", "cli")
+	if err != nil {
+		t.Fatalf("re-enter kept-br: %v", err)
+	}
+	if res2.Active.BaseCommit == savedCommit {
+		t.Fatalf("reused branch BaseCommit must not equal branch HEAD %s", savedCommit)
+	}
+	st, err := mgr.InspectActive(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Ahead != 1 || !st.HasChanges() {
+		t.Fatalf("expected Ahead=1 and HasChanges=true after re-entering kept branch, got %+v", st)
+	}
+	if _, err := mgr.Exit(ctx, CleanupRemoved, false); err == nil {
+		t.Fatal("non-force CleanupRemoved must refuse to delete reused branch with unmerged commit")
+	}
+	if !branchExists(ctx, repo, "eicode/kept-br") {
+		t.Fatal("branch eicode/kept-br must still exist after refused CleanupRemoved")
+	}
+	mgr.ReleaseActive()
+
+	// 3. 无法验证基线的孤立分支：BaseCommit 留空，AheadUnknown=true，禁止自动清理
+	runGit(t, repo, "checkout", "--orphan", "eicode/orphan-br")
+	runGit(t, repo, "rm", "-rf", ".")
+	writeFile(t, filepath.Join(repo, "orphan.txt"), "orphan\n", 0o644)
+	runGit(t, repo, "add", "orphan.txt")
+	runGit(t, repo, "commit", "-m", "orphan commit")
+	runGit(t, repo, "checkout", "main")
+
+	resOrphan, err := mgr.Enter(ctx, "orphan-br", "cli")
+	if err != nil {
+		t.Fatalf("enter orphan-br: %v", err)
+	}
+	if resOrphan.Active.BaseCommit != "" {
+		t.Fatalf("unverifiable merge-base should leave BaseCommit empty, got %q", resOrphan.Active.BaseCommit)
+	}
+	stOrphan, err := mgr.InspectActive(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stOrphan.AheadUnknown || !stOrphan.HasChanges() {
+		t.Fatalf("expected AheadUnknown=true for orphan branch, got %+v", stOrphan)
+	}
+	if _, err := mgr.Exit(ctx, CleanupRemoved, false); err == nil {
+		t.Fatal("non-force CleanupRemoved must refuse when BaseCommit is unverifiable")
+	}
+	mgr.ReleaseActive()
+}
+
+func TestManagerPruneRereadsMetadataUnderLock(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	baseNow := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+
+	mgr, err := NewManager(ctx, repo, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.now = func() time.Time { return baseNow }
+
+	res, err := mgr.Enter(ctx, "race-wt", "cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Exit(ctx, CleanupKept, false); err != nil {
+		t.Fatal(err)
+	}
+	// 先把元数据写为 10 天前（过期）
+	meta, err := readMetadata(repo, "race-wt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.LastActiveAt = baseNow.Add(-10 * 24 * time.Hour)
+	if err := writeMetadata(repo, meta); err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟另一进程在 Prune 扫描后、加锁前的间隙恢复该 Worktree、刷新心跳并退出保留
+	mgr.onPruneBeforeLock = func(name string) {
+		if name != "race-wt" {
+			return
+		}
+		fresh, rerr := readMetadata(repo, name)
+		if rerr != nil {
+			t.Errorf("readMetadata in hook: %v", rerr)
+			return
+		}
+		fresh.LastActiveAt = baseNow.Add(-5 * time.Minute)
+		if werr := writeMetadata(repo, fresh); werr != nil {
+			t.Errorf("writeMetadata in hook: %v", werr)
+		}
+	}
+
+	rep := mgr.Prune(ctx)
+	if len(rep.Removed) != 0 {
+		t.Fatalf("Prune must not remove worktree whose heartbeat refreshed before lock, removed=%v", rep.Removed)
+	}
+	if rep.Skipped["race-wt"] != "未超期" {
+		t.Fatalf("expected race-wt skipped as 未超期, got %+v", rep.Skipped)
+	}
+	if _, err := os.Stat(res.Active.Path); err != nil {
+		t.Fatalf("race-wt directory should still exist: %v", err)
+	}
+}
+
+func TestManagerExitPartialFailureReturnsBranchKeptResult(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	mgr, err := NewManager(ctx, repo, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr.Enter(ctx, "partial-wt", "cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 制造真实 Git 场景：Worktree 分离 HEAD，主仓库检出同名分支 → 删目录成功但 git branch -D 必然失败
+	runGit(t, res.Active.Path, "checkout", "--detach")
+	runGit(t, repo, "checkout", res.Active.Branch)
+
+	exitRes, exitErr := mgr.Exit(ctx, CleanupRemoved, false)
+	if exitErr == nil {
+		t.Fatal("expected deleteBranch error when branch is checked out in main repo")
+	}
+	if exitRes == nil {
+		t.Fatal("expected partial ExitResult when directory was removed but branch deletion failed")
+	}
+	if exitRes.Cleanup != CleanupBranchKept || exitRes.RestoredCwd != mgr.MainRoot() {
+		t.Fatalf("unexpected partial ExitResult: %+v", exitRes)
+	}
+	if mgr.Active() != nil {
+		t.Fatalf("mgr.Active() should be cleared after directory removal, got %+v", mgr.Active())
+	}
+	if _, err := os.Stat(res.Active.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worktree directory should already be removed: %v", err)
+	}
+	if !branchExists(ctx, repo, res.Active.Branch) {
+		t.Fatal("branch should remain intact when deleteBranch fails")
+	}
+}
+

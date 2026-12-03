@@ -225,6 +225,17 @@ func branchAtCommit(ctx context.Context, mainRoot, branch, commit string) bool {
 	return strings.TrimSpace(out) == strings.TrimSpace(commit)
 }
 
+func mergeBase(ctx context.Context, mainRoot, commitA, commitB string) string {
+	if strings.TrimSpace(commitA) == "" || strings.TrimSpace(commitB) == "" {
+		return ""
+	}
+	out, err := gitOutput(ctx, mainRoot, "merge-base", commitA, commitB)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
 // CurrentBranch 返回当前检出的短分支名（detached HEAD 返回空串）。
 func CurrentBranch(ctx context.Context, dir string) string {
 	out, err := gitOutput(ctx, dir, "symbolic-ref", "--short", "HEAD")

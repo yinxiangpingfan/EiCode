@@ -192,26 +192,9 @@ func main() {
 	}
 
 	// 启动进入 / 恢复 Worktree（先于 env 补齐和 TUI 启动，确保运行时已就位）。
-	var startupWTNotice string
-	if opts.worktreeSet {
-		if aw := session.ActiveWorktree(); aw != nil && opts.worktreeName != "" && aw.Name == opts.worktreeName {
-			startupWTNotice = wtCoord.RestoreSession(context.Background(), session)
-			if wtMgr != nil && wtMgr.Active() == nil {
-				notice, err := wtCoord.EnterStartup(context.Background(), opts.worktreeName)
-				if err != nil {
-					die(err)
-				}
-				startupWTNotice = notice
-			}
-		} else {
-			notice, err := wtCoord.EnterStartup(context.Background(), opts.worktreeName)
-			if err != nil {
-				die(err)
-			}
-			startupWTNotice = notice
-		}
-	} else {
-		startupWTNotice = wtCoord.RestoreSession(context.Background(), session)
+	startupWTNotice, err := resolveStartupWorktree(context.Background(), opts, session, wtCoord)
+	if err != nil {
+		die(err)
 	}
 
 	// 启动非阻塞后台惰性清理（仅清理满足超时/无锁/干净/无新提交四条件的过期 Worktree）。

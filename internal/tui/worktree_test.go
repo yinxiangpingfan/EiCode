@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"eicode/internal/agent"
+	"eicode/internal/llm"
 	"eicode/internal/store"
+	"eicode/internal/tool"
 )
 
 type fakeWorktreeController struct {
@@ -476,3 +478,105 @@ func TestWorktreeTurnDoneHeartbeatAndSessionSwitch(t *testing.T) {
 		t.Fatalf("switchSession 应调用 OnSessionSwitch: %v", wt.switchCalls)
 	}
 }
+
+type noopTUIProvider struct{}
+
+func (noopTUIProvider) Name() string { return "noop" }
+func (noopTUIProvider) Stream(context.Context, llm.Request) (<-chan llm.Event, error) {
+	ch := make(chan llm.Event, 2)
+	ch <- llm.Event{Kind: llm.EventTextDelta, Text: "ok"}
+	ch <- llm.Event{Kind: llm.EventDone}
+	close(ch)
+	return ch, nil
+}
+
+func TestDraftFirstTurnEnvUsesActiveWorktreeAndSwitchKeepsNotice(t *testing.T) {
+	c, _ := newTrustTestApp(t, true, false)
+	c.agent = agent.New(noopTUIProvider{}, tool.NewRegistry(c.session.Cwd), c.engine)
+	c.firstPrompt = true
+	wtDir := t.TempDir()
+	wt := &fakeWorktreeController{
+		mainRepo: c.session.Cwd,
+		active: &WorktreeActive{
+			Name:     "env-wt",
+			Branch:   "eicode/env-wt",
+			Path:     wtDir,
+			MainRepo: c.session.Cwd,
+		},
+	}
+	c.SetWorktree(wt)
+
+	// 1. 草稿首轮：startTurn 必须从活跃 Worktree 路径采集 <env> 而非 session.Cwd
+	c.startTurn(context.Background(), llm.Message{
+		Role:   llm.RoleUser,
+		Blocks: []llm.Block{{Kind: llm.BlockText, Text: "hi"}},
+	}, agent.RunOpts{})
+	if c.preparing == nil {
+		t.Fatal("startTurn 应启动 preparing goroutine")
+	}
+	prep := <-c.preparing
+	c.preparing = nil
+	if prep.archiveErr != nil {
+		t.Fatalf("prepare turn: %v", prep.archiveErr)
+	}
+	if len(c.session.History) == 0 || c.session.History[0].Origin != llm.OriginEnv {
+		t.Fatalf("首轮草稿应已写入 env 记录: %+v", c.session.History)
+	}
+	envText := c.session.History[0].Blocks[0].Text
+	if !strings.Contains(envText, wtDir) {
+		t.Fatalf("首轮 <env> 应包含活跃 Worktree 路径 %q，实际:\n%s", wtDir, envText)
+	}
+
+	// 2. switchSession 顺序：先 resetSessionState（清空旧提醒）再 OnSessionSwitch（追加新会话提醒）
+	nextSess, err := store.Open(t.TempDir(), "fixture", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { nextSess.Close() })
+	c.agent.EnqueueNotice("stale notice from old session")
+	wt2 := &noticeSwitchingController{
+		fakeWorktreeController: fakeWorktreeController{mainRepo: "/repo"},
+		ag:                     c.agent,
+		enqueue:                "restored worktree notice for next session",
+	}
+	c.SetWorktree(wt2)
+	c.switchSession(nextSess, "")
+
+	// 通过触发一次轻量回合验证旧提醒已清空、新提醒保留
+	hist := []llm.Message{{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "check"}}}}
+	var doneEv agent.Event
+	for ev := range c.agent.Run(context.Background(), hist, agent.RunOpts{}) {
+		if ev.Kind == agent.EventTurnDone {
+			doneEv = ev
+		}
+	}
+	var reminders []string
+	for _, m := range doneEv.Turn {
+		if m.Origin == llm.OriginReminder {
+			for _, b := range m.Blocks {
+				reminders = append(reminders, b.Text)
+			}
+		}
+	}
+	joined := strings.Join(reminders, "\n")
+	if strings.Contains(joined, "stale notice from old session") {
+		t.Fatalf("旧会话提醒不应泄漏到新会话: %s", joined)
+	}
+	if !strings.Contains(joined, "restored worktree notice for next session") {
+		t.Fatalf("OnSessionSwitch 追加的 Worktree 提醒应被保留: %s", joined)
+	}
+}
+
+type noticeSwitchingController struct {
+	fakeWorktreeController
+	ag      *agent.Agent
+	enqueue string
+}
+
+func (n *noticeSwitchingController) OnSessionSwitch(s *store.Session) string {
+	if n.ag != nil && n.enqueue != "" {
+		n.ag.EnqueueNotice(n.enqueue)
+	}
+	return n.fakeWorktreeController.OnSessionSwitch(s)
+}
+

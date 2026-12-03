@@ -489,12 +489,18 @@ func (c *ChatApp) startTurn(ctx context.Context, user llm.Message, opts agent.Ru
 	} else {
 		c.setStatus("等待 MCP 连接…")
 	}
+	envCwd := session.Cwd
+	if c.wt != nil {
+		if act := c.wt.Active(); act != nil && act.Path != "" {
+			envCwd = act.Path
+		}
+	}
 	out := make(chan preparedTurn, 1)
 	c.preparing = out
 	go func() {
 		if draft {
 			if history, _, _ := session.ModelHistory(); len(history) == 0 {
-				snap := envsnap.GatherContext(ctx, session.Cwd)
+				snap := envsnap.GatherContext(ctx, envCwd)
 				if err := session.AppendEnv(snap.Message()); err != nil {
 					logx.Dev().Info("环境快照写入失败", "err", err.Error())
 				}
@@ -653,15 +659,16 @@ func (c *ChatApp) resumeCommand(arg string) {
 // switchSession 切到另一个会话对象:重载历史、重建压缩状态与估算基线。
 func (c *ChatApp) switchSession(s *store.Session, msg string) {
 	c.dismissWorktreePrompt()
-	if c.session != nil {
-		c.session.Close()
-	}
+	old := c.session
 	c.session = s
+	c.resetSessionState()
 	var wtMsg string
 	if c.wt != nil {
 		wtMsg = c.wt.OnSessionSwitch(s)
 	}
-	c.resetSessionState()
+	if old != nil {
+		old.Close()
+	}
 	c.LoadHistory()
 	if c.sessionHook != nil { // hook:session_start(resume)
 		c.sessionHook(s.ID, "resume")

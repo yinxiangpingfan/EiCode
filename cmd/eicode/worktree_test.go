@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"eicode/internal/agent"
 	"eicode/internal/llm"
@@ -453,3 +454,311 @@ func TestWorktreeSessionRestoreAndShutdown(t *testing.T) {
 		t.Fatalf("目录缺失时应优雅回退主仓库: notice=%q cwd=%s", fallbackNotice, tools.Cwd())
 	}
 }
+
+type noopTestProvider struct{}
+
+func (noopTestProvider) Name() string { return "noop" }
+func (noopTestProvider) Stream(context.Context, llm.Request) (<-chan llm.Event, error) {
+	ch := make(chan llm.Event, 2)
+	ch <- llm.Event{Kind: llm.EventTextDelta, Text: "ok"}
+	ch <- llm.Event{Kind: llm.EventDone}
+	close(ch)
+	return ch, nil
+}
+
+func drainRemindersFromAgent(t *testing.T, ag *agent.Agent) string {
+	t.Helper()
+	hist := []llm.Message{{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "ping"}}}}
+	var done agent.Event
+	for ev := range ag.Run(context.Background(), hist, agent.RunOpts{Mode: perm.ModeYolo}) {
+		if ev.Kind == agent.EventTurnDone {
+			done = ev
+		}
+	}
+	var out []string
+	for _, m := range done.Turn {
+		if m.Origin == llm.OriginReminder {
+			for _, b := range m.Blocks {
+				out = append(out, b.Text)
+			}
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func TestStartupResumeSameWorktreeLockedFallsBackAndNotifiesModel(t *testing.T) {
+	repo := initTestGitRepo(t)
+	ctx := context.Background()
+
+	// 1. 进程 A 创建归档会话并进入 lock-wt，随后保留退出
+	sessA, err := store.Open(repo, "noop", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sessA.StartFirstPrompt("initial turn"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sessA.AppendTurn(store.Turn{
+		User: "initial turn",
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "initial turn"}}},
+			{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "ok"}}},
+		},
+		End: "done",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sessID := sessA.ID
+	mgrA, err := worktree.NewManager(ctx, repo, "", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordA := newWorktreeCoord(mgrA, repo, "m", tool.NewRegistry(repo), nil, nil, nil, nil, nil, sessA)
+	if _, err := coordA.EnterStartup(ctx, "lock-wt"); err != nil {
+		t.Fatal(err)
+	}
+	// 保持 mgrA 持锁（模拟另一进程正占用 lock-wt），仅关闭会话句柄以便进程 B 按 ID 打开
+	_ = sessA.Close()
+	defer mgrA.ReleaseActive()
+
+	// 2. 进程 B 用 --resume <ID> --worktree lock-wt 启动：必须回退主仓库且不报错，并向模型注入退出提醒
+	sessB, err := openInitialSession(repo, "noop", "m", cliOptions{resumeSet: true, resumeID: sessID[:6]})
+	if err != nil {
+		t.Fatalf("openInitialSession: %v", err)
+	}
+	defer sessB.Close()
+	toolsB := tool.NewRegistry(repo)
+	engB, err := perm.New(repo, perm.Paths{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agB := agent.New(noopTestProvider{}, toolsB, engB)
+	mgrB, err := worktree.NewManager(ctx, repo, "", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordB := newWorktreeCoord(mgrB, repo, "m", toolsB, engB, nil, nil, nil, agB, sessB)
+
+	notice, err := resolveStartupWorktree(ctx, cliOptions{
+		resumeSet:    true,
+		resumeID:     sessID[:6],
+		worktreeSet:  true,
+		worktreeName: "lock-wt",
+	}, sessB, coordB)
+	if err != nil {
+		t.Fatalf("--resume + 同名 --worktree 锁冲突应优雅回退，不应返回致命错误: %v", err)
+	}
+	if !strings.Contains(notice, "占用") {
+		t.Fatalf("回退提示应说明被其他进程占用: %q", notice)
+	}
+	if mgrB.Active() != nil || toolsB.Cwd() != repo {
+		t.Fatalf("锁冲突回退后应停留在主仓库: active=%+v cwd=%s", mgrB.Active(), toolsB.Cwd())
+	}
+	rems := drainRemindersFromAgent(t, agB)
+	if !strings.Contains(rems, "Exited Git worktree") || !strings.Contains(rems, "lock-wt") {
+		t.Fatalf("锁冲突回退后应向模型注入工作区回退提醒，实际: %q", rems)
+	}
+}
+
+func TestEnterStartupWithHistoryEnqueuesWorkspaceNotice(t *testing.T) {
+	repo := initTestGitRepo(t)
+	ctx := context.Background()
+
+	sess, err := store.Open(repo, "noop", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	if err := sess.AppendTurn(store.Turn{
+		User: "main repo turn",
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "main repo turn"}}},
+			{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "done"}}},
+		},
+		End: "done",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tools := tool.NewRegistry(repo)
+	eng, err := perm.New(repo, perm.Paths{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag := agent.New(noopTestProvider{}, tools, eng)
+	mgr, err := worktree.NewManager(ctx, repo, "", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord := newWorktreeCoord(mgr, repo, "m", tools, eng, nil, nil, nil, ag, sess)
+	defer coord.Shutdown(ctx)
+
+	if _, err := coord.EnterStartup(ctx, "hist-wt"); err != nil {
+		t.Fatalf("EnterStartup: %v", err)
+	}
+	rems := drainRemindersFromAgent(t, ag)
+	if !strings.Contains(rems, "hist-wt") || !strings.Contains(rems, "eicode/hist-wt") {
+		t.Fatalf("已有历史会话经 --worktree 启动切入时应追加目录切换提醒，实际: %q", rems)
+	}
+}
+
+func TestDetachedEnterRollsBackAndSerializesWithSessionSwitch(t *testing.T) {
+	repo := initTestGitRepo(t)
+	ctx := context.Background()
+
+	// 配置可信的慢 post_create，写入就绪哨兵文件后短暂等待，模拟双 Ctrl+C 强制脱离窗口
+	readyFile := filepath.Join(t.TempDir(), "post-create-ready")
+	wtYAML := "post_create:\n  - cmd: \"touch '" + readyFile + "' && sleep 0.4\"\n"
+	if err := os.MkdirAll(filepath.Join(repo, ".eicode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".eicode", "worktree.yaml"), []byte(wtYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sess1, err := store.Open(repo, "noop", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess1.Close()
+	sess2, err := store.Open(repo, "noop", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess2.Close()
+
+	tools := tool.NewRegistry(repo)
+	mgr, err := worktree.NewManager(ctx, repo, "", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord := newWorktreeCoord(mgr, repo, "m", tools, nil, nil, nil, nil, nil, sess1)
+	if err := coord.registerWorktreeTools(tools); err != nil {
+		t.Fatal(err)
+	}
+	enterTool, ok := tools.Get("enter_worktree")
+	if !ok {
+		t.Fatal("enter_worktree 未注册")
+	}
+
+	enterCtx, cancelEnter := context.WithCancel(ctx)
+	enterDone := make(chan error, 1)
+	go func() {
+		_, err := enterTool.Execute(enterCtx, json.RawMessage(`{"name":"detached-wt"}`))
+		enterDone <- err
+	}()
+
+	// 等待 post_create 启动（此时 Manager.Enter 正在运行且 coord.opMu 被持有）
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancelEnter()
+			t.Fatal("等待 post_create 就绪超时")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// 模拟双 Ctrl+C 强制脱离并立刻 /resume 切换到 sess2
+	cancelEnter()
+	switchDone := make(chan struct{})
+	go func() {
+		coord.RestoreSession(ctx, sess2)
+		close(switchDone)
+	}()
+
+	enterErr := <-enterDone
+	if enterErr == nil {
+		t.Fatal("被强制脱离并切走会话的 enter_worktree 必须返回错误并回滚")
+	}
+	<-switchDone
+
+	if sess2.ActiveWorktree() != nil {
+		t.Fatalf("新会话 sess2 绝不能被旧 enter_worktree 写入 Worktree 记录: %+v", sess2.ActiveWorktree())
+	}
+	if sess1.ActiveWorktree() != nil {
+		t.Fatalf("已回滚的旧 enter_worktree 不应写入 sess1: %+v", sess1.ActiveWorktree())
+	}
+	if mgr.Active() != nil || tools.Cwd() != repo {
+		t.Fatalf("回滚并切到 sess2 后必须停留在主仓库: active=%+v cwd=%s", mgr.Active(), tools.Cwd())
+	}
+}
+
+func TestShutdownDraftHintAndPartialExitBranchKept(t *testing.T) {
+	repo := initTestGitRepo(t)
+	ctx := context.Background()
+
+	// 1. 未归档草稿 + post_create/未追踪脏文件退出：提示使用 --worktree <name> 而非 --resume
+	draftSess, err := store.Open(repo, "noop", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer draftSess.Close()
+	if draftSess.Archive() != "" {
+		t.Fatalf("预期草稿会话未建档，实际: %s", draftSess.Archive())
+	}
+	tools := tool.NewRegistry(repo)
+	mgr, err := worktree.NewManager(ctx, repo, "", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord := newWorktreeCoord(mgr, repo, "m", tools, nil, nil, nil, nil, nil, draftSess)
+	if _, err := coord.EnterStartup(ctx, "draft-dirty"); err != nil {
+		t.Fatal(err)
+	}
+	wtPath := mgr.Active().Path
+	if err := os.WriteFile(filepath.Join(wtPath, "generated.txt"), []byte("from post_create\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	draftHint := coord.Shutdown(ctx)
+	if !strings.Contains(draftHint, "--worktree draft-dirty") || strings.Contains(draftHint, "--resume") {
+		t.Fatalf("未归档草稿脏退应提示 --worktree draft-dirty 而非 --resume，实际: %q", draftHint)
+	}
+
+	// 2. 已归档会话退出时目录删除成功但分支删除失败：记录 exit(branch_kept)，提示准确说明目录已清理且分支保留
+	archSess, err := store.Open(repo, "noop", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archSess.Close()
+	if err := archSess.AppendTurn(store.Turn{
+		User: "turn1",
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "turn1"}}},
+			{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "ok"}}},
+		},
+		End: "done",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	coord.RestoreSession(ctx, archSess)
+	if _, _, err := coord.Enter("partial-exit"); err != nil {
+		t.Fatal(err)
+	}
+	partPath := mgr.Active().Path
+	partBranch := mgr.Active().Branch
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	// Worktree 分离 HEAD 后在主仓库检出该分支，制造 git worktree remove 成功但 git branch -D 必然失败的真实场景
+	runGit(partPath, "checkout", "--detach")
+	runGit(repo, "checkout", partBranch)
+
+	partHint := coord.Shutdown(ctx)
+	if !strings.Contains(partHint, "已清理 Worktree partial-exit 目录") || !strings.Contains(partHint, "分支") || strings.Contains(partHint, "已保留 Worktree") {
+		t.Fatalf("部分清理退出提示应准确报告目录已删、分支保留，实际: %q", partHint)
+	}
+	if archSess.ActiveWorktree() != nil {
+		t.Fatalf("目录已删后会话应写入 exit(branch_kept) 记录而非留在 enter: %+v", archSess.ActiveWorktree())
+	}
+	if tools.Cwd() != repo {
+		t.Fatalf("部分退出后运行时应切回主仓库，got %s", tools.Cwd())
+	}
+}
+

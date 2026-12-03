@@ -154,11 +154,28 @@ func resolveSessionID(cwd, query string) (string, error) {
 	}
 }
 
+// restoreStatus 描述一次会话 Worktree 恢复尝试的结构化结果。
+type restoreStatus int
+
+const (
+	restoreNoop restoreStatus = iota
+	restoreRestored
+	restoreMissing
+	restoreLocked
+	restoreFailed
+)
+
+type restoreOutcome struct {
+	status restoreStatus
+	notice string
+}
+
 // worktreeCoord 负责把 internal/worktree 与全部运行时组件（tool、perm、hook、contextSource、agent、store、tui）串联起来。
 type worktreeCoord struct {
-	mu       sync.Mutex
-	mgr      *worktree.Manager // 非 Git 仓库时为 nil
-	mainRoot string            // Git 主仓库根（非 Git 时为启动 cwd）
+	opMu     sync.Mutex // 串行化 Enter/Exit/Remove/Restore/Shutdown，防止强制脱离后与 /resume 或 /exit 交错
+	mu       sync.Mutex // 仅保护 session / closing / promptExit 等轻量字段（禁止在持 mu 时获取 opMu）
+	mgr      *worktree.Manager
+	mainRoot string // Git 主仓库根（非 Git 时为启动 cwd）
 	model    string
 	tools    *tool.Registry
 	engine   *perm.Engine
@@ -167,6 +184,7 @@ type worktreeCoord struct {
 	ctxSrc   *contextSource
 	ag       *agent.Agent
 	session  *store.Session
+	epoch    uint64
 
 	promptExit func(ctx context.Context, name, branch, path string, st tui.WorktreeStatus) tui.WorktreeExitAction
 }
@@ -202,10 +220,18 @@ func (w *worktreeCoord) SetPromptExit(fn func(ctx context.Context, name, branch,
 	w.mu.Unlock()
 }
 
-func (w *worktreeCoord) setSession(s *store.Session) {
+func (w *worktreeCoord) switchTargetSession(s *store.Session) {
 	w.mu.Lock()
 	w.session = s
+	w.epoch++
 	w.mu.Unlock()
+}
+
+func (w *worktreeCoord) snapshotOrigin() (*store.Session, uint64) {
+	w.mu.Lock()
+	s, ep := w.session, w.epoch
+	w.mu.Unlock()
+	return s, ep
 }
 
 func (w *worktreeCoord) currentSession() *store.Session {
@@ -213,6 +239,23 @@ func (w *worktreeCoord) currentSession() *store.Session {
 	s := w.session
 	w.mu.Unlock()
 	return s
+}
+
+func (w *worktreeCoord) bumpEpoch() {
+	w.mu.Lock()
+	w.epoch++
+	w.mu.Unlock()
+}
+
+func (w *worktreeCoord) originInvalid(originSession *store.Session, originEpoch uint64) bool {
+	w.mu.Lock()
+	invalid := w.session != originSession || w.epoch != originEpoch
+	w.mu.Unlock()
+	return invalid
+}
+
+func sessionHasHistory(s *store.Session) bool {
+	return s != nil && len(s.History) > 0
 }
 
 // MainRepo 返回主仓库根目录（实现 tui.WorktreeController）。
@@ -281,9 +324,11 @@ func (w *worktreeCoord) Enter(name string) (string, string, error) {
 	return notice, status, nil
 }
 
-// EnterStartup 供 CLI --worktree 在进入 TUI 之前创建/切入目标 Worktree（不发模型补丁，只落会话记录与切换运行时）。
+// EnterStartup 供 CLI --worktree 在进入 TUI 之前创建/切入目标 Worktree：
+// 新草稿首轮 <env> 直接采集 Worktree 目录，无需额外提醒；已有历史会话的旧 <env> 指向主仓库，需追加模型目录提醒。
 func (w *worktreeCoord) EnterStartup(ctx context.Context, name string) (string, error) {
-	res, err := w.enterInternal(ctx, name, "cli", false)
+	enqueueNotice := sessionHasHistory(w.currentSession())
+	res, err := w.enterInternal(ctx, name, "cli", enqueueNotice)
 	if err != nil {
 		return "", err
 	}
@@ -294,13 +339,35 @@ func (w *worktreeCoord) enterInternal(ctx context.Context, name, createdBy strin
 	if w.mgr == nil {
 		return nil, worktree.ErrNotGitRepo
 	}
+	originSession, originEpoch := w.snapshotOrigin()
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if w.originInvalid(originSession, originEpoch) {
+		return nil, errors.New("Worktree 切换已因会话切换或退出而中止")
+	}
+
 	res, err := w.mgr.Enter(ctx, name, createdBy)
 	if err != nil {
 		return nil, err
 	}
+
+	// 若在 Enter（含 post_create）执行期间被取消、强制脱离并切到新会话或正在退出，
+	// 严禁把旧调用的目录切换与进入记录应用到新会话；必须就地回滚并释放锁。
+	if ctx.Err() != nil || w.originInvalid(originSession, originEpoch) {
+		w.rollbackEnteredLocked(res)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("Worktree 切换已因会话切换或退出而中止")
+	}
+
 	w.applyWorkspace(res.Active.Path)
-	if s := w.currentSession(); s != nil {
-		if err := s.AppendWorktree(store.WorktreeRecord{
+	if originSession != nil {
+		if err := originSession.AppendWorktree(store.WorktreeRecord{
 			Action:         "enter",
 			Name:           res.Active.Name,
 			Branch:         res.Active.Branch,
@@ -315,6 +382,21 @@ func (w *worktreeCoord) enterInternal(ctx context.Context, name, createdBy strin
 		w.ag.EnqueueNotice(prompts.NoticeWorktreeEntered(res.Active.Name, res.Active.Branch, res.Active.Path, w.mgr.MainRoot()))
 	}
 	return res, nil
+}
+
+// rollbackEnteredLocked 在被取消或切走会话后回滚尚未提交给会话的 Manager.Enter 状态（调用方必须持有 opMu）。
+func (w *worktreeCoord) rollbackEnteredLocked(res *worktree.EnterResult) {
+	if res == nil || w.mgr == nil {
+		return
+	}
+	if !res.Reused {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := w.mgr.Exit(cleanCtx, worktree.CleanupRemoved, false); err == nil {
+			return
+		}
+	}
+	w.mgr.ReleaseActive()
 }
 
 // InspectActive 检查当前活跃 Worktree 状态（实现 tui.WorktreeController）。
@@ -364,8 +446,12 @@ func (w *worktreeCoord) Inspect(name string) (string, string, tui.WorktreeStatus
 func (w *worktreeCoord) Exit(action tui.WorktreeExitAction) (string, string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	res, err := w.exitInternal(ctx, action, true)
+	originSession, originEpoch := w.snapshotOrigin()
+	res, err := w.exitForSession(ctx, originSession, originEpoch, action, true)
 	if err != nil {
+		if res != nil {
+			return "", "", fmt.Errorf("已删除 Worktree %s 目录并回到主仓库，但分支 %s 删除失败已保留: %w", res.Name, res.Branch, err)
+		}
 		return "", "", err
 	}
 	if res == nil {
@@ -376,7 +462,25 @@ func (w *worktreeCoord) Exit(action tui.WorktreeExitAction) (string, string, err
 	return notice, status, nil
 }
 
-func (w *worktreeCoord) exitInternal(ctx context.Context, action tui.WorktreeExitAction, enqueueNotice bool) (*worktree.ExitResult, error) {
+func (w *worktreeCoord) exitForSession(ctx context.Context, originSession *store.Session, originEpoch uint64, action tui.WorktreeExitAction, enqueueNotice bool) (*worktree.ExitResult, error) {
+	if w.mgr == nil {
+		return nil, worktree.ErrNotGitRepo
+	}
+	if action == tui.WorktreeActionCancel {
+		return nil, nil
+	}
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if w.originInvalid(originSession, originEpoch) {
+		return nil, errors.New("Worktree 退出已因会话切换或退出而中止")
+	}
+	return w.exitInternalLocked(ctx, originSession, action, enqueueNotice)
+}
+
+func (w *worktreeCoord) exitInternalLocked(ctx context.Context, targetSession *store.Session, action tui.WorktreeExitAction, enqueueNotice bool) (*worktree.ExitResult, error) {
 	if w.mgr == nil {
 		return nil, worktree.ErrNotGitRepo
 	}
@@ -388,25 +492,27 @@ func (w *worktreeCoord) exitInternal(ctx context.Context, action tui.WorktreeExi
 		return nil, err
 	}
 	res, err := w.mgr.Exit(ctx, mode, force)
+	if res != nil {
+		// 即使 deleteBranch 失败返回了部分 ExitResult（目录已删、分支保留），也必须同步切回主仓库、落盘 exit(branch_kept) 并通知模型。
+		w.applyWorkspace(res.RestoredCwd)
+		if targetSession != nil {
+			_ = targetSession.AppendWorktree(store.WorktreeRecord{
+				Action:  "exit",
+				Name:    res.Name,
+				Branch:  res.Branch,
+				Path:    res.Path,
+				Cleanup: string(res.Cleanup),
+			})
+		}
+		if enqueueNotice && w.ag != nil {
+			w.ag.EnqueueNotice(prompts.NoticeWorktreeExited(res.Name, string(res.Cleanup), res.RestoredCwd))
+		}
+	}
 	if err != nil {
-		// 若目录已删除但删分支失败，Manager 已释放 active；同步把运行时切回主仓库避免留在死目录。
-		if w.mgr.Active() == nil {
+		if res == nil && w.mgr.Active() == nil {
 			w.applyWorkspace(w.mgr.MainRoot())
 		}
-		return nil, err
-	}
-	w.applyWorkspace(res.RestoredCwd)
-	if s := w.currentSession(); s != nil {
-		_ = s.AppendWorktree(store.WorktreeRecord{
-			Action:  "exit",
-			Name:    res.Name,
-			Branch:  res.Branch,
-			Path:    res.Path,
-			Cleanup: string(res.Cleanup),
-		})
-	}
-	if enqueueNotice && w.ag != nil {
-		w.ag.EnqueueNotice(prompts.NoticeWorktreeExited(res.Name, string(res.Cleanup), res.RestoredCwd))
+		return res, err
 	}
 	return res, nil
 }
@@ -423,6 +529,8 @@ func (w *worktreeCoord) Remove(name string, action tui.WorktreeExitAction) (stri
 	if err != nil {
 		return "", "", err
 	}
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := w.mgr.Remove(ctx, name, mode, force); err != nil {
@@ -475,10 +583,20 @@ func (w *worktreeCoord) OnSessionSwitch(session *store.Session) string {
 
 // RestoreSession 在启动自动恢复、--resume 或 /resume 时按会话 Worktree 状态同步工作区。
 func (w *worktreeCoord) RestoreSession(ctx context.Context, session *store.Session) string {
-	w.setSession(session)
+	return w.restoreSessionDetail(ctx, session).notice
+}
+
+func (w *worktreeCoord) restoreSessionDetail(ctx context.Context, session *store.Session) restoreOutcome {
+	// 先更新目标会话并递增代次再等待 opMu：若此前有被 Ctrl+C 强制脱离的 enterInternal 在途，
+	// 使其能感知会话已切换并在释放 opMu 前完成回滚，再执行本次恢复。
+	w.switchTargetSession(session)
 	if w.mgr == nil || session == nil {
-		return ""
+		return restoreOutcome{status: restoreNoop}
 	}
+
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+
 	aw := session.ActiveWorktree()
 	cur := w.mgr.Active()
 
@@ -486,14 +604,17 @@ func (w *worktreeCoord) RestoreSession(ctx context.Context, session *store.Sessi
 		if cur != nil {
 			w.mgr.ReleaseActive()
 			w.applyWorkspace(w.mgr.MainRoot())
-			return fmt.Sprintf("已释放 Worktree %s 锁并切回主仓库（目录与分支已保留）", cur.Name)
+			return restoreOutcome{
+				status: restoreNoop,
+				notice: fmt.Sprintf("已释放 Worktree %s 锁并切回主仓库（目录与分支已保留）", cur.Name),
+			}
 		}
-		return ""
+		return restoreOutcome{status: restoreNoop}
 	}
 
 	if cur != nil && cur.Name == aw.Name {
 		w.mgr.TouchActive()
-		return ""
+		return restoreOutcome{status: restoreRestored}
 	}
 	if cur != nil {
 		w.mgr.ReleaseActive()
@@ -502,41 +623,72 @@ func (w *worktreeCoord) RestoreSession(ctx context.Context, session *store.Sessi
 	res, err := w.mgr.Restore(ctx, aw.Name, aw.Path)
 	if err != nil {
 		w.applyWorkspace(w.mgr.MainRoot())
+		out := restoreOutcome{status: restoreFailed}
+		reasonCode := "unavailable"
 		switch {
 		case errors.Is(err, worktree.ErrNotFound):
-			return fmt.Sprintf("上次所在 Worktree %s 已不存在，已回到主仓库。", aw.Name)
+			out.status = restoreMissing
+			reasonCode = "missing"
+			out.notice = fmt.Sprintf("上次所在 Worktree %s 已不存在，已回到主仓库。", aw.Name)
 		case errors.Is(err, worktree.ErrLocked):
-			return fmt.Sprintf("上次所在 Worktree %s 正被其他进程占用，已回到主仓库。", aw.Name)
+			out.status = restoreLocked
+			reasonCode = "locked"
+			out.notice = fmt.Sprintf("上次所在 Worktree %s 正被其他进程占用，已回到主仓库。", aw.Name)
 		default:
-			return fmt.Sprintf("无法恢复上次所在 Worktree %s（%v），已回到主仓库。", aw.Name, err)
+			out.notice = fmt.Sprintf("无法恢复上次所在 Worktree %s（%v），已回到主仓库。", aw.Name, err)
 		}
+		if sessionHasHistory(session) && w.ag != nil {
+			w.ag.EnqueueNotice(prompts.NoticeWorktreeExited(aw.Name, reasonCode, w.mgr.MainRoot()))
+		}
+		return out
 	}
 	w.applyWorkspace(res.Active.Path)
-	return fmt.Sprintf("已恢复到 Worktree %s（分支 %s）", res.Active.Name, res.Active.Branch)
+	if sessionHasHistory(session) && w.ag != nil {
+		w.ag.EnqueueNotice(prompts.NoticeWorktreeEntered(res.Active.Name, res.Active.Branch, res.Active.Path, w.mgr.MainRoot()))
+	}
+	return restoreOutcome{
+		status: restoreRestored,
+		notice: fmt.Sprintf("已恢复到 Worktree %s（分支 %s）", res.Active.Name, res.Active.Branch),
+	}
 }
 
 // Shutdown 在整个进程退出时执行（幂等）：
 //   - 干净且无新提交：静默自动清理目录、分支与元数据，并向 JSONL 追加 worktree: exit(removed)；
-//   - 有未提交改动或新提交：静默保留目录与分支（释放 .lock 锁，保持 JSONL 末条为 enter），返回终端提示行。
+//   - 目录已删但删分支失败：记录 worktree: exit(branch_kept)，提示分支保留；
+//   - 有未提交改动或新提交：静默保留目录与分支（释放 .lock 锁，保持 JSONL 末条为 enter），
+//     并区分已归档会话（--resume）与草稿（--worktree <name>）返回准确提示。
 func (w *worktreeCoord) Shutdown(ctx context.Context) string {
 	if w == nil || w.mgr == nil {
 		return ""
 	}
+	// 先递增代次再等 opMu，确保任何早于 Shutdown 发起的被强制脱离 Enter 完成回滚后再退出。
+	w.bumpEpoch()
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+
 	act := w.mgr.Active()
 	if act == nil {
 		return ""
 	}
+	s := w.currentSession()
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	st, err := w.mgr.InspectActive(cctx)
 	if err == nil && !st.HasChanges() {
-		if _, exitErr := w.exitInternal(cctx, tui.WorktreeActionRemoveClean, false); exitErr == nil {
+		res, exitErr := w.exitInternalLocked(cctx, s, tui.WorktreeActionRemoveClean, false)
+		if exitErr == nil {
 			return ""
 		}
+		if res != nil {
+			return fmt.Sprintf("已清理 Worktree %s 目录，但分支 %s 删除失败已保留（%v）", res.Name, res.Branch, exitErr)
+		}
 	}
-	// 脏态、领先提交或检查/清理失败：保守静默保留，释放独占锁且保留 JSONL 末条 enter 供 --resume 恢复。
+	// 脏态、领先提交或检查/目录删除失败：保守静默保留，释放独占锁。
 	w.mgr.ReleaseActive()
-	return fmt.Sprintf("已保留 Worktree %s（路径: %s，分支: %s），下次可用 eicode --resume 继续", act.Name, act.Path, act.Branch)
+	if s != nil && s.Archive() != "" {
+		return fmt.Sprintf("已保留 Worktree %s（路径: %s，分支: %s），下次可用 eicode --resume 继续", act.Name, act.Path, act.Branch)
+	}
+	return fmt.Sprintf("已保留 Worktree %s（路径: %s，分支: %s），当前为未归档草稿，下次可用 eicode --worktree %s 重入", act.Name, act.Path, act.Branch, act.Name)
 }
 
 // applyWorkspace 统一无 Chdir 切换全部目录绑定运行时组件。
@@ -673,12 +825,13 @@ func (w *worktreeCoord) registerWorktreeTools(reg *tool.Registry) error {
 			if len(args) > 0 {
 				_ = json.Unmarshal(args, &in)
 			}
+			originSession, originEpoch := w.snapshotOrigin()
 			reqAction := strings.TrimSpace(in.Action)
 			if reqAction == "" {
 				reqAction = "remove"
 			}
 			if reqAction == "keep" {
-				res, err := w.exitInternal(ctx, tui.WorktreeActionKeep, true)
+				res, err := w.exitForSession(ctx, originSession, originEpoch, tui.WorktreeActionKeep, true)
 				if err != nil {
 					return tool.Output{}, err
 				}
@@ -690,9 +843,12 @@ func (w *worktreeCoord) registerWorktreeTools(reg *tool.Registry) error {
 				return tool.Output{}, err
 			}
 			if !st.HasChanges() {
-				res, err := w.exitInternal(ctx, tui.WorktreeActionRemoveClean, true)
+				res, err := w.exitForSession(ctx, originSession, originEpoch, tui.WorktreeActionRemoveClean, true)
 				if err == nil {
 					return tool.Output{Content: formatExitToolOutput(res)}, nil
+				}
+				if res != nil {
+					return tool.Output{}, fmt.Errorf("Worktree %s 目录已删除并回到主仓库，但分支 %s 删除失败已保留: %w", res.Name, res.Branch, err)
 				}
 				// 并发写导致瞬间变脏：重新检查并转入用户确认流程。
 				if act2, st2, ierr := w.inspectActiveCtx(ctx); ierr == nil && st2.HasChanges() {
@@ -713,8 +869,11 @@ func (w *worktreeCoord) registerWorktreeTools(reg *tool.Registry) error {
 					Content: fmt.Sprintf("User canceled exiting worktree %q (branch %s). Remaining in %s.", act.Name, act.Branch, act.Path),
 				}, nil
 			}
-			res, err := w.exitInternal(ctx, chosen, true)
+			res, err := w.exitForSession(ctx, originSession, originEpoch, chosen, true)
 			if err != nil {
+				if res != nil {
+					return tool.Output{}, fmt.Errorf("Worktree %s 目录已删除并回到主仓库，但分支 %s 删除失败已保留: %w", res.Name, res.Branch, err)
+				}
 				return tool.Output{}, err
 			}
 			return tool.Output{Content: formatExitToolOutput(res)}, nil
@@ -725,6 +884,28 @@ func (w *worktreeCoord) registerWorktreeTools(reg *tool.Registry) error {
 		return err
 	}
 	return reg.Register(exitTool)
+}
+
+// resolveStartupWorktree 按 CLI 参数与初始会话状态执行启动期 Worktree 恢复或切入：
+//   - --resume <ID> --worktree <同原名> 遇到锁冲突/目录缺失等恢复失败时遵循 internal/store/SPEC.md 约定，
+//     留在主仓库并展示原因，绝不再次强行 EnterStartup 导致进程退出；
+//   - 显式 --worktree（非 --resume）且目标为新 Worktree 或同名目录已删时执行 EnterStartup；
+//   - 未传 --worktree 时走 RestoreSession 自动恢复或回退主仓库。
+func resolveStartupWorktree(ctx context.Context, opts cliOptions, session *store.Session, wtCoord *worktreeCoord) (string, error) {
+	if opts.worktreeSet {
+		if aw := session.ActiveWorktree(); aw != nil && opts.worktreeName != "" && aw.Name == opts.worktreeName {
+			out := wtCoord.restoreSessionDetail(ctx, session)
+			if out.status == restoreRestored {
+				return out.notice, nil
+			}
+			if opts.resumeSet {
+				return out.notice, nil
+			}
+			return wtCoord.EnterStartup(ctx, opts.worktreeName)
+		}
+		return wtCoord.EnterStartup(ctx, opts.worktreeName)
+	}
+	return wtCoord.RestoreSession(ctx, session), nil
 }
 
 func mapExitAction(action tui.WorktreeExitAction) (worktree.CleanupMode, bool, error) {

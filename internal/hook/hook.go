@@ -189,20 +189,21 @@ func (e *Engine) Fire(ctx context.Context, ev Event, c Context) Outcome {
 	}
 	e.mu.RLock()
 	rules := e.byEvent[ev]
+	cwd := e.cwd
 	e.mu.RUnlock()
 	if len(rules) == 0 {
 		return Outcome{}
 	}
 	if ev == AppStart || ev == SessionStart {
-		e.fireBackground(ctx, ev, c, rules)
+		e.fireBackground(ctx, ev, c, rules, cwd)
 		return Outcome{}
 	}
-	return e.fireSync(ctx, ev, c, rules)
+	return e.fireSync(ctx, ev, c, rules, cwd)
 }
 
 // fireBackground 后台跑启动期事件:记在途数与等待上限(各规则同步动作的缺省/显式超时的最大值),
 // TakeReminders 在首次请求前等它们完成。运行记录经 sink 投递。
-func (e *Engine) fireBackground(ctx context.Context, ev Event, c Context, rules []*rule) {
+func (e *Engine) fireBackground(ctx context.Context, ev Event, c Context, rules []*rule, cwd string) {
 	bg := context.WithoutCancel(ctx)
 	wait := time.Duration(0)
 	for _, r := range rules {
@@ -226,14 +227,14 @@ func (e *Engine) fireBackground(ctx context.Context, ev Event, c Context, rules 
 	go func() {
 		defer close(ch)
 		defer e.startupWG.Done()
-		for _, run := range e.fireSync(bg, ev, c, rules).Runs { // 后台事件没有调用方接收 Outcome,记录经 sink 投递
+		for _, run := range e.fireSync(bg, ev, c, rules, cwd).Runs { // 后台事件没有调用方接收 Outcome,记录经 sink 投递
 			e.emit(run)
 		}
 	}()
 }
 
 // fireSync 顺序执行命中规则的动作,汇总拒绝与运行记录。
-func (e *Engine) fireSync(ctx context.Context, ev Event, c Context, rules []*rule) Outcome {
+func (e *Engine) fireSync(ctx context.Context, ev Event, c Context, rules []*rule, cwd string) Outcome {
 	var out Outcome
 	seen := map[string]bool{}
 	for _, r := range rules {
@@ -259,10 +260,10 @@ func (e *Engine) fireSync(ctx context.Context, ev Event, c Context, rules []*rul
 		}
 		for _, a := range r.Actions {
 			if a.Async {
-				e.runAsync(ctx, ev, c, r, a)
+				e.runAsync(ctx, ev, c, r, a, cwd)
 				continue
 			}
-			run := e.runAction(ctx, ev, c, r, a)
+			run := e.runAction(ctx, ev, c, r, a, cwd)
 			if r.Reject {
 				run.Status = statusDenied
 			}
@@ -281,12 +282,12 @@ func (e *Engine) fireSync(ctx context.Context, ev Event, c Context, rules []*rul
 }
 
 // runAsync 异步动作:并发上限 8,超出排队;运行记录经 sink 投递,注入正文进队列。
-func (e *Engine) runAsync(ctx context.Context, ev Event, c Context, r *rule, a *action) {
+func (e *Engine) runAsync(ctx context.Context, ev Event, c Context, r *rule, a *action, cwd string) {
 	bg := context.WithoutCancel(ctx)
 	e.asyncSem <- struct{}{}
 	go func() {
 		defer func() { <-e.asyncSem }()
-		e.emit(e.runAction(bg, ev, c, r, a))
+		e.emit(e.runAction(bg, ev, c, r, a, cwd))
 	}()
 }
 

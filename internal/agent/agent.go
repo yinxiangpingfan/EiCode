@@ -255,6 +255,9 @@ func (a *Agent) NewSession() {
 	a.mcpMu.Lock()
 	a.mcpBuilt, a.mcpSection, a.mcpKnown = false, "", nil
 	a.mcpMu.Unlock()
+	a.mu.Lock()
+	a.pendingNotices = nil
+	a.mu.Unlock()
 	a.git.resetBaseline()
 	if a.cmp != nil {
 		a.cmp.co.NewSession()

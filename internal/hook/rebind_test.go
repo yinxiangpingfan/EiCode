@@ -83,3 +83,46 @@ hooks:
 		t.Fatalf("RulesFor after returning to main = %d, want 1", eng.RulesFor(UserPromptSubmit))
 	}
 }
+
+func TestEngineBackgroundAppStartKeepsOriginalCwdAcrossRebind(t *testing.T) {
+	mainDir := t.TempDir()
+	wtDir := filepath.Join(mainDir, ".eicode", "worktrees", "wt-bg")
+	if err := os.MkdirAll(filepath.Join(mainDir, ".eicode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(wtDir, ".eicode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mainYAML := `
+hooks:
+  - id: slow-app-start
+    event: app_start
+    action:
+      - type: command
+        command: "sleep 0.15 && pwd"
+        inject: true
+`
+	if err := os.WriteFile(filepath.Join(mainDir, ".eicode", "hooks.yaml"), []byte(mainYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := New(mainDir, Paths{Project: filepath.Join(mainDir, ".eicode", "hooks.yaml")}, Options{
+		Trusted: func() bool { return true },
+	})
+	ctx := context.Background()
+
+	// 触发后台 app_start 后立即 Rebind 到 Worktree，后台命令仍必须在主仓库目录执行
+	eng.Fire(ctx, AppStart, Context{"cwd": mainDir})
+	eng.Rebind(wtDir, wtDir)
+
+	rems := eng.TakeReminders(ctx)
+	if len(rems) != 1 || rems[0].RuleID != "slow-app-start" {
+		t.Fatalf("expected 1 reminder from slow-app-start, got %+v", rems)
+	}
+	realMain, _ := filepath.EvalSymlinks(mainDir)
+	gotPwd := strings.TrimSpace(rems[0].Text)
+	if gotPwd != realMain {
+		t.Fatalf("background app_start ran in %q, want original main dir %q", gotPwd, realMain)
+	}
+}
+

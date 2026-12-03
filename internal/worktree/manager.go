@@ -84,6 +84,8 @@ type Manager struct {
 
 	active     *Active
 	activeLock *Lock
+
+	onPruneBeforeLock func(name string) // 仅用于单元测试模拟加锁前竞态窗口
 }
 
 // NewManager 构造主仓库的 Worktree Manager；非 Git 目录返回 ErrNotGitRepo。
@@ -203,14 +205,15 @@ func (m *Manager) Enter(ctx context.Context, name, createdBy string) (*EnterResu
 	}
 
 	origBranch := CurrentBranch(ctx, m.repo.MainRoot)
-	baseCommit, err := HeadCommit(ctx, m.repo.MainRoot)
+	mainHead, err := HeadCommit(ctx, m.repo.MainRoot)
 	if err != nil {
 		lock.Release()
 		return nil, err
 	}
 
+	reusedBranch := branchExists(ctx, m.repo.MainRoot, branch)
 	var addArgs []string
-	if branchExists(ctx, m.repo.MainRoot, branch) {
+	if reusedBranch {
 		addArgs = []string{"worktree", "add", wtPath, branch}
 	} else {
 		addArgs = []string{"worktree", "add", "-b", branch, wtPath}
@@ -220,7 +223,16 @@ func (m *Manager) Enter(ctx context.Context, name, createdBy string) (*EnterResu
 		return nil, fmt.Errorf("创建 Worktree 失败: %w", err)
 	}
 
-	if newHead, err := HeadCommit(ctx, wtPath); err == nil && newHead != "" {
+	baseCommit := mainHead
+	if reusedBranch {
+		// 复用已有分支（如选 b 保留分支后同名重入）绝不能以保留分支的 HEAD 作新基线，
+		// 优先保留原元数据中的清理基线，否则退回与主仓库 HEAD 的 merge-base；无法验证基线时留空禁止自动删分支。
+		if oldMeta, err := readMetadata(m.repo.MainRoot, name); err == nil && oldMeta.BaseCommit != "" {
+			baseCommit = oldMeta.BaseCommit
+		} else {
+			baseCommit = mergeBase(ctx, m.repo.MainRoot, mainHead, branch)
+		}
+	} else if newHead, err := HeadCommit(ctx, wtPath); err == nil && newHead != "" {
 		baseCommit = newHead
 	}
 
@@ -447,13 +459,20 @@ func (m *Manager) Exit(ctx context.Context, mode CleanupMode, force bool) (*Exit
 		delForce := force || branchAtCommit(ctx, m.repo.MainRoot, act.Branch, act.BaseCommit)
 		if branchExists(ctx, m.repo.MainRoot, act.Branch) {
 			if err := deleteBranch(ctx, m.repo.MainRoot, act.Branch, delForce); err != nil {
-				// 目录已删除，必须先清理活跃状态与锁，避免留下指向已删除目录的僵尸状态。
+				// 目录已删除，必须先清理活跃状态与锁，避免留下指向已删除目录的僵尸状态；
+				// 同时返回已降级为 branch_kept 的 ExitResult 供上层落盘退出记录与提示用户。
 				if m.activeLock != nil {
 					m.activeLock.Release()
 					m.activeLock = nil
 				}
 				m.active = nil
-				return nil, err
+				return &ExitResult{
+					Name:        act.Name,
+					Branch:      act.Branch,
+					Path:        act.Path,
+					Cleanup:     CleanupBranchKept,
+					RestoredCwd: m.repo.MainRoot,
+				}, err
 			}
 		}
 	default:
@@ -677,6 +696,9 @@ func (m *Manager) Prune(ctx context.Context) PruneReport {
 			rep.Skipped[name] = "当前会话正在使用"
 			continue
 		}
+		if m.onPruneBeforeLock != nil {
+			m.onPruneBeforeLock(name)
+		}
 		lk, err := tryAcquireLock(m.repo.MainRoot, name)
 		if err != nil {
 			rep.Skipped[name] = "正被其他进程占用"
@@ -684,6 +706,28 @@ func (m *Manager) Prune(ctx context.Context) PruneReport {
 		}
 		func() {
 			defer lk.Release()
+			// 加锁后重新核验本进程活跃状态与锁内最新元数据，防止加锁前间隙被他进程恢复并刷新心跳。
+			m.mu.Lock()
+			isActive := m.active != nil && m.active.Name == name
+			m.mu.Unlock()
+			if isActive {
+				rep.Skipped[name] = "当前会话正在使用"
+				return
+			}
+			lockedMeta, err := readMetadata(m.repo.MainRoot, name)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					rep.Skipped[name] = "已被其他进程清理"
+				} else {
+					rep.Skipped[name] = "元数据不可读"
+				}
+				return
+			}
+			// 锁内重新核验条件 1：超时
+			if lockedMeta.LastActiveAt.IsZero() || m.currentTime().Sub(lockedMeta.LastActiveAt) <= cutoff {
+				rep.Skipped[name] = "未超期"
+				return
+			}
 			wtPath, err := ManagedPath(m.repo.MainRoot, name)
 			if err != nil {
 				rep.Skipped[name] = "路径非法"
@@ -695,7 +739,7 @@ func (m *Manager) Prune(ctx context.Context) PruneReport {
 				rep.Removed = append(rep.Removed, name)
 				return
 			}
-			st, err := InspectStatus(ctx, wtPath, meta.BaseCommit)
+			st, err := InspectStatus(ctx, wtPath, lockedMeta.BaseCommit)
 			if err != nil {
 				rep.Skipped[name] = "状态检查失败"
 				return
@@ -715,12 +759,12 @@ func (m *Manager) Prune(ctx context.Context) PruneReport {
 				rep.Skipped[name] = "删除目录失败"
 				return
 			}
-			branch := meta.Branch
+			branch := lockedMeta.Branch
 			if branch == "" {
 				branch = BranchName(name)
 			}
 			if branchExists(ctx, m.repo.MainRoot, branch) {
-				delForce := branchAtCommit(ctx, m.repo.MainRoot, branch, meta.BaseCommit)
+				delForce := branchAtCommit(ctx, m.repo.MainRoot, branch, lockedMeta.BaseCommit)
 				if err := deleteBranch(ctx, m.repo.MainRoot, branch, delForce); err != nil {
 					logx.Dev().Info("惰性清理 worktree 分支失败", "name", name, "branch", branch, "err", err.Error())
 				}
