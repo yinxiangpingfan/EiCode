@@ -557,13 +557,18 @@ func (w *worktreeCoord) Remove(name, expectedBranch, expectedHead string, action
 		if errors.Is(err, worktree.ErrTargetChanged) {
 			return "", "", fmt.Errorf("%w: %v", tui.ErrWorktreeTargetChanged, err)
 		}
+		if errors.Is(err, worktree.ErrBranchMoved) {
+			// 目录已删除但分支在核验后被其他 Git 进程推进：按部分成功处理，明确告知分支已保留。
+			msg := fmt.Sprintf("已删除 Worktree %s 目录，但分支 %s 在确认后已被更新，已保留（如不再需要请手动 git branch -D）", name, displayBranch(expectedBranch))
+			return msg, msg, nil
+		}
 		return "", "", err
 	}
 	msg := fmt.Sprintf("已删除 Worktree %s（%s）", name, cleanupLabel(mode))
 	return msg, msg, nil
 }
 
-// Prune 立即按过期四条件清理本仓库过期 Worktree（实现 tui.WorktreeController）。
+// Prune 立即按过期五条件清理本仓库过期 Worktree（实现 tui.WorktreeController）。
 func (w *worktreeCoord) Prune() (string, string, error) {
 	if w.mgr == nil {
 		return "", "", worktree.ErrNotGitRepo

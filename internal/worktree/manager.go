@@ -90,6 +90,7 @@ type Manager struct {
 	onPruneBeforeLock         func(name string) // 仅用于单元测试模拟加锁前竞态窗口
 	onEnterExistingBeforeLock func(name string) // 仅用于单元测试模拟复用取锁前竞态窗口
 	onExitAfterRemoveDir      func(name string) // 仅用于单元测试模拟目录删除后、分支确认前的取消窗口
+	onRemoveAfterDir          func(name string) // 仅用于单元测试模拟 /wt remove 目录删除后、删分支前的竞态窗口
 }
 
 // NewManager 构造主仓库的 Worktree Manager；非 Git 目录返回 ErrNotGitRepo。
@@ -657,7 +658,13 @@ func (m *Manager) Exit(ctx context.Context, mode CleanupMode, force bool) (*Exit
 		}
 		removeMetadata(m.repo.MainRoot, act.Name)
 	case CleanupRemoved:
+		// 删除目标以当前实际检出为准（与确认卡展示一致）：detached HEAD 时 Branch 置空、跳过删分支，
+		// 避免用过期的 act.Branch 删掉卡片所示之外的分支。
 		curBranch := CurrentBranch(ctx, act.Path)
+		curHead, headErr := HeadCommit(ctx, act.Path)
+		if headErr != nil {
+			return nil, fmt.Errorf("退出前读取 Worktree HEAD 失败: %w", headErr)
+		}
 		if !force {
 			if curBranch != BranchName(act.Name) {
 				return nil, fmt.Errorf("Worktree %s 当前检出 %s（非托管分支 %s），已取消自动清理", act.Name, displayTargetBranch(curBranch), BranchName(act.Name))
@@ -680,16 +687,11 @@ func (m *Manager) Exit(ctx context.Context, mode CleanupMode, force bool) (*Exit
 		}
 		var branchErr error
 		if act.Branch != "" {
-			// 目录已删除，使用独立有界上下文核验与删除分支，避免调用方取消导致把查询失败误判为分支不存在。
+			// 目录已删除，使用独立有界上下文；以删除前确认的 HEAD 为原子前置条件删除分支，
+			// 分支在目录删除后被其他 Git 进程推进时保留并报告。
 			branchCtx, cancelBranch := detachedBranchCtx(ctx)
 			defer cancelBranch()
-			exists, checkErr := checkBranchExists(branchCtx, m.repo.MainRoot, act.Branch)
-			if checkErr != nil {
-				branchErr = checkErr
-			} else if exists {
-				delForce := force || branchAtCommit(branchCtx, m.repo.MainRoot, act.Branch, act.BaseCommit)
-				branchErr = deleteBranch(branchCtx, m.repo.MainRoot, act.Branch, delForce)
-			}
+			branchErr = deleteBranchAtCommit(branchCtx, m.repo.MainRoot, act.Branch, curHead)
 		}
 		if branchErr != nil {
 			// 目录已删除，必须先清理活跃状态与锁，避免留下指向已删除目录的僵尸状态；
@@ -810,24 +812,32 @@ func (m *Manager) removeInternal(ctx context.Context, name, expectedBranch, expe
 			return err
 		}
 	}
+	if m.onRemoveAfterDir != nil {
+		m.onRemoveAfterDir(name)
+	}
 	branchCtx, cancelBranch := detachedBranchCtx(ctx)
 	defer cancelBranch()
 	if mode == CleanupRemoved && branch != "" {
-		exists, checkErr := checkBranchExists(branchCtx, m.repo.MainRoot, branch)
-		if checkErr != nil {
-			return checkErr
-		}
-		if exists {
-			delForce := force || (metaErr == nil && branchAtCommit(branchCtx, m.repo.MainRoot, branch, meta.BaseCommit))
-			if err := deleteBranch(branchCtx, m.repo.MainRoot, branch, delForce); err != nil {
-				return err
+		// 目录删除后以锁内核验的 head 为原子前置条件删除分支：其他 Git 进程不受 EiCode 目录锁约束，
+		// 若分支在核验后被推进，CAS 拒绝并保留分支（目录已删，由调用方按部分清理落盘与提示）。
+		if err := deleteBranchAtCommit(branchCtx, m.repo.MainRoot, branch, head); err != nil {
+			if errors.Is(err, ErrBranchMoved) {
+				removeMetadata(m.repo.MainRoot, name)
+				_, _ = gitOutput(branchCtx, m.repo.MainRoot, "worktree", "prune")
+				return fmt.Errorf("%w: 目录已删除，但分支 %s 保留", err, branch)
 			}
+			return err
 		}
 	}
 	removeMetadata(m.repo.MainRoot, name)
 	_, _ = gitOutput(branchCtx, m.repo.MainRoot, "worktree", "prune")
 	logx.Usage().Info("worktree remove", "name", name, "mode", string(mode), "branch", branch)
 	return nil
+}
+
+// SetRemoveAfterDirHookForTest 设置 /wt remove 在目录删除后、删分支前的回调，仅供测试模拟并发竞态窗口。
+func (m *Manager) SetRemoveAfterDirHookForTest(fn func(name string)) {
+	m.onRemoveAfterDir = fn
 }
 
 // List 返回本仓库全部托管 Worktree 的状态快照（按名称排序）。
@@ -1027,6 +1037,12 @@ func (m *Manager) Prune(ctx context.Context) PruneReport {
 				rep.Skipped[name] = "存在新提交或基线未知"
 				return
 			}
+			// 删目录前记录 HEAD，作为删分支的原子前置条件（CAS），防止清理窗口内分支被推进后误删。
+			lockedHead, headErr := HeadCommit(ctx, wtPath)
+			if headErr != nil {
+				rep.Skipped[name] = "读取 HEAD 失败"
+				return
+			}
 			if err := removeWorktreeDir(ctx, m.repo.MainRoot, wtPath, false); err != nil {
 				logx.Dev().Info("惰性清理 worktree 目录失败", "name", name, "err", err.Error())
 				rep.Skipped[name] = "删除目录失败"
@@ -1034,12 +1050,10 @@ func (m *Manager) Prune(ctx context.Context) PruneReport {
 			}
 			branch := BranchName(name)
 			branchCtx, cancelBranch := detachedBranchCtx(ctx)
-			if exists, checkErr := checkBranchExists(branchCtx, m.repo.MainRoot, branch); checkErr != nil {
-				logx.Dev().Info("惰性清理检查 worktree 分支失败", "name", name, "branch", branch, "err", checkErr.Error())
-			} else if exists {
-				delForce := branchAtCommit(branchCtx, m.repo.MainRoot, branch, lockedMeta.BaseCommit)
-				if err := deleteBranch(branchCtx, m.repo.MainRoot, branch, delForce); err != nil {
-					logx.Dev().Info("惰性清理 worktree 分支失败", "name", name, "branch", branch, "err", err.Error())
+			if err := deleteBranchAtCommit(branchCtx, m.repo.MainRoot, branch, lockedHead); err != nil {
+				// 分支已不存在属正常；仍存在但已变动则保留并记日志。
+				if branchExists(branchCtx, m.repo.MainRoot, branch) {
+					logx.Dev().Info("惰性清理 worktree 分支已保留", "name", name, "branch", branch, "err", err.Error())
 				}
 			}
 			cancelBranch()
@@ -1075,13 +1089,31 @@ func removeWorktreeDir(ctx context.Context, mainRoot, wtPath string, force bool)
 	return nil
 }
 
-func deleteBranch(ctx context.Context, mainRoot, branch string, force bool) error {
-	flag := "-d"
-	if force {
-		flag = "-D"
+// ErrBranchMoved 表示分支在确认后被其他 Git 进程推进或正处于检出状态，已确认的 SHA 不再匹配，分支被保留。
+var ErrBranchMoved = errors.New("分支在确认后已被更新或仍被检出，已保留")
+
+// deleteBranchAtCommit 以已确认的 commit 为原子前置条件删除分支（CAS 语义）：
+// 当且仅当 refs/heads/<branch> 当前仍指向 expectedCommit 时才删除；分支已被其他 Git 进程推进、
+// expectedCommit 为空、或分支仍被任意 Worktree（含主仓库）检出时一律保留分支并返回 ErrBranchMoved。
+// 目录锁约束不了其他 Git 进程，因此绝不能用过期的 -D 无条件强删未经确认的新提交所依赖的分支引用；
+// 而 update-ref 是 ref 层操作、不像 branch -D 自带检出保护，故必须显式补上，避免留下悬空 HEAD。
+func deleteBranchAtCommit(ctx context.Context, mainRoot, branch, expectedCommit string) error {
+	expectedCommit = strings.TrimSpace(expectedCommit)
+	if expectedCommit == "" {
+		return fmt.Errorf("%w: %s（缺少已确认的提交）", ErrBranchMoved, branch)
 	}
-	if _, err := gitOutput(ctx, mainRoot, "branch", flag, branch); err != nil {
-		return fmt.Errorf("删除分支 %s 失败: %w", branch, err)
+	registered, err := ListRegistered(ctx, mainRoot)
+	if err != nil {
+		return fmt.Errorf("核验分支 %s 检出状态失败: %w", branch, err)
+	}
+	for _, reg := range registered {
+		if reg.Branch == branch {
+			return fmt.Errorf("%w: %s（仍被 %s 检出）", ErrBranchMoved, branch, reg.Path)
+		}
+	}
+	if _, err := gitOutput(ctx, mainRoot, "update-ref", "-d", "refs/heads/"+branch, expectedCommit); err != nil {
+		// Git 的 CAS 失败（"is at ... but expected ..."）归为分支已变动/保留。
+		return fmt.Errorf("%w: %s: %v", ErrBranchMoved, branch, err)
 	}
 	return nil
 }

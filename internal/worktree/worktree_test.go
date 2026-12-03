@@ -731,6 +731,106 @@ func TestManagerExitPartialFailureReturnsBranchKeptResult(t *testing.T) {
 	}
 }
 
+// 托管分支提交后切到 detached HEAD 再提交：d+y（force）确认卡展示的是 detached HEAD（不删分支），
+// 后端必须以实际检出为删除目标、跳过分支删除，绝不能按过期的 act.Branch 强删托管分支。
+func TestManagerExitForceDetachedHeadNeverDeletesManagedBranch(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	mgr, err := NewManager(ctx, repo, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr.Enter(ctx, "detach-force", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	managedBranch := res.Active.Branch
+	// 在托管分支上提交一个独有提交（此时分支有未合并内容，若误走 -D 会直接丢失）
+	writeFile(t, res.Active.Path+"/on-branch.txt", "on-branch\n", 0o644)
+	runGit(t, res.Active.Path, "add", "on-branch.txt")
+	runGit(t, res.Active.Path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "on branch")
+	branchTip, _ := gitOutput(ctx, res.Active.Path, "rev-parse", "HEAD")
+	// 切 detached HEAD 并再提交一个独有提交：确认卡展示 detached HEAD
+	runGit(t, res.Active.Path, "checkout", "--detach")
+	writeFile(t, res.Active.Path+"/orphan.txt", "orphan\n", 0o644)
+	runGit(t, res.Active.Path, "add", "orphan.txt")
+	runGit(t, res.Active.Path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "orphan")
+
+	exitRes, err := mgr.Exit(ctx, CleanupRemoved, true)
+	if err != nil {
+		t.Fatalf("d+y 强制删除应成功: %v", err)
+	}
+	if exitRes.Branch != "" {
+		t.Fatalf("退出结果应报告 detached HEAD（Branch 为空），实际 %q", exitRes.Branch)
+	}
+	if _, err := os.Stat(res.Active.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("强制删除后目录应消失: %v", err)
+	}
+	if !branchExists(ctx, repo, managedBranch) {
+		t.Fatal("detached HEAD 下 d+y 只删目录，绝不能连带删除托管分支")
+	}
+	tip, _ := gitOutput(ctx, repo, "rev-parse", "refs/heads/"+managedBranch)
+	if strings.TrimSpace(tip) != strings.TrimSpace(branchTip) {
+		t.Fatalf("托管分支 tip 不应被改动: got %s want %s", tip, branchTip)
+	}
+}
+
+// /wt remove 核验 (branch, head) 并删除目录后、删分支前，另一 Git 进程推进了该分支：
+// 删分支必须以核验时的 head 为原子前置条件（CAS），不匹配时保留分支并报告目录已删。
+func TestRemoveVerifiedBranchMovedAfterDirRemovalIsKept(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	mgr, err := NewManager(ctx, repo, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr.Enter(ctx, "moved-wt", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	managedBranch := res.Active.Branch
+	if _, err := mgr.Exit(ctx, CleanupKept, false); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := mgr.InspectTarget(ctx, "moved-wt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Branch != managedBranch || info.Head == "" {
+		t.Fatalf("InspectTarget 应给出实际分支与 HEAD: %+v", info)
+	}
+
+	// 目录删除后、删分支前：另一进程（此处借主仓库）向同一分支推进一个新提交
+	mgr.onRemoveAfterDir = func(string) {
+		runGit(t, repo, "checkout", "-q", managedBranch)
+		writeFile(t, repo+"/concurrent.txt", "concurrent\n", 0o644)
+		runGit(t, repo, "add", "concurrent.txt")
+		runGit(t, repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "concurrent")
+		runGit(t, repo, "checkout", "-q", "main") // 释放分支，避免主仓库悬在待删分支上
+	}
+	err = mgr.RemoveVerified(ctx, "moved-wt", info.Branch, info.Head, CleanupRemoved, true)
+	mgr.onRemoveAfterDir = nil
+	if !errors.Is(err, ErrBranchMoved) {
+		t.Fatalf("分支在核验后被推进时删分支必须以 CAS 拒绝并返回 ErrBranchMoved，实际: %v", err)
+	}
+	wtPath, _ := ManagedPath(repo, "moved-wt")
+	if _, statErr := os.Stat(wtPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("目录应已删除: %v", statErr)
+	}
+	if !branchExists(ctx, repo, managedBranch) {
+		t.Fatal("分支已被推进，必须保留而不是删除未经确认的新提交所依赖的引用")
+	}
+	out, _ := gitOutput(ctx, repo, "log", "-1", "--format=%s", managedBranch)
+	if strings.TrimSpace(out) != "concurrent" {
+		t.Fatalf("保留的分支应指向并发推进后的提交，实际: %q", out)
+	}
+	// 元数据已清理，目录已删：后续 list/prune 不应再把它当作有效项
+	if _, metaErr := readMetadata(repo, "moved-wt"); !errors.Is(metaErr, os.ErrNotExist) {
+		t.Fatalf("部分清理后元数据应已移除: %v", metaErr)
+	}
+}
+
 // Worktree 内切到自建分支 user-topic（与托管分支同提交、工作区干净）后，
 // InspectActive 必须判定需人工确认，非 force 的 CleanupRemoved 必须拒绝，且绝不删除 user-topic；
 // force 删除（用户两次确认）只删目录、不得连带删除托管分支。

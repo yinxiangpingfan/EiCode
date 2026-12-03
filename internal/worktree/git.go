@@ -272,17 +272,6 @@ func resolveBranchCommit(ctx context.Context, mainRoot, branch string) (string, 
 	return strings.TrimSpace(out), nil
 }
 
-func branchAtCommit(ctx context.Context, mainRoot, branch, commit string) bool {
-	if strings.TrimSpace(commit) == "" || strings.TrimSpace(branch) == "" {
-		return false
-	}
-	out, err := gitOutput(ctx, mainRoot, "rev-parse", "--verify", "refs/heads/"+branch)
-	if err != nil {
-		return false
-	}
-	return strings.TrimSpace(out) == strings.TrimSpace(commit)
-}
-
 func mergeBase(ctx context.Context, mainRoot, commitA, commitB string) string {
 	if strings.TrimSpace(commitA) == "" || strings.TrimSpace(commitB) == "" {
 		return ""

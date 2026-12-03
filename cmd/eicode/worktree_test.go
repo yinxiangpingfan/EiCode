@@ -901,6 +901,72 @@ func TestWorktreeCoordInspectLockedAndVerifiedRemove(t *testing.T) {
 	}
 }
 
+// /wt remove 核验后、删目录后被其他 Git 进程推进分支：协调器必须按部分成功处理，
+// 返回明确提示（目录已删、分支已保留）而不是笼统报错。
+func TestWorktreeCoordRemoveBranchMovedIsPartialSuccess(t *testing.T) {
+	repo := initTestGitRepo(t)
+	ctx := context.Background()
+	sess, err := store.Open(repo, "noop", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	tools := tool.NewRegistry(repo)
+	mgr, err := worktree.NewManager(ctx, repo, "", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord := newWorktreeCoord(mgr, repo, "m", tools, nil, nil, nil, nil, nil, sess)
+	defer coord.Shutdown(ctx)
+
+	if _, _, err := coord.Enter("moved-by-other"); err != nil {
+		t.Fatal(err)
+	}
+	branch := mgr.Active().Branch
+	if _, err := mgr.Exit(ctx, worktree.CleanupKept, false); err != nil {
+		t.Fatal(err)
+	}
+	target, err := mgr.InspectTarget(ctx, "moved-by-other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 删目录后、删分支前：外部进程向同一分支推进一个新提交（通过另一个 Worktree 持有该分支制造真实竞态）
+	runExtGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	// Git 不允许多处检出同一分支：外部 Worktree 先 detached 检出同一提交，待托管目录删除释放分支后再检出并推进。
+	tmpOther := filepath.Join(t.TempDir(), "other")
+	runExtGit(repo, "worktree", "add", "-q", "--detach", tmpOther, target.Head)
+	defer runExtGit(repo, "worktree", "remove", "--force", tmpOther)
+	mgr.SetRemoveAfterDirHookForTest(func(string) {
+		runExtGit(tmpOther, "checkout", "-q", branch)
+		if err := os.WriteFile(filepath.Join(tmpOther, "concurrent.txt"), []byte("c\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runExtGit(tmpOther, "add", "concurrent.txt")
+		runExtGit(tmpOther, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "concurrent")
+	})
+	_, status, err := coord.Remove("moved-by-other", target.Branch, target.Head, tui.WorktreeActionForceRemove)
+	mgr.SetRemoveAfterDirHookForTest(nil)
+	if err != nil {
+		t.Fatalf("分支被推进时应按部分成功处理而非报错，实际: %v", err)
+	}
+	if !strings.Contains(status, "已删除 Worktree moved-by-other 目录") || !strings.Contains(status, "已保留") || !strings.Contains(status, branch) {
+		t.Fatalf("提示应明确说明目录已删、分支 %s 已保留，实际: %q", branch, status)
+	}
+	wtPath, _ := worktree.ManagedPath(repo, "moved-by-other")
+	if _, err := os.Stat(wtPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("目录应已删除: %v", err)
+	}
+	if out, _ := exec.Command("git", "-C", repo, "branch", "--list", branch).Output(); !strings.Contains(string(out), branch) {
+		t.Fatalf("被推进的分支必须保留，实际 branch --list: %q", out)
+	}
+}
+
 func TestRollbackEnteredPreservesReusedBranch(t *testing.T) {
 	repo := initTestGitRepo(t)
 	ctx := context.Background()
