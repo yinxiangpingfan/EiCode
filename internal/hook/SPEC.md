@@ -54,7 +54,7 @@ hooks:
   command 动作是任意代码执行,信任门槛防恶意仓库预置 hook。
 - 合并:两层规则全部生效,用户级在前、项目级在后,顺序只决定拒绝原因的拼接顺序。没有跨层
   覆盖或禁用;要按项目区分,在条件里写 `cwd`。
-- 加载与重载:启动与 `/trust` 时重载,不做文件监听(与 perm 一致)。校验失败拒绝整个文件,报
+- 加载与重载:启动、`/trust` 与进出 Worktree(`Engine.Rebind(cwd, projectDir)`)时重载,不做文件监听(与 perm 一致);`Rebind` 同步切换命令执行工作目录 `cwd` 与项目级 `hooks.yaml` 路径并立即重载,投递队列与 `once` 计数保留。校验失败拒绝整个文件,报
   文件、行号、规则 id 与原因,其余层照常生效,进程不退出——半份策略生效比没有策略更危险。
 - 校验项:事件名在枚举内;动作类型为 command/http/inject;`reject` 与 `reason` 成对且只在
   pre_tool_use;`async` 与 `once` 不在 pre_tool_use;command 必填 `command`、http 必填 `url`、

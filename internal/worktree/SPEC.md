@@ -1,0 +1,63 @@
+---
+id: eicode-worktree
+parent: eicode-arch
+type: module-design
+title: Git Worktree 隔离
+status: active
+depends-on: [eicode-store]
+tags: [worktree, isolation, git]
+---
+
+# Git Worktree 隔离(internal/worktree)
+
+基于原生 `git worktree` 的仓库内零污染隔离工作区管理：创建/进入、两层初始化配置、Git Hooks 适配、元数据心跳与文件锁、状态核验以及显式退出与惰性过期清理。运行时各组件的目录联动切换由 `cmd/eicode` 协调，本包不依赖业务运行时。
+
+## 边界
+
+- 拥有：主仓库锚点解析（`git rev-parse --git-common-dir`）、名称白名单与路径遍历校验、自动短名生成、禁止嵌套校验、`.git/info/exclude` 幂等保护、`worktree.yaml` 两层解析与合并、`copy`/`symlink`/`post_create` 初始化、相对路径 `core.hooksPath` 兼容、`.meta/<name>.json` 元数据心跳与 `.meta/<name>.lock` 跨进程独占锁、dirty/ahead 状态检查、删除/保留/仅删目录保分支与四条件惰性清理。
+- 依赖：标准库、`gopkg.in/yaml.v3`、`internal/filelock`、`internal/logx`。不 import `agent`/`tui`/`perm`/`hook`/`store`/`memory`/`instructions`/`command`。
+- 不做：调用 `os.Chdir`；非 Git 目录拷贝模拟；嵌套 Worktree；自动 merge/rebase/commit；驱动权限/Hook/指令缓存切换（由 `cmd/eicode` 的 `applyWorkspace` 负责）。
+
+## 磁盘布局与安全约束
+
+以主仓库根目录（`<main_repo>`）为锚点：
+
+```text
+<main_repo>/
+  .git/info/exclude              # 幂等确保含 ".eicode/worktrees/"，绝不修改 .gitignore
+  .eicode/
+    worktree.yaml                # 项目级初始化与清理配置（可提交共享）
+    worktrees/
+      .meta/
+        <name>.json              # 元数据（name/path/branch/base_commit/original_branch/created_at/last_active_at/created_by）
+        <name>.lock              # 进程级非阻塞独占锁（internal/filelock）
+      <name>/                    # Git Worktree 目录（分支 eicode/<name>）
+```
+
+- **元数据外置**：`.meta/` 位于 Worktree 目录外，确保新建 Worktree 的 `git status --porcelain` 天然干净。
+- **名称白名单**：省略名称时自动生成唯一短名 `wt-<yymmdd>-<4位随机十六进制>`。显式名称须匹配 `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`，显式拒绝 `.`、`..`、任意包含 `..`、以 `.` 或 `-` 开头、含 `/` `\` 或控制字符以及保留名 `.meta`；拼接后用 `filepath.Rel` 与 `EvalSymlinks` 二次确认未逃出 `<main_repo>/.eicode/worktrees/`。
+- **分支与嵌套**：分支名固定 `eicode/<name>`，创建前经 `git check-ref-format --branch` 校验；已在托管或外部 Worktree 中时拒绝再建子 Worktree。
+
+## 两层配置与环境初始化（`worktree.yaml`）
+
+- 用户级 `~/.eicode/worktree.yaml`，项目级 `<main_repo>/.eicode/worktree.yaml`。
+- 结构：`copy: []string`、`symlink: []string`、`post_create: [{cmd, timeout}]`（缺省 60s，上限 600s）、`cleanup: {stale_days}`（缺省 7，0 关闭自动清理）。
+- 合并：`copy`/`symlink` 两层并集去重（用户级在前）；`cleanup.stale_days` 项目级显式设置覆盖用户级；用户级 `post_create` 始终执行，**项目级 `post_create` 仅在主仓库已 `/trust` 时执行**，未信任时跳过并返回提示。
+- 路径安全：`copy`/`symlink` 仅允许相对路径且 `filepath.Clean` 后不以 `..` 开头；源不存在静默跳过；目标已被 Git 追踪（已存在）时跳过并告警；`copy` 拒绝指向仓库外的符号链接。
+- `post_create` 在 `cmd.Dir = wtPath` 下经 `bash -c` 执行，注入 `EICODE_WORKTREE_NAME`、`EICODE_WORKTREE_PATH`、`EICODE_MAIN_REPO`；单条失败记告警但不销毁 Worktree。
+- Git Hooks 兼容：若主仓库 `core.hooksPath` 为相对路径且在新 Worktree 中不存在，开启 `extensions.worktreeConfig` 并在该 Worktree 写入 `git config --worktree core.hooksPath <主仓库绝对路径>`（旧 Git 降级告警）。
+
+## 退出清理与惰性过期清理
+
+- 状态检查：`git status --porcelain`（dirty）与 `git rev-list --count <base_commit>..HEAD`（ahead）。
+- 退出动作枚举：`removed`（`git worktree remove` + 删 `eicode/<name>` 分支 + 删 `.meta/<name>.json`）、`kept`（仅释放锁并保留目录与分支）、`branch_kept`（删目录与元数据，保留分支）。
+- 惰性清理（启动后台快速扫描与 `/worktree prune`）：**四条硬条件全部满足**才删除（缺一跳过）：
+  1. `stale_days > 0` 且 `now - last_active_at > stale_days * 24h`；
+  2. 能非阻塞获取 `.meta/<name>.lock` 独占锁；
+  3. `git status --porcelain` 为空；
+  4. `git rev-list --count <base_commit>..HEAD == 0`。
+- 清理完毕顺带执行 `git worktree prune` 回收失效管理引用；单条失败仅记日志不阻塞启动。
+
+## 测试
+
+- `internal/worktree/worktree_test.go`：名称白名单与路径遍历向量、`.git/info/exclude` 幂等与不改 `.gitignore`、两层 `worktree.yaml` 合并与未信任跳过项目 `post_create`、真实 `git init` 仓库的创建/进入/copy/symlink/相对 `core.hooksPath`/禁止嵌套/退出三策略（`removed`/`kept`/`branch_kept`）/惰性清理四条件逐一破坏验证。

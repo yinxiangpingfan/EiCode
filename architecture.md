@@ -13,7 +13,7 @@ status: draft
 ## 模块图
 
 ```
-cmd/eicode ──> internal/config, internal/logx, internal/llm/<adapters>, internal/tool, internal/perm, internal/hook, internal/compact, internal/agent, internal/mcp, internal/codemode, internal/store, internal/tui, internal/instructions, internal/memory
+cmd/eicode ──> internal/config, internal/logx, internal/llm/<adapters>, internal/tool, internal/perm, internal/hook, internal/compact, internal/agent, internal/mcp, internal/codemode, internal/store, internal/tui, internal/instructions, internal/memory, internal/worktree
 internal/command ──> 标准库(仅经 Env 控制接口触达外部能力)
 internal/tui ──> internal/command(斜杠命令解析与分发)、internal/agent(事件与会话入口)、internal/compact(仅 token 估算)、internal/perm(档位/信任/规则来源快照)、internal/store、internal/llm(仅类型)
 internal/agent ──> internal/llm、internal/tool、internal/perm、internal/hook、internal/compact、internal/logx、internal/prompts
@@ -26,6 +26,7 @@ internal/instructions ──> 标准库(工作树根与信任由 cmd 传入)
 internal/memory ──> internal/llm(Provider/Request)、internal/tool(Tool 类型,按需读取工具)、internal/prompts、internal/logx
 internal/mcp ──> go-sdk/mcp、internal/config(类型)、internal/tool(Tool 类型与参数预检)、internal/logx
 internal/codemode ──> goja、internal/tool(Tool/NestedCaller/参数预检)、internal/prompts
+internal/worktree ──> 标准库、gopkg.in/yaml.v3、internal/filelock、internal/logx
 internal/llm/<adapters> ──> internal/llm(接口与 SSE 解析)、internal/config(类型)、internal/logx
 ```
 
@@ -36,6 +37,8 @@ MCP 与 codemode 的方向铁律:agent/tui/perm/store 不 import mcp/codemode。
 指令与记忆的方向铁律:agent/tui 不 import instructions/memory——TUI 只认 `ContextController`/`SessionController`/`TurnObserver`,agent 只认 `ContextSource`(每请求前现取 `[]llm.Message`),全部由 cmd 的 `contextSource` 适配;记忆的 `memory` 工具经 `Registry.Register` 挂进工具表,tool 包不认识 memory。
 
 Hook 的方向铁律:hook 不 import agent/tui/mcp/codemode。agent 直接持有引擎(与 perm 相同)并触发循环内的事件;cmd 构造引擎、触发进程起止事件、经 TUI 的 `SetSessionHook` 回调接收会话开始,并以 `HookController`(运行记录推送与 `/hooks` 快照)把状态交给 TUI;TUI 不 import hook。
+
+Worktree 的方向铁律:`internal/worktree` 不 import agent/tui/perm/hook/store/memory/instructions/command;TUI 只认 `WorktreeController` 接口;进出 Worktree 绝不调用 `os.Chdir`,全部由 `cmd/eicode` 的协调器通过显式 `SetCwd`/`Rebind` 联动切换运行时组件。
 
 依赖方向铁律:**TUI 不 import 具体适配器**,由 `cmd/eicode` 按 `config.provider` 装配——新增后端只动 `internal/llm/` 且不改 TUI。
 
@@ -103,6 +106,7 @@ session_summary:        # 会话列表的后台语义摘要(默认开启;与自�
   config.yaml
   AGENTS.md             # 用户级手写指令(eicode-instructions)
   hooks.yaml            # 用户级 hook 规则(eicode-hook)
+  worktree.yaml         # 用户级 Worktree 初始化与清理配置(eicode-worktree)
   memory.yaml           # 自动记忆开关与版本(eicode-memory)
   memory/               # 用户级自动记忆:user、feedback(每条一个 .md + MEMORY.md 索引)
   mcp-auth.json          # MCP 的 OAuth 令牌与动态注册结果(0600,按 server 分条,自动刷新)
@@ -116,6 +120,8 @@ session_summary:        # 会话列表的后台语义摘要(默认开启;与自�
   AGENTS.md             # 项目级手写指令(受 /trust 门槛)
   .eicode/memory/       # 项目级自动记忆:project、reference(项目可 .gitignore 或提交)
   .eicode/hooks.yaml    # 项目级 hook 规则(受 /trust 门槛,eicode-hook)
+  .eicode/worktree.yaml # 项目级 Worktree 初始化与清理配置(post_create 受 /trust 门槛,eicode-worktree)
+  .eicode/worktrees/    # 托管 Git Worktree 目录与 .meta 元数据/锁(经 .git/info/exclude 忽略,不改 .gitignore)
 ```
 
 - 会话文件首行 `meta`(session id、时间、cwd、provider、model、版本),之后每轮一行:`user 文本 + assistant blocks + usage + 耗时 + 错误(如有)`。会话文件即使用记录。容错回放、单写入者和会话元数据合并见 `eicode-store`。记忆文件的跨进程提交与清空见 `eicode-memory`。
@@ -170,8 +176,9 @@ GSX 描述全屏布局，go-tui 主线程处理键鼠、Agent 增量及视口渲
 - **两层上下文管理与压缩**(2026-11,调研 pi / OpenCode / Claude Code / ZCode 后定稿):先做 L1(工具结果落盘短预览 + 单消息 100KB 合计预算)与 L2(9 段结构化 LLM 摘要 + 边界提示 + 最多 5 个成功读取的历史文件快照 + 保留 10k/5 条近期原文),暂不引入 L1.5 Microcompact 以保前缀缓存稳定;触发水位采用固定预留 `contextWindow - min(maxOutput, 32k) - 20k`(未知模型默认 200k/32k),避免固定百分比在 1M 大窗口下浪费上下文;独立检查点的坐标与容错由 `eicode-store` 定义，TUI 保留完整转录。
 - **L1 采用决策冻结而非历史改写**:按可回放序列中的消息与块下标冻结决定,重复 `tool_use_id` 不共用决策。替换预览(含写盘失败时的截断)和不替换决策均可冻结,以可选 `l1_decisions` 随 `turn` 追加,恢复后不因压缩移位或磁盘状态变化而重新决定。旧轮次没有该字段时照常读取,没有已保存决策的位置按当前规则首次判定。
 - **手写指令与记忆索引独立于系统提示词与转录**。`Request.Prefix` 保持内置指令的字节稳定，并允许打开会话时刷新工作树指令和记忆索引，存储与压缩共享同一历史坐标。
-- **项目以 Git 工作树为单位**。同一工作树的子目录共用项目配置与项目级上下文。会话归属以实际工作树验证，独立 worktree 分别信任。
+- **项目以 Git 工作树为单位**。同一工作树的子目录共用项目配置与项目级上下文。会话归属以实际工作树验证；外部手工创建的独立 worktree 分别信任，而由 EiCode 在主仓库 `.eicode/worktrees/` 内托管并从主仓库会话切入的 Worktree 继承主仓库信任锚点（`ProjectDir(mainKey)/trusted`），同时会话归档与项目级自动记忆锚定主仓库不变。
 - **自动记忆:type 独自决定作用域,长期 feedback 可跨项目**:用户要求「纠正反馈跟人走」,故 `user`/`feedback` 存用户级、`project`/`reference` 存项目级,不做「项目专属 feedback」的额外作用域——改为要求正文保留适用条件,避免把仓库约定误当通用规则。项目记忆放进仓库 `<工作树根>/.eicode/memory/`(用户选择,可团队共享),EiCode 不改 `.gitignore`、不提交。索引而非正文注入(200 行/25 KiB),正文经只读 `memory` 工具按需读取。去重交给模型，程序负责字段校验、作用域路由与并发提交校验（见 `eicode-memory`）。
 - **斜杠命令统一注册,未知命令也发给模型**(2026-11,用户定稿):所有 `/` 输入经 `internal/command` 一份注册表解析与分发,帮助、Tab 补全与状态栏提示由它派生,避免硬编码列表与分发脱节(旧实现里 `/skip` 就没进提示)。未注册名称与参数语法错误先在界面提示再**原样**作为用户消息发送——拼错的命令不丢输入,用户也能聊 `/plan` 这个词;`//` 转义把开头的绝对路径或同名正文交给模型。Tab 只在命令名末尾触发,多候选时 Enter 只填入不提交,防止切档/信任/退出被一次回车误触。`/compact [说明]` 的说明只附进本次摘要请求:压缩是有损的一次性动作,说明是「这次重点看什么」而非长期指令,不进历史也不影响自动压缩。
 - **容错续聊保留会话 ID**。对话继续追加在原归档，独占写入下记录恢复边界和新的可回放序列坐标。TUI 可以查看原本的转录，模型只接收安全的投影，meta sidecar 继续提供列表展示字段。
 - **Hook 规则引擎只收紧、fail-open、Codex 式投递**(2026-12,调研 Claude Code / Codex / Gemini CLI / pi 后定稿):hook 只能拒绝、不能放行或解除审批(Gemini 的 `decision: ask` 能改写策略判定,否决),拒绝排在 perm 硬拒绝之后、审批之前;拒绝原因取规则里的静态 `reason`(Claude Code 的退出码 2 + stdout 动态原因否决,脚本偶然退出 2 就误拒);hook 失败一律放行并提示(Claude Code 的 `onFailure: block` 否决:hook 的 bug 不该挡住工具,提示让用户知道策略没生效);`command` 动作可标 `inject: true`,stdout 与 `inject` 文本都在下一个安全点(当前请求及其工具批次之后)以 system-reminder 注入并持久化(Codex 式;Claude Code 的 fire-and-forget 与 asyncRewake 否决);异步同样受超时约束、每会话 8 个并发、退出最多等 1 秒(pi 移除超时的做法否决);`once` 不允许用在拦截事件上(跑一次后策略失效);条件用带括号的表达式(`&&` 优先于 `||`,推翻最初「all/any 二选一不混用」的想法);模型可控文本进模板时强制单引号转义并拒绝占位符紧邻引号(否则 `'{{x}}'` 的开引号会抵消转义)。
+- **Git Worktree 仓库内零污染托管与无 `os.Chdir` 切换**(2026-12,用户定稿):托管目录落在 `<main_repo>/.eicode/worktrees/<name>` 并通过 `.git/info/exclude` 忽略(绝不改 `.gitignore`),元数据与 `flock` 锁外置在 `.meta/` 下保证新建 Worktree `git status` 天然干净;禁止嵌套与非 Git 拷贝模拟;所有目录绑定组件(`tool`/`perm`/`hook`/`contextSource`/`agent`)通过显式 `SetCwd`/`Rebind` 切换而非 `os.Chdir`;会话 JSONL 挂在主仓库通过 append-only `type:"worktree"` 记录驱动 `--resume`/`/resume` 恢复;显式退出与模型 `exit_worktree` 遇未提交改动或新提交时强制经 TUI 单键确认,`/exit` 干净自动删、有改动静默保留;启动惰性清理须同时满足超时、无锁、干净、无新提交四条件(见 `eicode-worktree`)。
