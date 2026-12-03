@@ -32,6 +32,7 @@ type fakeWorktreeController struct {
 	exitErr      error
 }
 
+func (f *fakeWorktreeController) MainRepo() string      { return f.mainRepo }
 func (f *fakeWorktreeController) Active() *WorktreeActive { return f.active }
 
 func (f *fakeWorktreeController) List() (string, []WorktreeItem, error) {
@@ -99,24 +100,33 @@ func (f *fakeWorktreeController) OnSessionSwitch(session *store.Session) string 
 
 func TestWorktreeTitleBadgeAndStatusReport(t *testing.T) {
 	c, _ := newTrustTestApp(t, true, false)
+	// 会话目录（子目录）、主仓库根目录、Worktree 路径三者各不相同，验证 /status 全部准确呈现。
+	c.session.Cwd = "/repo/packages/sub"
 	wt := &fakeWorktreeController{mainRepo: "/repo"}
 	c.SetWorktree(wt)
 
 	if strings.Contains(c.title(), "[wt:") {
 		t.Fatalf("未进入 Worktree 时标题不应含徽标: %q", c.title())
 	}
-	if !strings.Contains(c.statusReport(), "Worktree: 未激活") {
-		t.Fatalf("未激活时 /status 应显示未激活:\n%s", c.statusReport())
+	inactiveRep := c.statusReport()
+	for _, want := range []string{"目录: /repo/packages/sub", "主仓库: /repo", "Worktree: 未激活（主仓库）"} {
+		if !strings.Contains(inactiveRep, want) {
+			t.Fatalf("未激活时 /status 缺少 %q:\n%s", want, inactiveRep)
+		}
 	}
 
 	c.worktreeEnterCommand("feat-a")
 	if !strings.Contains(c.title(), "[wt:feat-a · eicode/feat-a]") {
 		t.Fatalf("激活后标题应包含 Worktree 徽标: %q", c.title())
 	}
-	rep := c.statusReport()
-	for _, want := range []string{"Worktree: feat-a (分支 eicode/feat-a) · /repo/.eicode/worktrees/feat-a"} {
-		if !strings.Contains(rep, want) {
-			t.Fatalf("/status 缺少 %q:\n%s", want, rep)
+	activeRep := c.statusReport()
+	for _, want := range []string{
+		"目录: /repo/packages/sub",
+		"主仓库: /repo",
+		"Worktree: feat-a (分支 eicode/feat-a) · /repo/.eicode/worktrees/feat-a",
+	} {
+		if !strings.Contains(activeRep, want) {
+			t.Fatalf("激活后 /status 缺少 %q:\n%s", want, activeRep)
 		}
 	}
 }
@@ -162,7 +172,7 @@ func TestWorktreeListAndPruneCommands(t *testing.T) {
 	}
 }
 
-func TestWorktreeExitCleanAutoRemovesWithoutPrompt(t *testing.T) {
+func TestWorktreeExitCleanAutoRemovesWithoutForce(t *testing.T) {
 	c, _ := newTrustTestApp(t, true, false)
 	wt := &fakeWorktreeController{
 		mainRepo:     "/repo",
@@ -175,8 +185,8 @@ func TestWorktreeExitCleanAutoRemovesWithoutPrompt(t *testing.T) {
 	if c.pendingWT != nil {
 		t.Fatal("干净无提交的 worktree 退出不应弹确认卡")
 	}
-	if len(wt.exitCalls) != 1 || wt.exitCalls[0] != WorktreeActionRemove {
-		t.Fatalf("exitCalls = %v, want [remove]", wt.exitCalls)
+	if len(wt.exitCalls) != 1 || wt.exitCalls[0] != WorktreeActionRemoveClean {
+		t.Fatalf("自动清理必须使用非强制动作 remove_clean，got %v", wt.exitCalls)
 	}
 }
 
@@ -201,8 +211,7 @@ func TestWorktreeExitConfirmCardKeys(t *testing.T) {
 		}
 	})
 
-	t.Run("branch_kept requires double-press when dirty, single-press when clean ahead", func(t *testing.T) {
-		// 1) 脏态按 b 需二次确认
+	t.Run("dirty b requires distinct y confirm and ignores repeated b; clean ahead b is single-press", func(t *testing.T) {
 		c, _ := newTrustTestApp(t, true, false)
 		wt := &fakeWorktreeController{
 			mainRepo:     "/repo",
@@ -214,11 +223,16 @@ func TestWorktreeExitConfirmCardKeys(t *testing.T) {
 		if !c.handleWorktreeKey('b', false) || c.pendingWT == nil || len(wt.exitCalls) != 0 {
 			t.Fatalf("脏态第一次按 b 应只进入二次确认: pending=%v exitCalls=%v", c.pendingWT, wt.exitCalls)
 		}
-		if !c.handleWorktreeKey('b', false) || c.pendingWT != nil || len(wt.exitCalls) != 1 || wt.exitCalls[0] != WorktreeActionBranchKept {
-			t.Fatalf("脏态第二次按 b 应执行 branch_kept: pending=%v exitCalls=%v", c.pendingWT, wt.exitCalls)
+		// 模拟终端自动重复上报 b：绝不能触发删除！
+		if !c.handleWorktreeKey('b', false) || c.pendingWT == nil || len(wt.exitCalls) != 0 {
+			t.Fatalf("重复按 b 不应触发删除: pending=%v exitCalls=%v", c.pendingWT, wt.exitCalls)
+		}
+		// 按独立确认键 y 才执行 branch_kept_force
+		if !c.handleWorktreeKey('y', false) || c.pendingWT != nil || len(wt.exitCalls) != 1 || wt.exitCalls[0] != WorktreeActionBranchKeptForce {
+			t.Fatalf("按 y 应执行 branch_kept_force: pending=%v exitCalls=%v", c.pendingWT, wt.exitCalls)
 		}
 
-		// 2) 仅领先提交但工作区干净时按 b 单次确认即可
+		// 仅领先提交但工作区干净时，按一次 b 走非强制 branch_kept
 		wt.activeStatus = WorktreeStatus{Dirty: false, Ahead: 2}
 		wt.exitCalls = nil
 		c.worktreeEnterCommand("ahead-b")
@@ -228,7 +242,7 @@ func TestWorktreeExitConfirmCardKeys(t *testing.T) {
 		}
 	})
 
-	t.Run("force delete d always requires double-press and Esc cancels", func(t *testing.T) {
+	t.Run("force delete d requires distinct y confirm, ignores repeated d, and Esc/n cancels", func(t *testing.T) {
 		c, _ := newTrustTestApp(t, true, false)
 		wt := &fakeWorktreeController{
 			mainRepo:     "/repo",
@@ -240,19 +254,29 @@ func TestWorktreeExitConfirmCardKeys(t *testing.T) {
 		if !c.handleWorktreeKey('d', false) || c.pendingWT == nil || len(wt.exitCalls) != 0 {
 			t.Fatalf("第一次按 d 应等待二次确认: pending=%v exitCalls=%v", c.pendingWT, wt.exitCalls)
 		}
+		// 模拟按键自动重复再次上报 d：绝不能触发删除！
+		if !c.handleWorktreeKey('d', false) || c.pendingWT == nil || len(wt.exitCalls) != 0 {
+			t.Fatalf("重复按 d 不应触发强删: pending=%v exitCalls=%v", c.pendingWT, wt.exitCalls)
+		}
 		if !c.handleWorktreeKey(27, true) || c.pendingWT != nil || len(wt.exitCalls) != 0 {
 			t.Fatalf("按 Esc 应取消确认卡: pending=%v exitCalls=%v", c.pendingWT, wt.exitCalls)
 		}
 
 		c.worktreeExitCommand()
 		c.handleWorktreeKey('d', false)
-		if !c.handleWorktreeKey('d', false) || c.pendingWT != nil || len(wt.exitCalls) != 1 || wt.exitCalls[0] != WorktreeActionRemove {
-			t.Fatalf("两次按 d 应执行强制删除: pending=%v exitCalls=%v", c.pendingWT, wt.exitCalls)
+		if !c.handleWorktreeKey('n', false) || c.pendingWT != nil || len(wt.exitCalls) != 0 {
+			t.Fatalf("第二阶段按 n 应取消确认卡: pending=%v exitCalls=%v", c.pendingWT, wt.exitCalls)
+		}
+
+		c.worktreeExitCommand()
+		c.handleWorktreeKey('d', false)
+		if !c.handleWorktreeKey('y', false) || c.pendingWT != nil || len(wt.exitCalls) != 1 || wt.exitCalls[0] != WorktreeActionForceRemove {
+			t.Fatalf("按 d 再按 y 应执行 force_remove: pending=%v exitCalls=%v", c.pendingWT, wt.exitCalls)
 		}
 	})
 }
 
-func TestWorktreeRemoveRejectsActiveAndConfirmsDirty(t *testing.T) {
+func TestWorktreeRemoveRejectsActiveAndDistinguishesCleanVsForce(t *testing.T) {
 	c, _ := newTrustTestApp(t, true, false)
 	wt := &fakeWorktreeController{
 		mainRepo: "/repo",
@@ -282,58 +306,150 @@ func TestWorktreeRemoveRejectsActiveAndConfirmsDirty(t *testing.T) {
 		t.Fatalf("应拒绝删除当前活跃 worktree: %q", c.status.Get())
 	}
 
-	// 干净的直接删
+	// 干净的直接走非强制 remove_clean
 	c.worktreeRemoveCommand("other-clean")
-	if len(wt.removeCalls) != 1 || wt.removeCalls[0] != "other-clean:remove" {
-		t.Fatalf("removeCalls = %v", wt.removeCalls)
+	if len(wt.removeCalls) != 1 || wt.removeCalls[0] != "other-clean:remove_clean" {
+		t.Fatalf("removeCalls = %v, want [other-clean:remove_clean]", wt.removeCalls)
 	}
 
-	// 脏的弹确认卡，两次 d 删除
+	// 脏的弹确认卡，按 d 再按 y 执行 force_remove
 	c.worktreeRemoveCommand("other-dirty")
 	if c.pendingWT == nil || c.pendingWT.kind != "remove" {
 		t.Fatalf("应弹出 remove 确认卡: %+v", c.pendingWT)
 	}
 	c.handleWorktreeKey('d', false)
-	c.handleWorktreeKey('d', false)
-	if len(wt.removeCalls) != 2 || wt.removeCalls[1] != "other-dirty:remove" {
+	c.handleWorktreeKey('y', false)
+	if len(wt.removeCalls) != 2 || wt.removeCalls[1] != "other-dirty:force_remove" {
 		t.Fatalf("removeCalls = %v", wt.removeCalls)
 	}
 }
 
-func TestToolWorktreePromptRoundTrip(t *testing.T) {
-	c, _ := newTrustTestApp(t, true, false)
-	wt := &fakeWorktreeController{mainRepo: "/repo"}
-	c.SetWorktree(wt)
-
-	done := make(chan WorktreeExitAction, 1)
-	go func() {
-		act := c.PromptWorktreeExit(context.Background(), "feat-tool", "eicode/feat-tool", "/repo/.eicode/worktrees/feat-tool", WorktreeStatus{Dirty: true, ModifiedFiles: 1})
-		done <- act
-	}()
-
-	select {
-	case req := <-c.wtPrompts:
-		c.openToolWorktreePrompt(req)
-	case <-time.After(time.Second):
-		t.Fatal("未收到 wtPrompts 请求")
-	}
-
-	// 工具确认期间杂键被吞但不关闭
-	if !c.handleWorktreeKey('x', false) || c.pendingWT == nil {
-		t.Fatal("工具退出确认期间杂键应被吞并保持确认卡")
-	}
-	// 按 k 回复保留
-	if !c.handleWorktreeKey('k', false) {
-		t.Fatal("k 应消费并回复")
-	}
-	select {
-	case act := <-done:
-		if act != WorktreeActionKeep {
-			t.Fatalf("PromptWorktreeExit = %q, want keep", act)
+func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
+	t.Run("before Run returns cancel immediately without blocking", func(t *testing.T) {
+		c, _ := newTrustTestApp(t, true, false)
+		act := c.PromptWorktreeExit(context.Background(), "feat-tool", "eicode/feat-tool", "/repo/.eicode/worktrees/feat-tool", WorktreeStatus{Dirty: true})
+		if act != WorktreeActionCancel {
+			t.Fatalf("Run 启动前调用应立即返回 cancel，got %q", act)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("等待回复超时")
-	}
+	})
+
+	t.Run("active turn roundtrip", func(t *testing.T) {
+		c, _ := newTrustTestApp(t, true, false)
+		wt := &fakeWorktreeController{mainRepo: "/repo"}
+		c.SetWorktree(wt)
+		c.beginWorktreePrompts()
+		defer c.endWorktreePrompts()
+		c.turn = make(chan agent.Event) // 模拟活跃回合
+
+		done := make(chan WorktreeExitAction, 1)
+		go func() {
+			done <- c.PromptWorktreeExit(context.Background(), "feat-tool", "eicode/feat-tool", "/repo/.eicode/worktrees/feat-tool", WorktreeStatus{Dirty: true, ModifiedFiles: 1})
+		}()
+
+		select {
+		case req := <-c.wtPrompts:
+			c.openToolWorktreePrompt(req)
+		case <-time.After(time.Second):
+			t.Fatal("未收到 wtPrompts 请求")
+		}
+		if c.pendingWT == nil {
+			t.Fatal("活跃回合应弹出确认卡")
+		}
+		// 工具确认期间杂键被吞但不关闭
+		if !c.handleWorktreeKey('x', false) || c.pendingWT == nil {
+			t.Fatal("工具退出确认期间杂键应被吞并保持确认卡")
+		}
+		// 按 k 回复保留
+		if !c.handleWorktreeKey('k', false) {
+			t.Fatal("k 应消费并回复")
+		}
+		select {
+		case act := <-done:
+			if act != WorktreeActionKeep {
+				t.Fatalf("PromptWorktreeExit = %q, want keep", act)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("等待回复超时")
+		}
+	})
+
+	t.Run("stale request after TurnDone or ctx cancel is rejected and never steals input", func(t *testing.T) {
+		c, _ := newTrustTestApp(t, true, false)
+		c.beginWorktreePrompts()
+		defer c.endWorktreePrompts()
+
+		// 1) 回合已结束（c.turn == nil）时晚到的请求必须被拒绝，不能弹卡
+		reply := make(chan WorktreeExitAction, 1)
+		c.openToolWorktreePrompt(WorktreePromptRequest{
+			Ctx:    context.Background(),
+			Name:   "stale-turn",
+			Branch: "eicode/stale-turn",
+			Path:   "/repo/.eicode/worktrees/stale-turn",
+			Status: WorktreeStatus{Dirty: true},
+			Reply:  reply,
+		})
+		if c.pendingWT != nil {
+			t.Fatal("回合已结束时不应弹出工具确认卡")
+		}
+		if act := <-reply; act != WorktreeActionCancel {
+			t.Fatalf("过期回合请求应回复 cancel，got %q", act)
+		}
+
+		// 2) 回合活跃但请求 ctx 已取消：拒绝弹卡
+		c.turn = make(chan agent.Event)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		reply2 := make(chan WorktreeExitAction, 1)
+		c.openToolWorktreePrompt(WorktreePromptRequest{
+			Ctx:    ctx,
+			Name:   "canceled-req",
+			Branch: "eicode/canceled-req",
+			Path:   "/repo/.eicode/worktrees/canceled-req",
+			Status: WorktreeStatus{Dirty: true},
+			Reply:  reply2,
+		})
+		if c.pendingWT != nil {
+			t.Fatal("已取消的请求不应弹出确认卡")
+		}
+		if act := <-reply2; act != WorktreeActionCancel {
+			t.Fatalf("已取消请求应回复 cancel，got %q", act)
+		}
+
+		// 3) 打开确认卡后 ctx 被取消：pendingWorktreeCancelCh 可读且按键不会再被旧卡吞掉
+		ctx3, cancel3 := context.WithCancel(context.Background())
+		reply3 := make(chan WorktreeExitAction, 1)
+		c.openToolWorktreePrompt(WorktreePromptRequest{
+			Ctx:    ctx3,
+			Name:   "live-then-cancel",
+			Branch: "eicode/live-then-cancel",
+			Path:   "/repo/.eicode/worktrees/live-then-cancel",
+			Status: WorktreeStatus{Dirty: true},
+			Reply:  reply3,
+		})
+		if c.pendingWT == nil {
+			t.Fatal("应已打开确认卡")
+		}
+		cancel3()
+		select {
+		case <-c.pendingWorktreeCancelCh():
+		case <-time.After(time.Second):
+			t.Fatal("ctx 取消后 pendingWorktreeCancelCh 应立即可读")
+		}
+		if c.handleWorktreeKey('x', false) {
+			t.Fatal("ctx 取消后旧确认卡不应再吞按键")
+		}
+		if c.pendingWT != nil {
+			t.Fatal("ctx 取消后旧确认卡应已清理")
+		}
+
+		// 4) finishStream 应同时清空通道里尚未消费的排队请求
+		queuedReply := make(chan WorktreeExitAction, 1)
+		c.wtPrompts <- WorktreePromptRequest{Ctx: context.Background(), Name: "queued", Reply: queuedReply}
+		c.finishStream()
+		if act := <-queuedReply; act != WorktreeActionCancel {
+			t.Fatalf("finishStream 应清空排队请求并回复 cancel，got %q", act)
+		}
+	})
 }
 
 func TestWorktreeTurnDoneHeartbeatAndSessionSwitch(t *testing.T) {

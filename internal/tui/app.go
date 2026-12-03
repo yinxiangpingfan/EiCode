@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	tui "github.com/grindlemire/go-tui"
@@ -130,6 +131,8 @@ type ChatApp struct {
 	wt            WorktreeController                                          // 可为 nil:非 Git 或未装配
 	pendingWT     *worktreeConfirm                                            // Worktree 退出/删除单键保护确认卡
 	wtPrompts     chan WorktreePromptRequest                                  // 后台工具(exit_worktree)向 TUI 主循环请求的退出确认通道
+	wtRunMu       sync.Mutex
+	wtRunDone     chan struct{}
 }
 
 type preparedTurn struct {
@@ -908,6 +911,7 @@ func (c *ChatApp) finishStream() {
 	if c.pendingWT != nil && c.pendingWT.kind == "tool_exit" {
 		c.dismissWorktreePrompt()
 	}
+	c.drainWorktreePrompts()
 	c.compacting = false
 	c.turnCompactions = nil
 	c.turn, c.preparing = nil, nil
@@ -1173,6 +1177,8 @@ func (c *ChatApp) Run() error {
 			c.notice("hook 规则未生效: " + e)
 		}
 	}
+	c.beginWorktreePrompts()
+	defer c.endWorktreePrompts()
 	for {
 		select {
 		case <-app.StopCh():
@@ -1188,6 +1194,10 @@ func (c *ChatApp) Run() error {
 		case r := <-c.loginDone:
 			c.drainNotices() // 授权链接先于结果通知显示
 			c.onLoginDone(r.name, r.err)
+			app.Render()
+		case <-c.pendingWorktreeCancelCh():
+			c.dismissWorktreePrompt()
+			c.setStatus("已取消 Worktree 操作")
 			app.Render()
 		case req := <-c.wtPrompts:
 			flushDelta()

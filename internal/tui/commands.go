@@ -155,6 +155,9 @@ func (c *ChatApp) statusReport() string {
 	fmt.Fprintf(&b, "会话: %s · %s · %s\n", c.provider, c.model, shortID(c.session.ID))
 	fmt.Fprintf(&b, "目录: %s\n", c.session.Cwd)
 	if c.wt != nil {
+		if mainRepo := c.wt.MainRepo(); mainRepo != "" {
+			fmt.Fprintf(&b, "主仓库: %s\n", mainRepo)
+		}
 		if act := c.wt.Active(); act != nil {
 			fmt.Fprintf(&b, "Worktree: %s (分支 %s) · %s\n", act.Name, act.Branch, act.Path)
 		} else {
