@@ -54,7 +54,9 @@ tags: [worktree, isolation, git]
 - **复用已有分支时的基线推导**：同名重入已保留分支（新建目录检出既有 `eicode/<name>` 分支）时，优先沿用原元数据中已验证存在的 `base_commit`；若元数据已清除（如先前选择 `b` 仅删目录保分支），仅当主仓库当前检出的是已验证的持久本地分支（非 detached HEAD 且非目标分支本身）时才取主仓库该分支与目标分支的 `merge-base` 作为基线；主仓库处于 detached HEAD 或无法验证基线时一律留空（触发 `AheadUnknown`），禁止自动删除该分支。
 - 退出动作枚举：`Exit` 处理当前活跃 Worktree，支持 `removed`（`git worktree remove` + 删分支 + 删 `.meta/<name>.json`）、`kept`（仅释放锁并保留目录与分支）、`branch_kept`（删目录与元数据，保留分支；当目录处于 `detached HEAD` 无关联分支时拒绝 `branch_kept`，避免独有提交失去唯一引用）。
 - **删除目标以实际检出为准**：`removed` 的分支删除目标是删目录前经 Git 核验的**实际检出分支**（与确认卡展示一致），`detached HEAD` 时跳过分支删除，绝不用元数据或进入时记录的分支名。
-- **分支删除是带前置条件的原子操作**：删分支统一走 `git update-ref -d refs/heads/<branch> <已确认 HEAD>`（CAS 语义），当且仅当分支仍指向确认时的提交才删除。EiCode 的目录锁约束不了其他 Git 进程，因此核验后、删分支前分支被推进时一律保留分支并返回 `ErrBranchMoved`（`/wt exit` 按 `branch_kept` 部分结果落盘与提示；`/wt remove` 视为部分成功，提示目录已删、分支已保留）。绝不使用无条件的 `git branch -D`。
+- **分支删除同时强制 SHA 前置条件与 Git 占用保护**：删分支统一走两步法——先 `rev-parse` 核验 `refs/heads/<branch>` 仍指向已确认的提交，紧接着用 `git branch -D` 删除。两个 Git 原语各只有一半保证（`update-ref -d <sha>` 有 SHA 校验但无占用保护，实测会删掉正在 detached bisect 的分支并留下 HEAD 不可解析的坏 Worktree；`branch -D` 有 Worktree/bisect 占用保护但不校验 SHA），Git 未暴露带保护的事务删除接口，因此两步法是唯一可行方案：SHA 由第一步保证，占用保护由 Git 自身在第二步保证。任一步失败一律保留分支并返回 `ErrBranchMoved`（`/wt exit` 按 `branch_kept` 部分结果落盘与提示；`/wt remove` 视为部分成功，提示目录已删、分支已保留）。两步之间仅剩同进程连续 exec 的毫秒级窗口，且 `.meta/<name>.lock` 已排除其他 EiCode 进程。绝不使用无 SHA 校验的 `branch -D`，也绝不使用无占用保护的 `update-ref -d`。
+- **退出/删除目标以确认快照为准**：`/wt exit`、`exit_worktree` 与 `/wt remove` 的确认卡记录经 Git 核验的 `(branch, head)`；执行前在 Manager 锁内重新核验，任一不一致（如 `d` 与 `y` 之间切了分支或落地新提交）返回 `ErrTargetChanged` 且不执行任何删除，由 TUI 重新弹卡展示新旧快照要求再次确认。无卡的自动清理以清理前的即时快照为前置条件。目录已被外部删除但分支残留时，分支提交未经核验，`InspectTarget` 强制弹卡且非 force 删除一律拒绝。
+- **惰性清理的 ahead 检查与删除操作数绑定同一 SHA**：`Prune` 先读 HEAD，再用这个精确 SHA（而非隐式 `HEAD`）计算 ahead；读取后 HEAD 被推进或切到其他分支时跳过本次清理，绝不把未经检查的新提交当作删除依据。
 - **显式删除非活跃 Worktree（`InspectTarget` / `RemoveVerified`，供 `/worktree remove <name>`）**：
   - **跨进程锁前置核验**：`InspectTarget` 通过非阻塞文件锁检测占用；目标当前活跃或被他进程锁定时直接拒绝。
   - **额外强制确认条件**：除工作区有未提交改动、领先提交或 `AheadUnknown` 外，若目录内当前检出并非托管分支 `eicode/<name>`（含用户手动切入的普通本地分支与 `detached HEAD`，即使工作区干净且与基线同提交），一律禁止非强制自动清理并强制进入人工确认。

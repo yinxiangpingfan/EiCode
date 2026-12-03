@@ -3,6 +3,7 @@ package worktree
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -831,6 +832,209 @@ func TestRemoveVerifiedBranchMovedAfterDirRemovalIsKept(t *testing.T) {
 	}
 }
 
+// 分支正被另一个 Worktree 以 detached bisect 占用时，update-ref -d 会直接删掉分支并留下 HEAD 不可解析的坏 Worktree；
+// 删除必须走 git branch -D 以保留 Git 自身的占用保护，并返回 ErrBranchMoved 保留分支。
+func TestDeleteBranchRefusesBranchUsedByDetachedBisect(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	for i := 1; i <= 3; i++ {
+		writeFile(t, repo+fmt.Sprintf("/f%d.txt", i), "x\n", 0o644)
+		runGit(t, repo, "add", fmt.Sprintf("f%d.txt", i))
+		runGit(t, repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", fmt.Sprintf("c%d", i))
+	}
+	mgr, err := NewManager(ctx, repo, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr.Enter(ctx, "bisect-wt", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch := res.Active.Branch
+	// 分支需要一个独有提交，bisect 才能区分 good/bad
+	writeFile(t, res.Active.Path+"/bis.txt", "b\n", 0o644)
+	runGit(t, res.Active.Path, "add", "bis.txt")
+	runGit(t, res.Active.Path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "bis")
+	tip, _ := gitOutput(ctx, repo, "rev-parse", "refs/heads/"+branch)
+	if _, err := mgr.Exit(ctx, CleanupKept, false); err != nil {
+		t.Fatal(err)
+	}
+	// 在托管目录内发起真实 bisect（ detached 占用该分支）
+	t.Logf("bisect start in %s on %s", res.Active.Path, branch)
+	if out, err := gitOutput(ctx, res.Active.Path, "bisect", "start", branch, "main"); err != nil {
+		t.Fatalf("git bisect start: %v\n%s", err, out)
+	}
+
+	err = deleteBranchAtCommit(ctx, repo, branch, strings.TrimSpace(tip))
+	if !errors.Is(err, ErrBranchMoved) {
+		t.Fatalf("分支被 detached bisect 占用时必须拒绝删除，实际: %v", err)
+	}
+	if !branchExists(ctx, repo, branch) {
+		t.Fatal("被 bisect 占用的分支必须保留")
+	}
+	if out, err := gitOutput(ctx, res.Active.Path, "rev-parse", "HEAD"); err != nil || strings.TrimSpace(out) == "" {
+		t.Fatalf("bisect 的 Worktree HEAD 必须仍可解析，实际 err=%v out=%q", err, out)
+	}
+	_, _ = gitOutput(ctx, res.Active.Path, "bisect", "reset")
+}
+
+// ExitVerified：确认卡快照 (branch, head) 与执行时实际不一致（如 d 与 y 之间切了分支或提交）必须返回 ErrTargetChanged 且不执行任何删除。
+func TestManagerExitVerifiedRejectsDriftWithoutDeleting(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	mgr, err := NewManager(ctx, repo, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr.Enter(ctx, "drift-wt", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	managedBranch := res.Active.Branch
+	// 卡片快照：托管分支 + 一个独有提交
+	writeFile(t, res.Active.Path+"/a.txt", "a\n", 0o644)
+	runGit(t, res.Active.Path, "add", "a.txt")
+	runGit(t, res.Active.Path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "a")
+	cardBranch, _ := gitOutput(ctx, res.Active.Path, "symbolic-ref", "--short", "HEAD")
+	cardHead, _ := gitOutput(ctx, res.Active.Path, "rev-parse", "HEAD")
+
+	// 情形 1：d 与 y 之间切到另一分支（同提交）→ 不能删新分支
+	runGit(t, res.Active.Path, "switch", "-c", "other-branch")
+	if _, err := mgr.ExitVerified(ctx, CleanupRemoved, true, strings.TrimSpace(cardBranch), strings.TrimSpace(cardHead)); !errors.Is(err, ErrTargetChanged) {
+		t.Fatalf("切分支后执行必须返回 ErrTargetChanged，实际: %v", err)
+	}
+	if _, statErr := os.Stat(res.Active.Path); statErr != nil {
+		t.Fatalf("拒绝时目录不得删除: %v", statErr)
+	}
+	for _, b := range []string{managedBranch, "other-branch"} {
+		if !branchExists(ctx, repo, b) {
+			t.Fatalf("拒绝时分支 %s 不得删除", b)
+		}
+	}
+	runGit(t, res.Active.Path, "switch", managedBranch)
+
+	// 情形 2：同分支新增提交 → 不能删掉未经确认的提交
+	writeFile(t, res.Active.Path+"/b.txt", "b\n", 0o644)
+	runGit(t, res.Active.Path, "add", "b.txt")
+	runGit(t, res.Active.Path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "b")
+	if _, err := mgr.ExitVerified(ctx, CleanupRemoved, true, strings.TrimSpace(cardBranch), strings.TrimSpace(cardHead)); !errors.Is(err, ErrTargetChanged) {
+		t.Fatalf("同分支新增提交后执行必须返回 ErrTargetChanged，实际: %v", err)
+	}
+	if _, statErr := os.Stat(res.Active.Path); statErr != nil {
+		t.Fatalf("拒绝时目录不得删除: %v", statErr)
+	}
+	if !branchExists(ctx, repo, managedBranch) {
+		t.Fatal("拒绝时分支不得删除")
+	}
+
+	// 快照一致时正常执行
+	curHead, _ := gitOutput(ctx, res.Active.Path, "rev-parse", "HEAD")
+	if _, err := mgr.ExitVerified(ctx, CleanupRemoved, true, managedBranch, strings.TrimSpace(curHead)); err != nil {
+		t.Fatalf("快照一致时 d+y 应成功: %v", err)
+	}
+	if branchExists(ctx, repo, managedBranch) {
+		t.Fatal("快照一致时 d+y 应删除托管分支")
+	}
+}
+
+// 外部 git worktree remove 删除目录但留下 EiCode 元数据：分支上的提交未经核验，
+// InspectTarget 必须强制弹卡（AheadUnknown），非 force 删除必须拒绝，force（确认卡 d+y）才允许。
+func TestRemoveRefusesUnverifiedBranchWhenDirectoryRemovedExternally(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	mgr, err := NewManager(ctx, repo, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr.Enter(ctx, "ext-removed", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch := res.Active.Branch
+	// 分支上留一个未合并的独有提交
+	writeFile(t, res.Active.Path+"/unmerged.txt", "u\n", 0o644)
+	runGit(t, res.Active.Path, "add", "unmerged.txt")
+	runGit(t, res.Active.Path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "unmerged")
+	if _, err := mgr.Exit(ctx, CleanupKept, false); err != nil {
+		t.Fatal(err)
+	}
+	// 外部删除目录（模拟 git worktree remove），EiCode 元数据残留
+	runGit(t, repo, "worktree", "remove", "--force", res.Active.Path)
+
+	info, err := mgr.InspectTarget(ctx, "ext-removed")
+	if err != nil {
+		t.Fatalf("InspectTarget 不应报错: %v", err)
+	}
+	if !info.Status.HasChanges() {
+		t.Fatalf("目录缺失但分支残留时必须强制弹卡（HasChanges=true），实际 %+v", info.Status)
+	}
+	if err := mgr.Remove(ctx, "ext-removed", CleanupRemoved, false); err == nil {
+		t.Fatal("目录缺失但分支残留时非 force 删除必须拒绝")
+	}
+	if !branchExists(ctx, repo, branch) {
+		t.Fatal("拒绝时未核验的分支必须保留")
+	}
+	// 用户在确认卡上 d+y（force）后才允许，且走带保护的删除
+	if err := mgr.RemoveVerified(ctx, "ext-removed", info.Branch, info.Head, CleanupRemoved, true); err != nil {
+		t.Fatalf("显式确认后 force 删除应成功: %v", err)
+	}
+	if branchExists(ctx, repo, branch) {
+		t.Fatal("显式确认后分支应已删除")
+	}
+}
+
+// Prune：ahead 检查与 CAS 操作数必须是同一个精确 SHA；HEAD 在读取之后被推进（新提交落地）时必须跳过，
+// 绝不能把这个未经检查的新提交当作删除依据而删掉其唯一分支。
+func TestPruneUsesExactVerifiedHeadAsCASOperand(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	mgr, err := NewManager(ctx, repo, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr.Enter(ctx, "prune-race", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch := res.Active.Branch
+	if _, err := mgr.Exit(ctx, CleanupKept, false); err != nil {
+		t.Fatal(err)
+	}
+	// 标记超期，满足时间条件
+	meta, _ := readMetadata(repo, "prune-race")
+	meta.LastActiveAt = time.Now().Add(-30 * 24 * time.Hour)
+	if err := writeMetadata(repo, meta); err != nil {
+		t.Fatal(err)
+	}
+
+	// 在 Prune 读取 HEAD 之后、ahead 核验之前，直接在托管目录内提交新内容（模拟另一进程落地提交）。
+	mgr.onPruneAfterHeadRead = func(string) {
+		writeFile(t, res.Active.Path+"/late.txt", "late\n", 0o644)
+		runGit(t, res.Active.Path, "add", "late.txt")
+		runGit(t, res.Active.Path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "late")
+	}
+	rep := mgr.Prune(ctx)
+	mgr.onPruneAfterHeadRead = nil
+	if len(rep.Removed) != 0 {
+		t.Fatalf("HEAD 在检查窗口内被推进时 Prune 不得删除，实际 removed=%v", rep.Removed)
+	}
+	if reason, ok := rep.Skipped["prune-race"]; !ok {
+		t.Fatalf("Prune 应记录跳过原因，实际 %+v", rep.Skipped)
+	} else {
+		t.Logf("skip reason: %s", reason)
+	}
+	if !branchExists(ctx, repo, branch) {
+		t.Fatal("分支被推进后 Prune 绝不能删除其唯一引用")
+	}
+	if _, statErr := os.Stat(res.Active.Path); statErr != nil {
+		t.Fatalf("跳过时目录必须保留: %v", statErr)
+	}
+	out, _ := gitOutput(ctx, repo, "log", "-1", "--format=%s", branch)
+	if strings.TrimSpace(out) != "late" {
+		t.Fatalf("分支应指向窗口内落地的新提交，实际: %q", out)
+	}
+}
+
 // Worktree 内切到自建分支 user-topic（与托管分支同提交、工作区干净）后，
 // InspectActive 必须判定需人工确认，非 force 的 CleanupRemoved 必须拒绝，且绝不删除 user-topic；
 // force 删除（用户两次确认）只删目录、不得连带删除托管分支。
@@ -1390,6 +1594,3 @@ func TestRestoreRevalidatesAlreadyActiveWorktree(t *testing.T) {
 		t.Fatalf("recordedPath 校验失败后必须释放活跃锁，got %+v", mgr.Active())
 	}
 }
-
-
-

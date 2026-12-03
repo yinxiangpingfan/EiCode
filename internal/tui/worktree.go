@@ -19,6 +19,7 @@ var ErrWorktreeTargetChanged = errors.New("Worktree 目标已变化，请重新�
 type WorktreeActive struct {
 	Name           string
 	Branch         string
+	Head           string // 经 Git 核验的当前 HEAD 提交 ID（detached HEAD 时仍为实际提交）
 	Path           string
 	MainRepo       string
 	OriginalBranch string
@@ -69,6 +70,7 @@ type WorktreePromptRequest struct {
 	TurnID uint64
 	Name   string
 	Branch string
+	Head   string
 	Path   string
 	Status WorktreeStatus
 	Reply  chan<- WorktreeExitAction
@@ -90,7 +92,9 @@ type WorktreeController interface {
 	Enter(name string) (notice string, status string, err error)
 	InspectActive() (WorktreeActive, WorktreeStatus, error)
 	Inspect(name string) (WorktreeTarget, error)
-	Exit(action WorktreeExitAction) (notice string, status string, err error)
+	// ExitVerified 以确认卡（或自动清理前的即时快照）记录的 branch/head 为前置条件退出当前 Worktree：
+	// 执行前重新核验，分支或 HEAD 与快照不一致时返回 ErrWorktreeTargetChanged 且不执行任何删除。
+	ExitVerified(action WorktreeExitAction, expectedBranch, expectedHead string) (notice string, status string, err error)
 	Remove(name, expectedBranch, expectedHead string, action WorktreeExitAction) (notice string, status string, err error)
 	Prune() (notice string, status string, err error)
 	OnTurnDone()
@@ -189,7 +193,7 @@ func (c *ChatApp) worktreeTurnSnapshot() (runDone <-chan struct{}, turnID uint64
 // PromptWorktreeExit 供后台工具 goroutine 请求 TUI 主循环弹出退出保护确认卡并阻塞等待结果。
 // 调用方 ctx 必须携带由 beginWorktreeTurn 在工具派发前绑定的发起回合标识；
 // 若 TUI 未运行、缺少回合标识、发起回合已过期/结束或 ctx 已取消，立即返回 WorktreeActionCancel，绝不跨轮绑定、弹出或永久阻塞。
-func (c *ChatApp) PromptWorktreeExit(ctx context.Context, name, branch, path string, st WorktreeStatus) WorktreeExitAction {
+func (c *ChatApp) PromptWorktreeExit(ctx context.Context, name, branch, head, path string, st WorktreeStatus) WorktreeExitAction {
 	if c.wtPrompts == nil || ctx == nil || ctx.Err() != nil {
 		return WorktreeActionCancel
 	}
@@ -213,6 +217,7 @@ func (c *ChatApp) PromptWorktreeExit(ctx context.Context, name, branch, path str
 		TurnID: tok.id,
 		Name:   name,
 		Branch: branch,
+		Head:   head,
 		Path:   path,
 		Status: st,
 		Reply:  reply,
@@ -256,6 +261,7 @@ func (c *ChatApp) openToolWorktreePrompt(req WorktreePromptRequest) {
 		kind:   "tool_exit",
 		name:   req.Name,
 		branch: req.Branch,
+		head:   req.Head,
 		path:   req.Path,
 		status: req.Status,
 		ctx:    req.Ctx,
@@ -263,6 +269,34 @@ func (c *ChatApp) openToolWorktreePrompt(req WorktreePromptRequest) {
 	}
 	c.notice(formatWorktreeConfirmCard("退出 Worktree（工具请求）", req.Name, req.Branch, req.Path, req.Status))
 	c.setStatus(worktreeConfirmStatus("tool_exit", req.Branch))
+	c.redraw()
+}
+
+// openExitConfirmWithSnapshot 以当前核验的 branch/head 快照（重）打开 exit 或 tool_exit 确认卡，
+// 用于目标漂移后要求用户重新确认；title 传入警告前缀时替换默认标题。
+func (c *ChatApp) openExitConfirmWithSnapshot(name, branch, head, path string, st WorktreeStatus, kind, warn string, origin *worktreeConfirm) {
+	title := "退出 Worktree 保护确认"
+	if kind == "tool_exit" {
+		title = "退出 Worktree（工具请求）"
+	}
+	if warn != "" {
+		title = warn + " " + title
+	}
+	c.pendingWT = &worktreeConfirm{
+		kind:   kind,
+		name:   name,
+		branch: branch,
+		head:   head,
+		path:   path,
+		status: st,
+	}
+	if origin != nil {
+		// 工具确认卡重开时必须继承原请求的 ctx/reply，否则等待应答的工具 goroutine 会永久阻塞。
+		c.pendingWT.ctx = origin.ctx
+		c.pendingWT.reply = origin.reply
+	}
+	c.notice(formatWorktreeConfirmCard(title, name, branch, path, st))
+	c.setStatus(worktreeConfirmStatus(kind, branch))
 	c.redraw()
 }
 
@@ -470,7 +504,8 @@ func (c *ChatApp) worktreeExitCommand() {
 		return
 	}
 	if !st.HasChanges() {
-		notice, status, err := c.wt.Exit(WorktreeActionRemoveClean)
+		// 自动清理也以本次 InspectActive 的即时快照为前置条件，防止检查后、执行前被外部推进。
+		notice, status, err := c.wt.ExitVerified(WorktreeActionRemoveClean, act.Branch, act.Head)
 		if err != nil {
 			c.setStatus("退出 Worktree 失败: " + err.Error())
 			return
@@ -486,6 +521,7 @@ func (c *ChatApp) worktreeExitCommand() {
 		kind:   "exit",
 		name:   act.Name,
 		branch: act.Branch,
+		head:   act.Head,
 		path:   act.Path,
 		status: st,
 	}
@@ -703,7 +739,28 @@ func (c *ChatApp) executeWorktreeAction(p *worktreeConfirm, action WorktreeExitA
 			}
 		}
 	} else {
-		notice, status, err = c.wt.Exit(action)
+		// /wt exit 与工具退出：执行前重新核验活跃 Worktree 的实际分支与 HEAD，
+		// 与确认卡快照不一致（如 d 与 y 之间切了分支）时中止并要求重新确认，绝不删除卡片所示之外的分支。
+		if p.head != "" || p.branch != "" {
+			cur, _, ierr := c.wt.InspectActive()
+			if ierr != nil {
+				c.setStatus("操作失败: " + ierr.Error())
+				return
+			}
+			if cur.Branch != p.branch || cur.Head != p.head {
+				c.openExitConfirmWithSnapshot(cur.Name, cur.Branch, cur.Head, cur.Path, p.status, p.kind,
+					fmt.Sprintf("警告: Worktree %s 目标已变化（原 %s → 现 %s），操作已中止，请重新确认:", p.name, formatTargetSnapshot(p.branch, p.head), formatTargetSnapshot(cur.Branch, cur.Head)), p)
+				return
+			}
+		}
+		notice, status, err = c.wt.ExitVerified(action, p.branch, p.head)
+		if err != nil && errors.Is(err, ErrWorktreeTargetChanged) {
+			if nt, _, rerr := c.wt.InspectActive(); rerr == nil {
+				c.openExitConfirmWithSnapshot(nt.Name, nt.Branch, nt.Head, nt.Path, p.status, p.kind,
+					fmt.Sprintf("警告: Worktree %s 目标在执行瞬间发生变化（原 %s → 现 %s），操作已中止，请重新确认:", p.name, formatTargetSnapshot(p.branch, p.head), formatTargetSnapshot(nt.Branch, nt.Head)), p)
+				return
+			}
+		}
 	}
 	if err != nil {
 		c.setStatus("操作失败: " + err.Error())

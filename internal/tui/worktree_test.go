@@ -14,14 +14,18 @@ import (
 )
 
 type fakeWorktreeController struct {
-	active        *WorktreeActive
-	mainRepo      string
-	items         []WorktreeItem
-	activeStatus  WorktreeStatus
+	active             *WorktreeActive
+	mainRepo           string
+	items              []WorktreeItem
+	activeStatus       WorktreeStatus
 	inspectByName      map[string]WorktreeTarget
 	inspectErrByName   map[string]error
 	enterCalls         []string
 	exitCalls          []WorktreeExitAction
+	exitExpected       []string
+	exitExpectedHead   []string
+	exitVerifiedErr    error
+	exitVerifiedHook   func() // 返回前回调，用于在"执行瞬间"推进真实目标以模拟漂移
 	removeCalls        []string
 	removeExpected     []string
 	removeExpectedHead []string
@@ -78,8 +82,19 @@ func (f *fakeWorktreeController) Inspect(name string) (WorktreeTarget, error) {
 	return info, nil
 }
 
-func (f *fakeWorktreeController) Exit(action WorktreeExitAction) (string, string, error) {
+// ExitVerified 记录快照并支持按需注入 ErrWorktreeTargetChanged，模拟执行瞬间目标漂移。
+func (f *fakeWorktreeController) ExitVerified(action WorktreeExitAction, expectedBranch, expectedHead string) (string, string, error) {
 	f.exitCalls = append(f.exitCalls, action)
+	f.exitExpected = append(f.exitExpected, expectedBranch)
+	f.exitExpectedHead = append(f.exitExpectedHead, expectedHead)
+	if hook := f.exitVerifiedHook; hook != nil {
+		hook()
+	}
+	if err := f.exitVerifiedErr; err != nil {
+		err := err
+		f.exitVerifiedErr = nil
+		return "", "", err
+	}
 	if f.exitErr != nil {
 		return "", "", f.exitErr
 	}
@@ -455,6 +470,75 @@ func TestWorktreeRemoveLockedRejectsBeforeConfirmAndReverifiesTarget(t *testing.
 	}
 }
 
+// /wt exit 确认卡：d 与 y 之间目标漂移（切分支 / 同分支推进 / 执行瞬间漂移）必须中止并重开确认卡，
+// 且 ExitVerified 必须携带卡片快照 (branch, head)，绝不删除卡片所示之外的分支。
+func TestWorktreeExitConfirmDriftRequiresReconfirmation(t *testing.T) {
+	c, _ := newTrustTestApp(t, true, false)
+	wt := &fakeWorktreeController{
+		mainRepo:     "/repo",
+		activeStatus: WorktreeStatus{Ahead: 1},
+		active: &WorktreeActive{
+			Name:   "exit-drift",
+			Branch: "eicode/exit-drift",
+			Head:   "1111111aaaaaaa",
+			Path:   "/repo/.eicode/worktrees/exit-drift",
+		},
+	}
+	c.SetWorktree(wt)
+	c.worktreeExitCommand()
+	if c.pendingWT == nil || c.pendingWT.head != "1111111aaaaaaa" {
+		t.Fatalf("exit 确认卡应记录快照 head，实际: %+v", c.pendingWT)
+	}
+
+	// 1. d 与 y 之间切到 other-branch：执行前核验必须中止并重开展示新分支的确认卡
+	wt.active.Branch = "other-branch"
+	c.handleWorktreeKey('d', false)
+	c.handleWorktreeKey('y', false)
+	if len(wt.exitCalls) != 0 {
+		t.Fatalf("切分支后不得执行 ExitVerified: %v", wt.exitCalls)
+	}
+	if c.pendingWT == nil || c.pendingWT.branch != "other-branch" {
+		t.Fatalf("应重开展示 other-branch 的确认卡，实际: %+v", c.pendingWT)
+	}
+
+	// 2. 同分支新增提交（Head 推进）：同样中止并重开
+	wt.active.Head = "2222222bbbbbbb"
+	c.handleWorktreeKey('d', false)
+	c.handleWorktreeKey('y', false)
+	if len(wt.exitCalls) != 0 {
+		t.Fatalf("同分支 HEAD 推进后不得执行 ExitVerified: %v", wt.exitCalls)
+	}
+	if c.pendingWT == nil || c.pendingWT.head != "2222222bbbbbbb" {
+		t.Fatalf("应重开携带新 HEAD 的确认卡，实际: %+v", c.pendingWT)
+	}
+	if n := len(c.chat.entries); n == 0 || !strings.Contains(c.chat.entries[n-1].Notice, "1111111") || !strings.Contains(c.chat.entries[n-1].Notice, "2222222") {
+		t.Fatalf("重弹确认卡应展示旧/新快照变化提示: %q", c.chat.entries[len(c.chat.entries)-1].Notice)
+	}
+
+	// 3. pre-inspect 通过（快照一致）但执行瞬间漂移（ExitVerified 返回 ErrWorktreeTargetChanged）：仍应重开而非报错。
+	//    模拟方式：pre-inspect 时快照仍一致；ExitVerified 返回漂移错误的同时真实目标已推进到 3333333。
+	wt.exitVerifiedErr = ErrWorktreeTargetChanged
+	wt.exitVerifiedHook = func() { wt.active.Head = "3333333ccccccc" }
+	c.handleWorktreeKey('d', false)
+	c.handleWorktreeKey('y', false)
+	if len(wt.exitCalls) != 1 || wt.exitExpected[0] != "other-branch" || wt.exitExpectedHead[0] != "2222222bbbbbbb" {
+		t.Fatalf("应以卡片快照调用 ExitVerified: calls=%v expected=%v heads=%v", wt.exitCalls, wt.exitExpected, wt.exitExpectedHead)
+	}
+	if c.pendingWT == nil || c.pendingWT.head != "3333333ccccccc" {
+		t.Fatalf("执行瞬间漂移应重开展示新 HEAD 的确认卡，实际: %+v", c.pendingWT)
+	}
+
+	// 4. 目标稳定后二次确认才真正执行
+	c.handleWorktreeKey('d', false)
+	c.handleWorktreeKey('y', false)
+	if c.pendingWT != nil {
+		t.Fatalf("目标稳定后应关闭确认卡: %+v", c.pendingWT)
+	}
+	if len(wt.exitCalls) != 2 || wt.exitExpected[1] != "other-branch" || wt.exitExpectedHead[1] != "3333333ccccccc" {
+		t.Fatalf("最终执行应以最新快照调用 ExitVerified: calls=%v expected=%v heads=%v", wt.exitCalls, wt.exitExpected, wt.exitExpectedHead)
+	}
+}
+
 func TestWorktreeDetachedHeadDisablesBranchKept(t *testing.T) {
 	t.Run("remove on clean detached HEAD disables b and guides branch creation or d+y", func(t *testing.T) {
 		c, _ := newTrustTestApp(t, true, false)
@@ -544,7 +628,7 @@ func TestWorktreeDetachedHeadDisablesBranchKept(t *testing.T) {
 
 		resCh := make(chan WorktreeExitAction, 1)
 		go func() {
-			resCh <- c.PromptWorktreeExit(turnCtx, "detached-tool", "", "/repo/.eicode/worktrees/detached-tool", WorktreeStatus{Ahead: 1})
+			resCh <- c.PromptWorktreeExit(turnCtx, "detached-tool", "", "", "/repo/.eicode/worktrees/detached-tool", WorktreeStatus{Ahead: 1})
 		}()
 
 		req := <-c.wtPrompts
@@ -566,7 +650,7 @@ func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 		// 异步 + 短超时：若运行期校验回归让请求入队，同步调用会卡到整包超时。
 		done := make(chan WorktreeExitAction, 1)
 		go func() {
-			done <- c.PromptWorktreeExit(context.Background(), "feat-tool", "eicode/feat-tool", "/repo/.eicode/worktrees/feat-tool", WorktreeStatus{Dirty: true})
+			done <- c.PromptWorktreeExit(context.Background(), "feat-tool", "eicode/feat-tool", "", "/repo/.eicode/worktrees/feat-tool", WorktreeStatus{Dirty: true})
 		}()
 		select {
 		case act := <-done:
@@ -589,7 +673,7 @@ func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 
 		done := make(chan WorktreeExitAction, 1)
 		go func() {
-			done <- c.PromptWorktreeExit(turnCtx, "feat-tool", "eicode/feat-tool", "/repo/.eicode/worktrees/feat-tool", WorktreeStatus{Dirty: true, ModifiedFiles: 1})
+			done <- c.PromptWorktreeExit(turnCtx, "feat-tool", "eicode/feat-tool", "", "/repo/.eicode/worktrees/feat-tool", WorktreeStatus{Dirty: true, ModifiedFiles: 1})
 		}()
 
 		select {
@@ -685,7 +769,7 @@ func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 			queuedBefore := len(c.wtPrompts)
 			done := make(chan WorktreeExitAction, 1)
 			go func() {
-				done <- c.PromptWorktreeExit(callCtx, name, "eicode/"+name, "/repo/.eicode/worktrees/"+name, WorktreeStatus{Dirty: true})
+				done <- c.PromptWorktreeExit(callCtx, name, "eicode/"+name, "", "/repo/.eicode/worktrees/"+name, WorktreeStatus{Dirty: true})
 			}()
 			select {
 			case act := <-done:
@@ -739,7 +823,7 @@ func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 
 		enqueueDone := make(chan WorktreeExitAction, 1)
 		go func() {
-			enqueueDone <- c.PromptWorktreeExit(enqueueTurnCtx, "block-enqueue", "eicode/block-enqueue", "/repo/.eicode/worktrees/block-enqueue", WorktreeStatus{Dirty: true})
+			enqueueDone <- c.PromptWorktreeExit(enqueueTurnCtx, "block-enqueue", "eicode/block-enqueue", "", "/repo/.eicode/worktrees/block-enqueue", WorktreeStatus{Dirty: true})
 		}()
 		select {
 		case <-enteredEnqueue:
@@ -773,7 +857,7 @@ func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 
 		waitDone := make(chan WorktreeExitAction, 1)
 		go func() {
-			waitDone <- c.PromptWorktreeExit(waitTurnCtx, "block-reply", "eicode/block-reply", "/repo/.eicode/worktrees/block-reply", WorktreeStatus{Dirty: true})
+			waitDone <- c.PromptWorktreeExit(waitTurnCtx, "block-reply", "eicode/block-reply", "", "/repo/.eicode/worktrees/block-reply", WorktreeStatus{Dirty: true})
 		}()
 		select {
 		case <-enteredWaitReply:
@@ -1046,5 +1130,3 @@ func TestWorktreeNewSessionCallsOnNewSession(t *testing.T) {
 		t.Fatal("newSession 应关闭残留的 Worktree 退出确认卡")
 	}
 }
-
-

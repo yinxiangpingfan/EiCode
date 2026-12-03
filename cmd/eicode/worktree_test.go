@@ -236,7 +236,7 @@ func TestWorktreeCoordRuntimeSwitch(t *testing.T) {
 	}
 
 	// 强制退出回主仓库，所有运行时组件与信任、AGENTS.md、hooks.yaml 必须完整恢复
-	if _, _, err := coord.Exit(tui.WorktreeActionForceRemove); err != nil {
+	if _, _, err := coord.ExitVerified(tui.WorktreeActionForceRemove, "", ""); err != nil {
 		t.Fatalf("Exit 失败: %v", err)
 	}
 	if coord.Active() != nil {
@@ -328,7 +328,7 @@ func TestWorktreeLLMTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	prompted := 0
-	coord.SetPromptExit(func(_ context.Context, name, branch, path string, st tui.WorktreeStatus) tui.WorktreeExitAction {
+	coord.SetPromptExit(func(_ context.Context, name, branch, head, path string, st tui.WorktreeStatus) tui.WorktreeExitAction {
 		prompted++
 		if name != "tool-wt" || !st.Dirty {
 			t.Errorf("promptExit 参数异常: name=%s st=%+v", name, st)
@@ -833,7 +833,7 @@ func TestWorktreeCoordInspectLockedAndVerifiedRemove(t *testing.T) {
 	}
 
 	// coord1 保留退出后，在目录里切换到 custom-branch 并提交
-	if _, _, err := coord1.Exit(tui.WorktreeActionKeep); err != nil {
+	if _, _, err := coord1.ExitVerified(tui.WorktreeActionKeep, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	runGit := func(dir string, args ...string) {
@@ -989,7 +989,7 @@ func TestRollbackEnteredPreservesReusedBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 	branch := coord.Active().Branch
-	if _, _, err := coord.Exit(tui.WorktreeActionBranchKept); err != nil {
+	if _, _, err := coord.ExitVerified(tui.WorktreeActionBranchKept, "", ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1183,7 +1183,7 @@ func TestOnNewSessionSerializesWithInFlightExitAndClearsNotices(t *testing.T) {
 		defer coord.opMu.Unlock()
 		close(locked)
 		time.Sleep(60 * time.Millisecond)
-		_, err := coord.exitInternalLocked(ctx, sess, tui.WorktreeActionRemoveClean, true)
+		_, err := coord.exitInternalLocked(ctx, sess, tui.WorktreeActionRemoveClean, true, "", "")
 		exitDone <- err
 	}()
 	<-locked
@@ -1284,7 +1284,7 @@ func TestOnSessionSwitchClearsStaleExitNoticeFromInFlightExit(t *testing.T) {
 		defer coord.opMu.Unlock()
 		close(locked)
 		time.Sleep(60 * time.Millisecond)
-		_, err := coord.exitInternalLocked(ctx, sess1, tui.WorktreeActionRemoveClean, true)
+		_, err := coord.exitInternalLocked(ctx, sess1, tui.WorktreeActionRemoveClean, true, "", "")
 		exitDone <- err
 	}()
 	<-locked

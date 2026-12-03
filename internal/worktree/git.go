@@ -272,6 +272,23 @@ func resolveBranchCommit(ctx context.Context, mainRoot, branch string) (string, 
 	return strings.TrimSpace(out), nil
 }
 
+// commitsBetween 返回 baseCommit..tip 之间的提交数；任一参数为空或 Git 失败时返回 error。
+// 与 InspectStatus 的区别是它以显式 tip（而非隐式 HEAD）计算，供需要把检查结果与后续 CAS 操作数绑定的场景使用。
+func commitsBetween(ctx context.Context, dir, baseCommit, tip string) (int, error) {
+	if strings.TrimSpace(baseCommit) == "" || strings.TrimSpace(tip) == "" {
+		return 0, fmt.Errorf("base 或 tip 为空")
+	}
+	out, err := gitOutput(ctx, dir, "rev-list", "--count", baseCommit+".."+tip)
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("rev-list 计数无效: %q", out)
+	}
+	return n, nil
+}
+
 func mergeBase(ctx context.Context, mainRoot, commitA, commitB string) string {
 	if strings.TrimSpace(commitA) == "" || strings.TrimSpace(commitB) == "" {
 		return ""

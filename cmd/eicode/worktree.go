@@ -187,7 +187,7 @@ type worktreeCoord struct {
 	session  *store.Session
 	epoch    uint64
 
-	promptExit func(ctx context.Context, name, branch, path string, st tui.WorktreeStatus) tui.WorktreeExitAction
+	promptExit func(ctx context.Context, name, branch, head, path string, st tui.WorktreeStatus) tui.WorktreeExitAction
 }
 
 func newWorktreeCoord(
@@ -215,7 +215,7 @@ func newWorktreeCoord(
 	}
 }
 
-func (w *worktreeCoord) SetPromptExit(fn func(ctx context.Context, name, branch, path string, st tui.WorktreeStatus) tui.WorktreeExitAction) {
+func (w *worktreeCoord) SetPromptExit(fn func(ctx context.Context, name, branch, head, path string, st tui.WorktreeStatus) tui.WorktreeExitAction) {
 	w.mu.Lock()
 	w.promptExit = fn
 	w.mu.Unlock()
@@ -431,9 +431,11 @@ func (w *worktreeCoord) inspectActiveCtx(ctx context.Context) (tui.WorktreeActiv
 		return tui.WorktreeActive{}, tui.WorktreeStatus{}, err
 	}
 	branch := worktree.CurrentBranch(ctx, act.Path)
+	head, _ := worktree.HeadCommit(ctx, act.Path) // detached HEAD 时 Branch 为空，但仍以实际 HEAD 为快照
 	return tui.WorktreeActive{
 		Name:           act.Name,
 		Branch:         branch,
+		Head:           head,
 		Path:           act.Path,
 		MainRepo:       w.mgr.MainRoot(),
 		OriginalBranch: act.OriginalBranch,
@@ -463,11 +465,13 @@ func (w *worktreeCoord) Inspect(name string) (tui.WorktreeTarget, error) {
 }
 
 // Exit 退出当前活跃 Worktree 并按已确认动作清理（实现 tui.WorktreeController）。
-func (w *worktreeCoord) Exit(action tui.WorktreeExitAction) (string, string, error) {
+// ExitVerified 以确认卡快照为前置条件退出当前活跃 Worktree（实现 tui.WorktreeController）：
+// 快照非空时在 Manager 锁内重新核验实际分支与 HEAD，不一致返回 tui.ErrWorktreeTargetChanged 且不执行任何删除。
+func (w *worktreeCoord) ExitVerified(action tui.WorktreeExitAction, expectedBranch, expectedHead string) (string, string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	originSession, originEpoch := w.snapshotOrigin()
-	res, err := w.exitForSession(ctx, originSession, originEpoch, action, true)
+	res, err := w.exitForSession(ctx, originSession, originEpoch, action, true, expectedBranch, expectedHead)
 	if err != nil {
 		if res != nil {
 			return "", "", fmt.Errorf("已删除 Worktree %s 目录并回到主仓库，但分支 %s 删除失败已保留: %w", res.Name, res.Branch, err)
@@ -482,7 +486,7 @@ func (w *worktreeCoord) Exit(action tui.WorktreeExitAction) (string, string, err
 	return notice, status, nil
 }
 
-func (w *worktreeCoord) exitForSession(ctx context.Context, originSession *store.Session, originEpoch uint64, action tui.WorktreeExitAction, enqueueNotice bool) (*worktree.ExitResult, error) {
+func (w *worktreeCoord) exitForSession(ctx context.Context, originSession *store.Session, originEpoch uint64, action tui.WorktreeExitAction, enqueueNotice bool, expectedBranch, expectedHead string) (*worktree.ExitResult, error) {
 	if w.mgr == nil {
 		return nil, worktree.ErrNotGitRepo
 	}
@@ -497,10 +501,10 @@ func (w *worktreeCoord) exitForSession(ctx context.Context, originSession *store
 	if w.originInvalid(originSession, originEpoch) {
 		return nil, errors.New("Worktree 退出已因会话切换或退出而中止")
 	}
-	return w.exitInternalLocked(ctx, originSession, action, enqueueNotice)
+	return w.exitInternalLocked(ctx, originSession, action, enqueueNotice, expectedBranch, expectedHead)
 }
 
-func (w *worktreeCoord) exitInternalLocked(ctx context.Context, targetSession *store.Session, action tui.WorktreeExitAction, enqueueNotice bool) (*worktree.ExitResult, error) {
+func (w *worktreeCoord) exitInternalLocked(ctx context.Context, targetSession *store.Session, action tui.WorktreeExitAction, enqueueNotice bool, expectedBranch, expectedHead string) (*worktree.ExitResult, error) {
 	if w.mgr == nil {
 		return nil, worktree.ErrNotGitRepo
 	}
@@ -511,7 +515,16 @@ func (w *worktreeCoord) exitInternalLocked(ctx context.Context, targetSession *s
 	if err != nil {
 		return nil, err
 	}
-	res, err := w.mgr.Exit(ctx, mode, force)
+	var res *worktree.ExitResult
+	if expectedBranch != "" || expectedHead != "" {
+		// 带确认卡快照：在 Manager 锁内校验实际检出分支与 HEAD 未变，变化则拒绝且不执行任何删除。
+		res, err = w.mgr.ExitVerified(ctx, mode, force, expectedBranch, expectedHead)
+		if err != nil && errors.Is(err, worktree.ErrTargetChanged) {
+			return nil, fmt.Errorf("%w: %v", tui.ErrWorktreeTargetChanged, err)
+		}
+	} else {
+		res, err = w.mgr.Exit(ctx, mode, force)
+	}
 	if res != nil {
 		// 即使 deleteBranch 失败返回了部分 ExitResult（目录已删、分支保留），也必须同步切回主仓库、落盘 exit(branch_kept) 并通知模型。
 		w.applyWorkspace(res.RestoredCwd)
@@ -753,7 +766,7 @@ func (w *worktreeCoord) Shutdown(ctx context.Context) string {
 	defer cancel()
 	st, err := w.mgr.InspectActive(cctx)
 	if err == nil && !st.HasChanges() {
-		res, exitErr := w.exitInternalLocked(cctx, s, tui.WorktreeActionRemoveClean, false)
+		res, exitErr := w.exitInternalLocked(cctx, s, tui.WorktreeActionRemoveClean, false, "", "")
 		if exitErr == nil {
 			return ""
 		}
@@ -919,7 +932,7 @@ func (w *worktreeCoord) registerWorktreeTools(reg *tool.Registry) error {
 				reqAction = "remove"
 			}
 			if reqAction == "keep" {
-				res, err := w.exitForSession(ctx, originSession, originEpoch, tui.WorktreeActionKeep, true)
+				res, err := w.exitForSession(ctx, originSession, originEpoch, tui.WorktreeActionKeep, true, "", "")
 				if err != nil {
 					return tool.Output{}, err
 				}
@@ -931,7 +944,7 @@ func (w *worktreeCoord) registerWorktreeTools(reg *tool.Registry) error {
 				return tool.Output{}, err
 			}
 			if !st.HasChanges() {
-				res, err := w.exitForSession(ctx, originSession, originEpoch, tui.WorktreeActionRemoveClean, true)
+				res, err := w.exitForSession(ctx, originSession, originEpoch, tui.WorktreeActionRemoveClean, true, act.Branch, act.Head)
 				if err == nil {
 					return tool.Output{Content: formatExitToolOutput(res)}, nil
 				}
@@ -951,13 +964,13 @@ func (w *worktreeCoord) registerWorktreeTools(reg *tool.Registry) error {
 			if prompter == nil {
 				return tool.Output{}, fmt.Errorf("Worktree %s 存在未提交改动或新提交，且当前无交互确认通道，拒绝自动删除；请使用 action=\"keep\" 保留或由用户手动处理", act.Name)
 			}
-			chosen := prompter(ctx, act.Name, act.Branch, act.Path, st)
+			chosen := prompter(ctx, act.Name, act.Branch, act.Head, act.Path, st)
 			if chosen == tui.WorktreeActionCancel {
 				return tool.Output{
 					Content: fmt.Sprintf("User canceled exiting worktree %q (branch %s). Remaining in %s.", act.Name, displayBranch(act.Branch), act.Path),
 				}, nil
 			}
-			res, err := w.exitForSession(ctx, originSession, originEpoch, chosen, true)
+			res, err := w.exitForSession(ctx, originSession, originEpoch, chosen, true, act.Branch, act.Head)
 			if err != nil {
 				if res != nil {
 					return tool.Output{}, fmt.Errorf("Worktree %s 目录已删除并回到主仓库，但分支 %s 删除失败已保留: %w", res.Name, displayBranch(res.Branch), err)
