@@ -794,7 +794,7 @@ func TestWorktreeCoordInspectLockedAndVerifiedRemove(t *testing.T) {
 	}
 
 	// coord1 占用中：coord2.Inspect 必须在弹确认卡前直接拒绝
-	if _, _, _, err := coord2.Inspect("shared-wt"); err == nil || !strings.Contains(err.Error(), "正被其他进程占用") {
+	if _, err := coord2.Inspect("shared-wt"); err == nil || !strings.Contains(err.Error(), "正被其他进程占用") {
 		t.Fatalf("Inspect on locked worktree = %v, want cross-process lock error", err)
 	}
 
@@ -819,28 +819,48 @@ func TestWorktreeCoordInspectLockedAndVerifiedRemove(t *testing.T) {
 	runGit(wtPath, "add", "wip.txt")
 	runGit(wtPath, "commit", "-m", "work on custom-branch")
 
-	branch, _, st, err := coord2.Inspect("shared-wt")
+	target, err := coord2.Inspect("shared-wt")
 	if err != nil {
 		t.Fatalf("Inspect after release error: %v", err)
 	}
-	if branch != "custom-branch" {
-		t.Fatalf("coord2.Inspect branch = %q, want custom-branch", branch)
+	if target.Branch != "custom-branch" || target.Head == "" {
+		t.Fatalf("coord2.Inspect target = %+v, want Branch=custom-branch with non-empty Head", target)
 	}
-	if !st.HasChanges() {
-		t.Fatalf("expected HasChanges=true, got %+v", st)
+	if !target.Status.HasChanges() {
+		t.Fatalf("expected HasChanges=true, got %+v", target.Status)
 	}
 
 	// 用旧分支名调用 Remove 必须返回 tui.ErrWorktreeTargetChanged，不删除目录与分支
-	if _, _, err := coord2.Remove("shared-wt", "eicode/shared-wt", tui.WorktreeActionForceRemove); !errors.Is(err, tui.ErrWorktreeTargetChanged) {
+	if _, _, err := coord2.Remove("shared-wt", "eicode/shared-wt", target.Head, tui.WorktreeActionForceRemove); !errors.Is(err, tui.ErrWorktreeTargetChanged) {
 		t.Fatalf("Remove with stale expectedBranch = %v, want ErrWorktreeTargetChanged", err)
 	}
 	if _, err := os.Stat(wtPath); err != nil {
 		t.Fatalf("target mismatch must keep directory: %v", err)
 	}
 
-	// 使用经核验的 custom-branch 执行 Remove 成功
-	if _, _, err := coord2.Remove("shared-wt", "custom-branch", tui.WorktreeActionForceRemove); err != nil {
-		t.Fatalf("Remove with verified branch error: %v", err)
+	// 同一分支新增第 2 个提交后，用旧 HEAD 调用 Remove 必须返回 tui.ErrWorktreeTargetChanged 并保留新提交
+	if err := os.WriteFile(filepath.Join(wtPath, "wip2.txt"), []byte("wip2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(wtPath, "add", "wip2.txt")
+	runGit(wtPath, "commit", "-m", "second work on custom-branch")
+	if _, _, err := coord2.Remove("shared-wt", target.Branch, target.Head, tui.WorktreeActionForceRemove); !errors.Is(err, tui.ErrWorktreeTargetChanged) {
+		t.Fatalf("Remove with stale Head on same branch = %v, want ErrWorktreeTargetChanged", err)
+	}
+	if _, err := os.Stat(wtPath); err != nil {
+		t.Fatalf("same-branch new-commit mismatch must keep directory: %v", err)
+	}
+
+	// 重新核验获取最新 HEAD 后执行 Remove 成功
+	target2, err := coord2.Inspect("shared-wt")
+	if err != nil {
+		t.Fatalf("Inspect after second commit error: %v", err)
+	}
+	if target2.Branch != "custom-branch" || target2.Head == "" || target2.Head == target.Head {
+		t.Fatalf("target2 = %+v, want custom-branch with new Head != %q", target2, target.Head)
+	}
+	if _, _, err := coord2.Remove("shared-wt", target2.Branch, target2.Head, tui.WorktreeActionForceRemove); err != nil {
+		t.Fatalf("Remove with verified branch+head error: %v", err)
 	}
 	if _, err := os.Stat(wtPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("verified Remove should delete directory: %v", err)

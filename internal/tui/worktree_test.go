@@ -18,24 +18,21 @@ type fakeWorktreeController struct {
 	mainRepo      string
 	items         []WorktreeItem
 	activeStatus  WorktreeStatus
-	inspectByName map[string]struct {
-		branch string
-		path   string
-		st     WorktreeStatus
-	}
-	inspectErrByName map[string]error
-	enterCalls       []string
-	exitCalls        []WorktreeExitAction
-	removeCalls      []string
-	removeExpected   []string
-	pruneCalls       int
-	turnDone         int
-	switchCalls      []*store.Session
-	switchNotice     string
-	newSessionCalls  int
-	enterErr         error
-	exitErr          error
-	removeErr        error
+	inspectByName      map[string]WorktreeTarget
+	inspectErrByName   map[string]error
+	enterCalls         []string
+	exitCalls          []WorktreeExitAction
+	removeCalls        []string
+	removeExpected     []string
+	removeExpectedHead []string
+	pruneCalls         int
+	turnDone           int
+	switchCalls        []*store.Session
+	switchNotice       string
+	newSessionCalls    int
+	enterErr           error
+	exitErr            error
+	removeErr          error
 }
 
 func (f *fakeWorktreeController) MainRepo() string        { return f.mainRepo }
@@ -70,15 +67,15 @@ func (f *fakeWorktreeController) InspectActive() (WorktreeActive, WorktreeStatus
 	return *f.active, f.activeStatus, nil
 }
 
-func (f *fakeWorktreeController) Inspect(name string) (string, string, WorktreeStatus, error) {
+func (f *fakeWorktreeController) Inspect(name string) (WorktreeTarget, error) {
 	if err := f.inspectErrByName[name]; err != nil {
-		return "", "", WorktreeStatus{}, err
+		return WorktreeTarget{}, err
 	}
 	info, ok := f.inspectByName[name]
 	if !ok {
-		return "", "", WorktreeStatus{}, errors.New("未找到 Worktree " + name)
+		return WorktreeTarget{}, errors.New("未找到 Worktree " + name)
 	}
-	return info.branch, info.path, info.st, nil
+	return info, nil
 }
 
 func (f *fakeWorktreeController) Exit(action WorktreeExitAction) (string, string, error) {
@@ -90,9 +87,10 @@ func (f *fakeWorktreeController) Exit(action WorktreeExitAction) (string, string
 	return "已退出 Worktree (" + string(action) + ")", "已返回主仓库", nil
 }
 
-func (f *fakeWorktreeController) Remove(name, expectedBranch string, action WorktreeExitAction) (string, string, error) {
+func (f *fakeWorktreeController) Remove(name, expectedBranch, expectedHead string, action WorktreeExitAction) (string, string, error) {
 	f.removeCalls = append(f.removeCalls, name+":"+string(action))
 	f.removeExpected = append(f.removeExpected, expectedBranch)
+	f.removeExpectedHead = append(f.removeExpectedHead, expectedHead)
 	if f.removeErr != nil {
 		err := f.removeErr
 		f.removeErr = nil
@@ -302,20 +300,18 @@ func TestWorktreeRemoveRejectsActiveAndDistinguishesCleanVsForce(t *testing.T) {
 	c, _ := newTrustTestApp(t, true, false)
 	wt := &fakeWorktreeController{
 		mainRepo: "/repo",
-		inspectByName: map[string]struct {
-			branch string
-			path   string
-			st     WorktreeStatus
-		}{
+		inspectByName: map[string]WorktreeTarget{
 			"other-dirty": {
-				branch: "eicode/other-dirty",
-				path:   "/repo/.eicode/worktrees/other-dirty",
-				st:     WorktreeStatus{Dirty: true, ModifiedFiles: 1},
+				Branch: "eicode/other-dirty",
+				Head:   "aaaa1111222233334444",
+				Path:   "/repo/.eicode/worktrees/other-dirty",
+				Status: WorktreeStatus{Dirty: true, ModifiedFiles: 1},
 			},
 			"other-clean": {
-				branch: "eicode/other-clean",
-				path:   "/repo/.eicode/worktrees/other-clean",
-				st:     WorktreeStatus{},
+				Branch: "eicode/other-clean",
+				Head:   "bbbb1111222233334444",
+				Path:   "/repo/.eicode/worktrees/other-clean",
+				Status: WorktreeStatus{},
 			},
 		},
 	}
@@ -333,6 +329,9 @@ func TestWorktreeRemoveRejectsActiveAndDistinguishesCleanVsForce(t *testing.T) {
 	if len(wt.removeCalls) != 1 || wt.removeCalls[0] != "other-clean:remove_clean" {
 		t.Fatalf("removeCalls = %v, want [other-clean:remove_clean]", wt.removeCalls)
 	}
+	if wt.removeExpectedHead[0] != "bbbb1111222233334444" {
+		t.Fatalf("removeExpectedHead[0] = %q, want bbbb1111222233334444", wt.removeExpectedHead[0])
+	}
 
 	// 脏的弹确认卡，按 d 再按 y 执行 force_remove
 	c.worktreeRemoveCommand("other-dirty")
@@ -344,6 +343,9 @@ func TestWorktreeRemoveRejectsActiveAndDistinguishesCleanVsForce(t *testing.T) {
 	if len(wt.removeCalls) != 2 || wt.removeCalls[1] != "other-dirty:force_remove" {
 		t.Fatalf("removeCalls = %v", wt.removeCalls)
 	}
+	if wt.removeExpectedHead[1] != "aaaa1111222233334444" {
+		t.Fatalf("removeExpectedHead[1] = %q, want aaaa1111222233334444", wt.removeExpectedHead[1])
+	}
 }
 
 func TestWorktreeRemoveLockedRejectsBeforeConfirmAndReverifiesTarget(t *testing.T) {
@@ -353,15 +355,12 @@ func TestWorktreeRemoveLockedRejectsBeforeConfirmAndReverifiesTarget(t *testing.
 		inspectErrByName: map[string]error{
 			"locked-wt": errors.New("Worktree locked-wt 正被其他进程占用，无法删除"),
 		},
-		inspectByName: map[string]struct {
-			branch string
-			path   string
-			st     WorktreeStatus
-		}{
+		inspectByName: map[string]WorktreeTarget{
 			"switched-wt": {
-				branch: "other-branch",
-				path:   "/repo/.eicode/worktrees/switched-wt",
-				st:     WorktreeStatus{Ahead: 1},
+				Branch: "other-branch",
+				Head:   "1111111aaaaaaa",
+				Path:   "/repo/.eicode/worktrees/switched-wt",
+				Status: WorktreeStatus{Ahead: 1},
 			},
 		},
 	}
@@ -381,8 +380,8 @@ func TestWorktreeRemoveLockedRejectsBeforeConfirmAndReverifiesTarget(t *testing.
 
 	// 2. 切换到其他分支的 Worktree：确认卡必须展示实际 Git 分支 other-branch 而非 eicode/switched-wt
 	c.worktreeRemoveCommand("switched-wt")
-	if c.pendingWT == nil || c.pendingWT.branch != "other-branch" {
-		t.Fatalf("确认卡应记录实际 Git 分支 other-branch，实际: %+v", c.pendingWT)
+	if c.pendingWT == nil || c.pendingWT.branch != "other-branch" || c.pendingWT.head != "1111111aaaaaaa" {
+		t.Fatalf("确认卡应记录实际 Git 分支与 HEAD，实际: %+v", c.pendingWT)
 	}
 	lastCard := ""
 	if n := len(c.chat.entries); n > 0 {
@@ -392,54 +391,173 @@ func TestWorktreeRemoveLockedRejectsBeforeConfirmAndReverifiesTarget(t *testing.
 		t.Fatalf("确认卡应展示真实分支 other-branch 且不误报 eicode/switched-wt:\n%s", lastCard)
 	}
 
-	// 3. 确认卡展示后、用户按 d+y 前分支漂移为 third-branch：执行前二次核验必须中止删除并重新弹出新目标确认卡
-	wt.inspectByName["switched-wt"] = struct {
-		branch string
-		path   string
-		st     WorktreeStatus
-	}{
-		branch: "third-branch",
-		path:   "/repo/.eicode/worktrees/switched-wt",
-		st:     WorktreeStatus{Ahead: 2},
+	// 3. 确认卡展示后、用户按 d+y 前同一分支新增了第 2 个提交（Branch 未变但 Head 推进）：
+	//    执行前二次核验必须中止删除并重新弹出展示新 HEAD 的确认卡
+	wt.inspectByName["switched-wt"] = WorktreeTarget{
+		Branch: "other-branch",
+		Head:   "2222222bbbbbbb",
+		Path:   "/repo/.eicode/worktrees/switched-wt",
+		Status: WorktreeStatus{Ahead: 2},
 	}
 	c.handleWorktreeKey('d', false)
 	c.handleWorktreeKey('y', false)
 	if len(wt.removeCalls) != 0 {
-		t.Fatalf("执行前核验发现目标变化时不得调用 Remove: %v", wt.removeCalls)
+		t.Fatalf("同分支 HEAD 推进时不得调用 Remove: %v", wt.removeCalls)
 	}
-	if c.pendingWT == nil || c.pendingWT.branch != "third-branch" {
-		t.Fatalf("目标变化后应重新打开展示 third-branch 的确认卡，实际: %+v", c.pendingWT)
+	if c.pendingWT == nil || c.pendingWT.branch != "other-branch" || c.pendingWT.head != "2222222bbbbbbb" {
+		t.Fatalf("同分支 HEAD 推进后应重新打开携带新 HEAD 的确认卡，实际: %+v", c.pendingWT)
+	}
+	if n := len(c.chat.entries); n == 0 || !strings.Contains(c.chat.entries[n-1].Notice, "1111111") || !strings.Contains(c.chat.entries[n-1].Notice, "2222222") {
+		t.Fatalf("重弹确认卡应展示旧/新 HEAD 变化提示: %q", c.chat.entries[len(c.chat.entries)-1].Notice)
 	}
 
-	// 4. 即使在 pre-inspect 之后、Remove 执行瞬间发生竞态漂移（ErrWorktreeTargetChanged），也应重新弹出确认卡
-	wt.removeErr = ErrWorktreeTargetChanged
-	wt.inspectByName["switched-wt"] = struct {
-		branch string
-		path   string
-		st     WorktreeStatus
-	}{
-		branch: "third-branch",
-		path:   "/repo/.eicode/worktrees/switched-wt",
-		st:     WorktreeStatus{Ahead: 2},
+	// 4. 分支本身切换到 third-branch：同样中止并重弹
+	wt.inspectByName["switched-wt"] = WorktreeTarget{
+		Branch: "third-branch",
+		Head:   "3333333ccccccc",
+		Path:   "/repo/.eicode/worktrees/switched-wt",
+		Status: WorktreeStatus{Ahead: 2},
 	}
 	c.handleWorktreeKey('d', false)
 	c.handleWorktreeKey('y', false)
-	if len(wt.removeCalls) != 1 || wt.removeExpected[0] != "third-branch" {
-		t.Fatalf("应携带 expectedBranch=third-branch 调用 Remove: calls=%v expected=%v", wt.removeCalls, wt.removeExpected)
+	if len(wt.removeCalls) != 0 {
+		t.Fatalf("执行前核验发现分支变化时不得调用 Remove: %v", wt.removeCalls)
+	}
+	if c.pendingWT == nil || c.pendingWT.branch != "third-branch" || c.pendingWT.head != "3333333ccccccc" {
+		t.Fatalf("分支变化后应重新打开展示 third-branch 的确认卡，实际: %+v", c.pendingWT)
+	}
+
+	// 5. 即使在 pre-inspect 之后、Remove 执行瞬间发生竞态漂移（ErrWorktreeTargetChanged），也应重新弹出确认卡
+	wt.removeErr = ErrWorktreeTargetChanged
+	wt.inspectByName["switched-wt"] = WorktreeTarget{
+		Branch: "third-branch",
+		Head:   "3333333ccccccc",
+		Path:   "/repo/.eicode/worktrees/switched-wt",
+		Status: WorktreeStatus{Ahead: 2},
+	}
+	c.handleWorktreeKey('d', false)
+	c.handleWorktreeKey('y', false)
+	if len(wt.removeCalls) != 1 || wt.removeExpected[0] != "third-branch" || wt.removeExpectedHead[0] != "3333333ccccccc" {
+		t.Fatalf("应携带 expectedBranch+expectedHead 调用 Remove: calls=%v expected=%v heads=%v", wt.removeCalls, wt.removeExpected, wt.removeExpectedHead)
 	}
 	if c.pendingWT == nil {
 		t.Fatal("Remove 返回 ErrWorktreeTargetChanged 时应重新弹出确认卡")
 	}
 
-	// 5. 再次确认后目标稳定，才真正完成删除
+	// 6. 再次确认后目标稳定，才真正完成删除
 	c.handleWorktreeKey('d', false)
 	c.handleWorktreeKey('y', false)
 	if c.pendingWT != nil {
 		t.Fatalf("二次确认目标未漂移后应关闭确认卡: %+v", c.pendingWT)
 	}
-	if len(wt.removeCalls) != 2 || wt.removeCalls[1] != "switched-wt:force_remove" || wt.removeExpected[1] != "third-branch" {
-		t.Fatalf("最终删除调用异常: calls=%v expected=%v", wt.removeCalls, wt.removeExpected)
+	if len(wt.removeCalls) != 2 || wt.removeCalls[1] != "switched-wt:force_remove" || wt.removeExpected[1] != "third-branch" || wt.removeExpectedHead[1] != "3333333ccccccc" {
+		t.Fatalf("最终删除调用异常: calls=%v expected=%v heads=%v", wt.removeCalls, wt.removeExpected, wt.removeExpectedHead)
 	}
+}
+
+func TestWorktreeDetachedHeadDisablesBranchKept(t *testing.T) {
+	t.Run("remove on clean detached HEAD disables b and guides branch creation or d+y", func(t *testing.T) {
+		c, _ := newTrustTestApp(t, true, false)
+		wt := &fakeWorktreeController{
+			mainRepo: "/repo",
+			inspectByName: map[string]WorktreeTarget{
+				"detached-wt": {
+					Branch: "",
+					Head:   "deadbeef12345678",
+					Path:   "/repo/.eicode/worktrees/detached-wt",
+					Status: WorktreeStatus{Dirty: false, Ahead: 1},
+				},
+			},
+		}
+		c.SetWorktree(wt)
+
+		c.worktreeRemoveCommand("detached-wt")
+		if c.pendingWT == nil || c.pendingWT.branch != "" {
+			t.Fatalf("detached HEAD 应打开确认卡且 branch 为空: %+v", c.pendingWT)
+		}
+		card := c.chat.entries[len(c.chat.entries)-1].Notice
+		if !strings.Contains(card, "[b] 已禁用") || !strings.Contains(card, "git switch -c") || strings.Contains(card, "提交保留在分支中") {
+			t.Fatalf("detached HEAD 确认卡必须明确禁用 [b] 且不得声称提交保留在分支中:\n%s", card)
+		}
+
+		// 按 b / B 绝不能删除目录或进入二次确认
+		for _, r := range []rune{'b', 'B'} {
+			if !c.handleWorktreeKey(r, false) {
+				t.Fatalf("按 %q 应被确认卡消费", r)
+			}
+			if c.pendingWT == nil || c.pendingWT.confirmKey != 0 || len(wt.removeCalls) != 0 {
+				t.Fatalf("detached HEAD 下按 %q 不得删除或进入二次确认: pending=%+v removeCalls=%v", r, c.pendingWT, wt.removeCalls)
+			}
+			if !strings.Contains(c.status.Get(), "detached HEAD") || !strings.Contains(c.status.Get(), "已禁用") {
+				t.Fatalf("按 %q 后状态栏应提示 detached HEAD 下 b 已禁用: %q", r, c.status.Get())
+			}
+		}
+
+		// 显式 d + y 才执行强制删除
+		c.handleWorktreeKey('d', false)
+		if c.pendingWT == nil || c.pendingWT.confirmKey != 'd' || len(wt.removeCalls) != 0 {
+			t.Fatalf("按 d 应进入二次确认: pending=%+v removeCalls=%v", c.pendingWT, wt.removeCalls)
+		}
+		c.handleWorktreeKey('y', false)
+		if c.pendingWT != nil || len(wt.removeCalls) != 1 || wt.removeCalls[0] != "detached-wt:force_remove" {
+			t.Fatalf("d+y 后应执行 force_remove: pending=%+v removeCalls=%v", c.pendingWT, wt.removeCalls)
+		}
+	})
+
+	t.Run("exit on clean detached HEAD disables b and keeps worktree intact", func(t *testing.T) {
+		c, _ := newTrustTestApp(t, true, false)
+		wt := &fakeWorktreeController{
+			mainRepo: "/repo",
+			active: &WorktreeActive{
+				Name:           "detached-act",
+				Branch:         "",
+				Path:           "/repo/.eicode/worktrees/detached-act",
+				MainRepo:       "/repo",
+				OriginalBranch: "main",
+			},
+			activeStatus: WorktreeStatus{Dirty: false, Ahead: 1},
+		}
+		c.SetWorktree(wt)
+
+		c.worktreeExitCommand()
+		if c.pendingWT == nil || c.pendingWT.branch != "" {
+			t.Fatalf("活跃 detached HEAD 退出应弹确认卡: %+v", c.pendingWT)
+		}
+		c.handleWorktreeKey('b', false)
+		if c.pendingWT == nil || len(wt.exitCalls) != 0 {
+			t.Fatalf("活跃 detached HEAD 按 b 不得触发 Exit: pending=%+v exitCalls=%v", c.pendingWT, wt.exitCalls)
+		}
+		// 按 k 可安全保留
+		c.handleWorktreeKey('k', false)
+		if c.pendingWT != nil || len(wt.exitCalls) != 1 || wt.exitCalls[0] != WorktreeActionKeep {
+			t.Fatalf("按 k 应执行 keep: pending=%+v exitCalls=%v", c.pendingWT, wt.exitCalls)
+		}
+	})
+
+	t.Run("tool_exit on detached HEAD disables b", func(t *testing.T) {
+		c, _ := newTrustTestApp(t, true, false)
+		c.beginWorktreePrompts()
+		defer c.endWorktreePrompts()
+		turnCtx := c.beginWorktreeTurn(context.Background())
+		defer c.endWorktreeTurn()
+		c.turn = make(chan agent.Event)
+
+		resCh := make(chan WorktreeExitAction, 1)
+		go func() {
+			resCh <- c.PromptWorktreeExit(turnCtx, "detached-tool", "", "/repo/.eicode/worktrees/detached-tool", WorktreeStatus{Ahead: 1})
+		}()
+
+		req := <-c.wtPrompts
+		c.openToolWorktreePrompt(req)
+		c.handleWorktreeKey('b', false)
+		if c.pendingWT == nil {
+			t.Fatal("tool_exit detached HEAD 按 b 不应关闭确认卡或返回 branch_kept")
+		}
+		c.handleWorktreeKey('n', false)
+		if got := <-resCh; got != WorktreeActionCancel {
+			t.Fatalf("按 n 后工具应收到 cancel，got %q", got)
+		}
+	})
 }
 
 func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {

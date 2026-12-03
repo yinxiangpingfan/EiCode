@@ -498,6 +498,7 @@ type TargetInfo struct {
 	Name          string
 	Path          string
 	Branch        string // 经 Git 核验的当前检出分支（detached HEAD 时为空，表示不删分支）
+	Head          string // 经 Git 核验的当前 HEAD 提交 ID（未注册/目录缺失时若分支存在则取分支 tip）
 	LockedByOther bool
 	Status        Status
 }
@@ -517,6 +518,28 @@ func resolveTargetBranch(reg RegisteredWorktree, isReg bool, meta Metadata, meta
 	return BranchName(name)
 }
 
+func resolveTargetHead(ctx context.Context, mainRoot string, reg RegisteredWorktree, isReg bool, branch string) string {
+	if isReg && reg.Head != "" {
+		return reg.Head
+	}
+	if branch != "" {
+		if sha, err := resolveBranchCommit(ctx, mainRoot, branch); err == nil {
+			return sha
+		}
+	}
+	return ""
+}
+
+func shortCommit(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	if sha == "" {
+		return "none"
+	}
+	return sha
+}
+
 func displayTargetBranch(branch string) string {
 	if branch == "" {
 		return "detached HEAD"
@@ -533,7 +556,7 @@ func (m *Manager) Inspect(ctx context.Context, name string) (Status, error) {
 	return info.Status, nil
 }
 
-// InspectTarget 核验指定托管 Worktree 的实际 Git 分支、跨进程占用锁状态与改动摘要。
+// InspectTarget 核验指定托管 Worktree 的实际 Git 分支、HEAD 提交 ID、跨进程占用锁状态与改动摘要。
 func (m *Manager) InspectTarget(ctx context.Context, name string) (TargetInfo, error) {
 	m.mu.Lock()
 	activeName := ""
@@ -561,10 +584,12 @@ func (m *Manager) InspectTarget(ctx context.Context, name string) (TargetInfo, e
 	}
 
 	branch := resolveTargetBranch(reg, isReg, meta, metaErr, name)
+	head := resolveTargetHead(ctx, m.repo.MainRoot, reg, isReg, branch)
 	info := TargetInfo{
 		Name:   name,
 		Path:   wtPath,
 		Branch: branch,
+		Head:   head,
 	}
 
 	lock, lockErr := tryAcquireLock(m.repo.MainRoot, name)
@@ -586,9 +611,9 @@ func (m *Manager) InspectTarget(ctx context.Context, name string) (TargetInfo, e
 		if err != nil {
 			return TargetInfo{}, err
 		}
-		// 若目录内已切换到非托管分支（不再是 eicode/<name>），即使工作区干净且与基线同提交，
-		// 也必须标记状态不可自动清理，强制走人工确认卡展示真实目标分支。
-		if branch != "" && branch != BranchName(name) && !st.HasChanges() {
+		// 若目录内已切换到非托管分支（不再是 eicode/<name>）或 detached HEAD，即使工作区干净且与基线同提交，
+		// 也必须标记状态不可自动清理，强制走人工确认卡展示真实目标分支与 HEAD。
+		if branch != BranchName(name) && !st.HasChanges() {
 			st.AheadUnknown = true
 		}
 		info.Status = st
@@ -609,6 +634,9 @@ func (m *Manager) Exit(ctx context.Context, mode CleanupMode, force bool) (*Exit
 	case CleanupKept:
 		m.touchLocked(act.Name)
 	case CleanupBranchKept:
+		if CurrentBranch(ctx, act.Path) == "" {
+			return nil, fmt.Errorf("Worktree %s 当前处于 detached HEAD，没有关联分支可保留，请先为提交创建分支或显式强制删除", act.Name)
+		}
 		if err := removeWorktreeDir(ctx, m.repo.MainRoot, act.Path, force); err != nil {
 			return nil, err
 		}
@@ -673,16 +701,16 @@ func (m *Manager) Exit(ctx context.Context, mode CleanupMode, force bool) (*Exit
 
 // Remove 删除指定的非活跃托管 Worktree（当前活跃或被他进程锁定时拒绝）。
 func (m *Manager) Remove(ctx context.Context, name string, mode CleanupMode, force bool) error {
-	return m.removeInternal(ctx, name, "", false, mode, force)
+	return m.removeInternal(ctx, name, "", "", false, mode, force)
 }
 
-// RemoveVerified 在持有独占锁后核验实际目标分支与用户确认的 expectedBranch 一致再执行删除；
-// 若目标分支在确认后发生变化则返回 ErrTargetChanged，不做任何破坏性操作。
-func (m *Manager) RemoveVerified(ctx context.Context, name, expectedBranch string, mode CleanupMode, force bool) error {
-	return m.removeInternal(ctx, name, expectedBranch, true, mode, force)
+// RemoveVerified 在持有独占锁后核验实际目标分支与 HEAD 提交 ID 均与用户确认快照一致再执行删除；
+// 若目标分支或 HEAD 提交在确认后发生变化则返回 ErrTargetChanged，不做任何破坏性操作。
+func (m *Manager) RemoveVerified(ctx context.Context, name, expectedBranch, expectedHead string, mode CleanupMode, force bool) error {
+	return m.removeInternal(ctx, name, expectedBranch, expectedHead, true, mode, force)
 }
 
-func (m *Manager) removeInternal(ctx context.Context, name, expectedBranch string, checkExpected bool, mode CleanupMode, force bool) error {
+func (m *Manager) removeInternal(ctx context.Context, name, expectedBranch, expectedHead string, checkExpected bool, mode CleanupMode, force bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -726,13 +754,21 @@ func (m *Manager) removeInternal(ctx context.Context, name, expectedBranch strin
 	}
 
 	branch := resolveTargetBranch(reg, isReg, meta, metaErr, name)
-	if checkExpected && branch != expectedBranch {
-		return fmt.Errorf("%w: 预期 %s，实际 %s", ErrTargetChanged, displayTargetBranch(expectedBranch), displayTargetBranch(branch))
+	head := resolveTargetHead(ctx, m.repo.MainRoot, reg, isReg, branch)
+	if checkExpected && (branch != expectedBranch || head != expectedHead) {
+		return fmt.Errorf("%w: 预期 %s (%s)，实际 %s (%s)",
+			ErrTargetChanged,
+			displayTargetBranch(expectedBranch), shortCommit(expectedHead),
+			displayTargetBranch(branch), shortCommit(head),
+		)
+	}
+	if mode == CleanupBranchKept && branch == "" {
+		return fmt.Errorf("Worktree %s 当前处于 detached HEAD，没有关联分支可保留，请先为提交创建分支或显式强制删除", name)
 	}
 
 	if mode == CleanupRemoved && !force && (isReg || statErr == nil) {
-		if branch != "" && branch != BranchName(name) {
-			return fmt.Errorf("Worktree %s 当前检出分支 %s，已取消自动清理", name, branch)
+		if branch != BranchName(name) {
+			return fmt.Errorf("Worktree %s 当前检出 %s，已取消自动清理", name, displayTargetBranch(branch))
 		}
 		base := ""
 		if metaErr == nil {

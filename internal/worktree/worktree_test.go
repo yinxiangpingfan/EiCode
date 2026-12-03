@@ -777,8 +777,12 @@ func TestInspectTargetVerifiedBranchLockAndRemoveVerified(t *testing.T) {
 		t.Fatalf("switched branch with commit must report HasChanges=true, got %+v", info.Status)
 	}
 
+	if info.Head == "" {
+		t.Fatal("InspectTarget.Head 不应为空")
+	}
+
 	// 传入过期分支名 eicode/busy-wt 必须被 ErrTargetChanged 拦截，不得误删 other-branch 或目录
-	if err := mgr2.RemoveVerified(ctx, "busy-wt", BranchName("busy-wt"), CleanupRemoved, true); !errors.Is(err, ErrTargetChanged) {
+	if err := mgr2.RemoveVerified(ctx, "busy-wt", BranchName("busy-wt"), info.Head, CleanupRemoved, true); !errors.Is(err, ErrTargetChanged) {
 		t.Fatalf("RemoveVerified with stale expected branch = %v, want ErrTargetChanged", err)
 	}
 	if _, err := os.Stat(resBusy.Active.Path); err != nil {
@@ -788,15 +792,134 @@ func TestInspectTargetVerifiedBranchLockAndRemoveVerified(t *testing.T) {
 		t.Fatal("目标变化被拦截后 other-branch 必须保留")
 	}
 
-	// 传入经核验的实际分支 other-branch 才允许执行删除
-	if err := mgr2.RemoveVerified(ctx, "busy-wt", "other-branch", CleanupRemoved, true); err != nil {
-		t.Fatalf("RemoveVerified with verified branch error: %v", err)
+	// 同一分支 other-branch 新增第二个提交：分支名未变但 HEAD 已推进，传入旧 HEAD 必须返回 ErrTargetChanged 并保留新提交
+	if err := os.WriteFile(filepath.Join(resBusy.Active.Path, "dirty2.txt"), []byte("second commit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, resBusy.Active.Path, "add", "dirty2.txt")
+	runGit(t, resBusy.Active.Path, "commit", "-m", "second commit on other-branch")
+	secondSHA := strings.TrimSpace(runGit(t, resBusy.Active.Path, "rev-parse", "HEAD"))
+	if secondSHA == info.Head {
+		t.Fatalf("second commit HEAD %s should differ from initial %s", secondSHA, info.Head)
+	}
+
+	if err := mgr2.RemoveVerified(ctx, "busy-wt", "other-branch", info.Head, CleanupRemoved, true); !errors.Is(err, ErrTargetChanged) {
+		t.Fatalf("RemoveVerified with stale HEAD on same branch = %v, want ErrTargetChanged", err)
+	}
+	if _, err := os.Stat(resBusy.Active.Path); err != nil {
+		t.Fatalf("同分支新提交被拦截后目录必须保留: %v", err)
+	}
+	if !branchExists(ctx, repo, "other-branch") {
+		t.Fatal("同分支新提交被拦截后 other-branch 必须保留")
+	}
+	if curHead := strings.TrimSpace(runGit(t, resBusy.Active.Path, "rev-parse", "HEAD")); curHead != secondSHA {
+		t.Fatalf("同分支新提交被拦截后 HEAD 应仍为 %s, got %s", secondSHA, curHead)
+	}
+
+	// 重新核验拿到最新 HEAD 后，才允许执行删除
+	info2, err := mgr2.InspectTarget(ctx, "busy-wt")
+	if err != nil {
+		t.Fatalf("InspectTarget after second commit error: %v", err)
+	}
+	if info2.Branch != "other-branch" || info2.Head != secondSHA {
+		t.Fatalf("InspectTarget after second commit = (%q, %q), want (other-branch, %q)", info2.Branch, info2.Head, secondSHA)
+	}
+	if err := mgr2.RemoveVerified(ctx, "busy-wt", info2.Branch, info2.Head, CleanupRemoved, true); err != nil {
+		t.Fatalf("RemoveVerified with verified branch+head error: %v", err)
 	}
 	if _, err := os.Stat(resBusy.Active.Path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("核验通过后目录应已删除: %v", err)
 	}
 	if branchExists(ctx, repo, "other-branch") {
 		t.Fatal("核验通过后 other-branch 应已删除")
+	}
+}
+
+func TestDetachedHeadRejectsBranchKeptAndRequiresConfirm(t *testing.T) {
+	repo := initTestRepo(t)
+	ctx := context.Background()
+
+	mgr, err := NewManager(ctx, repo, "", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 进入 Worktree，切为 detached HEAD 并创建独占提交（工作区干净）
+	res, err := mgr.Enter(ctx, "detached-wt", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, res.Active.Path, "checkout", "--detach", "HEAD")
+	writeFile(t, filepath.Join(res.Active.Path, "orphan.txt"), "detached unique commit\n", 0o644)
+	runGit(t, res.Active.Path, "add", "orphan.txt")
+	runGit(t, res.Active.Path, "commit", "-m", "detached commit")
+	detachedSHA := strings.TrimSpace(runGit(t, res.Active.Path, "rev-parse", "HEAD"))
+
+	// 活跃态 Exit(CleanupBranchKept) 必须拒绝，防止误删 detached HEAD 唯一目录引用
+	if _, err := mgr.Exit(ctx, CleanupBranchKept, false); err == nil || !strings.Contains(err.Error(), "detached HEAD") {
+		t.Fatalf("Exit(CleanupBranchKept) on detached HEAD = %v, want detached HEAD error", err)
+	}
+	if _, err := os.Stat(res.Active.Path); err != nil {
+		t.Fatalf("拒绝 branch_kept 后目录必须完整保留: %v", err)
+	}
+	if mgr.Active() == nil {
+		t.Fatal("拒绝 branch_kept 后活跃 Worktree 状态不应被清除")
+	}
+
+	// 保留退出后，通过 InspectTarget 与 RemoveVerified 核验非活跃 detached HEAD 行为
+	if _, err := mgr.Exit(ctx, CleanupKept, false); err != nil {
+		t.Fatal(err)
+	}
+	info, err := mgr.InspectTarget(ctx, "detached-wt")
+	if err != nil {
+		t.Fatalf("InspectTarget(detached-wt) error: %v", err)
+	}
+	if info.Branch != "" || info.Head != detachedSHA {
+		t.Fatalf("InspectTarget(detached-wt) = (branch=%q, head=%q), want (\"\", %q)", info.Branch, info.Head, detachedSHA)
+	}
+	if !info.Status.HasChanges() || info.Status.Ahead != 1 {
+		t.Fatalf("detached HEAD with 1 unique commit must report HasChanges=true Ahead=1, got %+v", info.Status)
+	}
+
+	// RemoveVerified(CleanupBranchKept) 必须拒绝，保留目录与提交
+	if err := mgr.RemoveVerified(ctx, "detached-wt", "", info.Head, CleanupBranchKept, false); err == nil || !strings.Contains(err.Error(), "detached HEAD") {
+		t.Fatalf("RemoveVerified(CleanupBranchKept) on detached HEAD = %v, want detached HEAD error", err)
+	}
+	if _, err := os.Stat(res.Active.Path); err != nil {
+		t.Fatalf("RemoveVerified 拒绝 branch_kept 后目录必须保留: %v", err)
+	}
+
+	// 非强制自动清理必须拒绝 detached HEAD
+	if err := mgr.RemoveVerified(ctx, "detached-wt", "", info.Head, CleanupRemoved, false); err == nil || !strings.Contains(err.Error(), "detached HEAD") {
+		t.Fatalf("RemoveVerified(CleanupRemoved, force=false) on detached HEAD = %v, want refusal", err)
+	}
+
+	// 仅在显式强制删除且快照匹配时移除目录，且不误删原托管分支 eicode/detached-wt
+	if err := mgr.RemoveVerified(ctx, "detached-wt", "", info.Head, CleanupRemoved, true); err != nil {
+		t.Fatalf("RemoveVerified(CleanupRemoved, force=true) on detached HEAD error: %v", err)
+	}
+	if _, err := os.Stat(res.Active.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("强制删除后目录应已移除: %v", err)
+	}
+	if !branchExists(ctx, repo, BranchName("detached-wt")) {
+		t.Fatal("detached HEAD 强制删除不应删除未检出的分支 eicode/detached-wt")
+	}
+
+	// 2. 即使在基线同提交干净 detached HEAD（ahead=0），InspectTarget 也必须要求确认（HasChanges=true）
+	res2, err := mgr.Enter(ctx, "detached-clean", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, res2.Active.Path, "checkout", "--detach", "HEAD")
+	if _, err := mgr.Exit(ctx, CleanupKept, false); err != nil {
+		t.Fatal(err)
+	}
+	infoClean, err := mgr.InspectTarget(ctx, "detached-clean")
+	if err != nil {
+		t.Fatalf("InspectTarget(detached-clean) error: %v", err)
+	}
+	if infoClean.Branch != "" || !infoClean.Status.HasChanges() || !infoClean.Status.AheadUnknown {
+		t.Fatalf("clean detached HEAD must force confirm with Branch=\"\" and AheadUnknown=true, got %+v", infoClean)
 	}
 }
 
