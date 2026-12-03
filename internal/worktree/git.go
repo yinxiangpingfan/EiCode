@@ -33,6 +33,9 @@ var ErrInvalidName = errors.New("Worktree 名称不合法")
 // ErrNotFound 表示找不到指定的托管 Worktree。
 var ErrNotFound = errors.New("未找到指定的托管 Worktree")
 
+// ErrTargetChanged 表示确认后 Worktree 的实际 Git 目标分支发生变化，需要重新确认。
+var ErrTargetChanged = errors.New("Worktree 删除目标已变化，请重新确认")
+
 // RepoInfo 记录当前目录解析到的 Git 仓库锚点信息。
 type RepoInfo struct {
 	MainRoot    string // 主仓库工作树根目录（规范化绝对路径）

@@ -762,3 +762,89 @@ func TestShutdownDraftHintAndPartialExitBranchKept(t *testing.T) {
 	}
 }
 
+func TestWorktreeCoordInspectLockedAndVerifiedRemove(t *testing.T) {
+	repo := initTestGitRepo(t)
+	ctx := context.Background()
+
+	newCoord := func() *worktreeCoord {
+		t.Helper()
+		sess, err := store.Open(repo, "noop", "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { sess.Close() })
+		mgr, err := worktree.NewManager(ctx, repo, "", func() bool { return true })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return newWorktreeCoord(mgr, repo, "m", tool.NewRegistry(repo), nil, nil, nil, nil, nil, sess)
+	}
+
+	coord1 := newCoord()
+	coord2 := newCoord()
+	defer coord1.Shutdown(ctx)
+	defer coord2.Shutdown(ctx)
+
+	if _, _, err := coord1.Enter("shared-wt"); err != nil {
+		t.Fatal(err)
+	}
+	wtPath := coord1.Active().Path
+	if err := os.WriteFile(filepath.Join(wtPath, "wip.txt"), []byte("wip\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// coord1 占用中：coord2.Inspect 必须在弹确认卡前直接拒绝
+	if _, _, _, err := coord2.Inspect("shared-wt"); err == nil || !strings.Contains(err.Error(), "正被其他进程占用") {
+		t.Fatalf("Inspect on locked worktree = %v, want cross-process lock error", err)
+	}
+
+	// coord1 保留退出后，在目录里切换到 custom-branch 并提交
+	if _, _, err := coord1.Exit(tui.WorktreeActionKeep); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit(wtPath, "checkout", "-b", "custom-branch")
+	runGit(wtPath, "add", "wip.txt")
+	runGit(wtPath, "commit", "-m", "work on custom-branch")
+
+	branch, _, st, err := coord2.Inspect("shared-wt")
+	if err != nil {
+		t.Fatalf("Inspect after release error: %v", err)
+	}
+	if branch != "custom-branch" {
+		t.Fatalf("coord2.Inspect branch = %q, want custom-branch", branch)
+	}
+	if !st.HasChanges() {
+		t.Fatalf("expected HasChanges=true, got %+v", st)
+	}
+
+	// 用旧分支名调用 Remove 必须返回 tui.ErrWorktreeTargetChanged，不删除目录与分支
+	if _, _, err := coord2.Remove("shared-wt", "eicode/shared-wt", tui.WorktreeActionForceRemove); !errors.Is(err, tui.ErrWorktreeTargetChanged) {
+		t.Fatalf("Remove with stale expectedBranch = %v, want ErrWorktreeTargetChanged", err)
+	}
+	if _, err := os.Stat(wtPath); err != nil {
+		t.Fatalf("target mismatch must keep directory: %v", err)
+	}
+
+	// 使用经核验的 custom-branch 执行 Remove 成功
+	if _, _, err := coord2.Remove("shared-wt", "custom-branch", tui.WorktreeActionForceRemove); err != nil {
+		t.Fatalf("Remove with verified branch error: %v", err)
+	}
+	if _, err := os.Stat(wtPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("verified Remove should delete directory: %v", err)
+	}
+}
+
+

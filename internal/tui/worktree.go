@@ -4,12 +4,16 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"eicode/internal/store"
 )
+
+// ErrWorktreeTargetChanged 表示确认卡打开后 Worktree 的 Git 目标分支已变化，需要重新确认。
+var ErrWorktreeTargetChanged = errors.New("Worktree 目标已变化，请重新确认")
 
 // WorktreeActive 表示当前激活的托管 Worktree 展示快照。
 type WorktreeActive struct {
@@ -79,7 +83,7 @@ type WorktreeController interface {
 	InspectActive() (WorktreeActive, WorktreeStatus, error)
 	Inspect(name string) (branch string, path string, st WorktreeStatus, err error)
 	Exit(action WorktreeExitAction) (notice string, status string, err error)
-	Remove(name string, action WorktreeExitAction) (notice string, status string, err error)
+	Remove(name, expectedBranch string, action WorktreeExitAction) (notice string, status string, err error)
 	Prune() (notice string, status string, err error)
 	OnTurnDone()
 	OnSessionSwitch(session *store.Session) string
@@ -318,9 +322,16 @@ func formatWorktreeStatusShort(st WorktreeStatus) string {
 	return strings.Join(parts, " / ")
 }
 
+func formatBranchLabel(branch string) string {
+	if branch == "" {
+		return "detached HEAD（不删分支）"
+	}
+	return branch
+}
+
 func formatWorktreeConfirmCard(title, name, branch, path string, st WorktreeStatus) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s: %s（分支 %s）\n", title, name, branch)
+	fmt.Fprintf(&b, "%s: %s（分支 %s）\n", title, name, formatBranchLabel(branch))
 	fmt.Fprintf(&b, "路径: %s\n", path)
 	fmt.Fprintf(&b, "检测到未合并内容: %s\n", formatWorktreeStatusShort(st))
 	b.WriteString("请选择处理方式:\n")
@@ -330,9 +341,30 @@ func formatWorktreeConfirmCard(title, name, branch, path string, st WorktreeStat
 	} else {
 		b.WriteString("  [b] 仅删目录保留分支（提交保留在分支中）\n")
 	}
-	b.WriteString("  [d] 强制彻底删除目录与分支（不可恢复，按 d 后再按 y 确认）\n")
+	if branch == "" {
+		b.WriteString("  [d] 强制彻底删除目录（当前为 detached HEAD，不删分支，按 d 后再按 y 确认）\n")
+	} else {
+		fmt.Fprintf(&b, "  [d] 强制彻底删除目录与分支 %s（不可恢复，按 d 后再按 y 确认）\n", branch)
+	}
 	b.WriteString("  [Esc]/[n] 取消操作")
 	return b.String()
+}
+
+func (c *ChatApp) openRemoveConfirm(name, branch, path string, st WorktreeStatus, headerPrefix string) {
+	c.pendingWT = &worktreeConfirm{
+		kind:   "remove",
+		name:   name,
+		branch: branch,
+		path:   path,
+		status: st,
+	}
+	card := formatWorktreeConfirmCard("删除 Worktree 保护确认", name, branch, path, st)
+	if headerPrefix != "" {
+		card = headerPrefix + "\n" + card
+	}
+	c.notice(card)
+	c.setStatus("Worktree 删除确认: k 保留取消 / b 删目录留分支 / d 强制删除 / n 或 Esc 取消")
+	c.redraw()
 }
 
 func (c *ChatApp) worktreeEnterCommand(name string) {
@@ -400,12 +432,18 @@ func (c *ChatApp) worktreeRemoveCommand(name string) {
 	}
 	branch, path, st, err := c.wt.Inspect(name)
 	if err != nil {
-		c.setStatus("检查 Worktree 失败: " + err.Error())
+		c.setStatus("无法删除 Worktree: " + err.Error())
 		return
 	}
 	if !st.HasChanges() {
-		notice, status, err := c.wt.Remove(name, WorktreeActionRemoveClean)
+		notice, status, err := c.wt.Remove(name, branch, WorktreeActionRemoveClean)
 		if err != nil {
+			if errors.Is(err, ErrWorktreeTargetChanged) {
+				if nb, np, nst, ierr := c.wt.Inspect(name); ierr == nil {
+					c.openRemoveConfirm(name, nb, np, nst, fmt.Sprintf("警告: Worktree %s 目标分支已变化（原 %s → 现 %s），请确认删除目标:", name, formatBranchLabel(branch), formatBranchLabel(nb)))
+					return
+				}
+			}
 			c.setStatus("删除 Worktree 失败: " + err.Error())
 			return
 		}
@@ -416,16 +454,7 @@ func (c *ChatApp) worktreeRemoveCommand(name string) {
 		c.redraw()
 		return
 	}
-	c.pendingWT = &worktreeConfirm{
-		kind:   "remove",
-		name:   name,
-		branch: branch,
-		path:   path,
-		status: st,
-	}
-	c.notice(formatWorktreeConfirmCard("删除 Worktree 保护确认", name, branch, path, st))
-	c.setStatus("Worktree 删除确认: k 保留取消 / b 删目录留分支 / d 强制删除 / n 或 Esc 取消")
-	c.redraw()
+	c.openRemoveConfirm(name, branch, path, st, "")
 }
 
 func (c *ChatApp) worktreePruneCommand() {
@@ -478,7 +507,7 @@ func (c *ChatApp) handleWorktreeKey(r rune, isEsc bool) bool {
 			statusMsg := "已确认强制删除 Worktree " + p.name
 			if p.confirmKey == 'b' {
 				action = WorktreeActionBranchKeptForce
-				statusMsg = "已确认删除目录并保留分支 " + p.branch
+				statusMsg = "已确认删除目录并保留分支 " + formatBranchLabel(p.branch)
 			}
 			if p.kind == "tool_exit" {
 				sendWorktreeReply(p.reply, action)
@@ -498,7 +527,7 @@ func (c *ChatApp) handleWorktreeKey(r rune, isEsc bool) bool {
 			}
 		case 'd', 'D':
 			if p.confirmKey == 'd' {
-				c.setStatus(fmt.Sprintf("危险: 请按 y 确认强制删除 %s 及分支 %s（防止按键重复误删），或按 n/Esc 取消", p.name, p.branch))
+				c.setStatus(fmt.Sprintf("危险: 请按 y 确认强制删除 %s 及分支 %s（防止按键重复误删），或按 n/Esc 取消", p.name, formatBranchLabel(p.branch)))
 				return true
 			}
 		}
@@ -530,13 +559,13 @@ func (c *ChatApp) handleWorktreeKey(r rune, isEsc bool) bool {
 	case 'b', 'B':
 		if p.status.Dirty {
 			p.confirmKey = 'b'
-			c.setStatus(fmt.Sprintf("警告: %s 存在未提交改动，删目录将丢弃未提交文件（分支 %s 保留）。请按 y 确认 / n 或 Esc 取消", p.name, p.branch))
+			c.setStatus(fmt.Sprintf("警告: %s 存在未提交改动，删目录将丢弃未提交文件（分支 %s 保留）。请按 y 确认 / n 或 Esc 取消", p.name, formatBranchLabel(p.branch)))
 			return true
 		}
 		c.pendingWT = nil
 		if p.kind == "tool_exit" {
 			sendWorktreeReply(p.reply, WorktreeActionBranchKept)
-			c.setStatus("已确认删除目录并保留分支 " + p.branch)
+			c.setStatus("已确认删除目录并保留分支 " + formatBranchLabel(p.branch))
 			return true
 		}
 		c.executeWorktreeAction(p, WorktreeActionBranchKept)
@@ -544,7 +573,7 @@ func (c *ChatApp) handleWorktreeKey(r rune, isEsc bool) bool {
 
 	case 'd', 'D':
 		p.confirmKey = 'd'
-		c.setStatus(fmt.Sprintf("危险: 将强制删除 %s 目录与分支 %s，改动不可恢复。请按 y 确认 / n 或 Esc 取消", p.name, p.branch))
+		c.setStatus(fmt.Sprintf("危险: 将强制删除 %s 目录与分支 %s，改动不可恢复。请按 y 确认 / n 或 Esc 取消", p.name, formatBranchLabel(p.branch)))
 		return true
 
 	default:
@@ -560,7 +589,29 @@ func (c *ChatApp) executeWorktreeAction(p *worktreeConfirm, action WorktreeExitA
 	var notice, status string
 	var err error
 	if p.kind == "remove" {
-		notice, status, err = c.wt.Remove(p.name, action)
+		// 执行删除前重新核验目标（含当前 Git 分支与跨进程占用锁）；目标变化时拒绝执行并要求重新确认。
+		curBranch, curPath, curSt, ierr := c.wt.Inspect(p.name)
+		if ierr != nil {
+			c.setStatus("操作失败: " + ierr.Error())
+			return
+		}
+		if curBranch != p.branch || curPath != p.path {
+			c.openRemoveConfirm(
+				p.name, curBranch, curPath, curSt,
+				fmt.Sprintf("警告: Worktree %s 目标已变化（原分支 %s → 现分支 %s），操作已中止，请重新确认:", p.name, formatBranchLabel(p.branch), formatBranchLabel(curBranch)),
+			)
+			return
+		}
+		notice, status, err = c.wt.Remove(p.name, p.branch, action)
+		if err != nil && errors.Is(err, ErrWorktreeTargetChanged) {
+			if nb, np, nst, rerr := c.wt.Inspect(p.name); rerr == nil {
+				c.openRemoveConfirm(
+					p.name, nb, np, nst,
+					fmt.Sprintf("警告: Worktree %s 目标在执行瞬间发生变化（原分支 %s → 现分支 %s），操作已中止，请重新确认:", p.name, formatBranchLabel(p.branch), formatBranchLabel(nb)),
+				)
+				return
+			}
+		}
 	} else {
 		notice, status, err = c.wt.Exit(action)
 	}

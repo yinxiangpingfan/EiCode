@@ -427,19 +427,21 @@ func (w *worktreeCoord) inspectActiveCtx(ctx context.Context) (tui.WorktreeActiv
 	}, toTUIStatus(st), nil
 }
 
-// Inspect 检查指定非活跃托管 Worktree 状态（实现 tui.WorktreeController）。
+// Inspect 检查指定非活跃托管 Worktree 状态、跨进程占用锁及经 Git 核验的待删分支（实现 tui.WorktreeController）。
 func (w *worktreeCoord) Inspect(name string) (string, string, tui.WorktreeStatus, error) {
 	if w.mgr == nil {
 		return "", "", tui.WorktreeStatus{}, worktree.ErrNotGitRepo
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	st, err := w.mgr.Inspect(ctx, name)
+	info, err := w.mgr.InspectTarget(ctx, name)
 	if err != nil {
 		return "", "", tui.WorktreeStatus{}, err
 	}
-	wtPath, _ := worktree.ManagedPath(w.mgr.MainRoot(), name)
-	return worktree.BranchName(name), wtPath, toTUIStatus(st), nil
+	if info.LockedByOther {
+		return "", "", tui.WorktreeStatus{}, fmt.Errorf("Worktree %s 正被其他进程占用，无法删除", name)
+	}
+	return info.Branch, info.Path, toTUIStatus(info.Status), nil
 }
 
 // Exit 退出当前活跃 Worktree 并按已确认动作清理（实现 tui.WorktreeController）。
@@ -517,8 +519,8 @@ func (w *worktreeCoord) exitInternalLocked(ctx context.Context, targetSession *s
 	return res, nil
 }
 
-// Remove 删除指定的非活跃托管 Worktree（实现 tui.WorktreeController）。
-func (w *worktreeCoord) Remove(name string, action tui.WorktreeExitAction) (string, string, error) {
+// Remove 删除指定的非活跃托管 Worktree（实现 tui.WorktreeController），在持锁后再次核验目标分支未变更。
+func (w *worktreeCoord) Remove(name, expectedBranch string, action tui.WorktreeExitAction) (string, string, error) {
 	if w.mgr == nil {
 		return "", "", worktree.ErrNotGitRepo
 	}
@@ -533,7 +535,10 @@ func (w *worktreeCoord) Remove(name string, action tui.WorktreeExitAction) (stri
 	defer w.opMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := w.mgr.Remove(ctx, name, mode, force); err != nil {
+	if err := w.mgr.RemoveVerified(ctx, name, expectedBranch, mode, force); err != nil {
+		if errors.Is(err, worktree.ErrTargetChanged) {
+			return "", "", fmt.Errorf("%w: %v", tui.ErrWorktreeTargetChanged, err)
+		}
 		return "", "", err
 	}
 	msg := fmt.Sprintf("已删除 Worktree %s（%s）", name, cleanupLabel(mode))

@@ -408,21 +408,107 @@ func (m *Manager) InspectActive(ctx context.Context) (Status, error) {
 	return InspectStatus(ctx, act.Path, act.BaseCommit)
 }
 
+// TargetInfo 描述经 Git 与文件锁核验后的托管 Worktree 删除目标信息。
+type TargetInfo struct {
+	Name          string
+	Path          string
+	Branch        string // 经 Git 核验的当前检出分支（detached HEAD 时为空，表示不删分支）
+	LockedByOther bool
+	Status        Status
+}
+
+func resolveTargetBranch(reg RegisteredWorktree, isReg bool, meta Metadata, metaErr error, name string) string {
+	if isReg {
+		if reg.Branch != "" {
+			return reg.Branch
+		}
+		if reg.Detached {
+			return ""
+		}
+	}
+	if metaErr == nil && meta.Branch != "" {
+		return meta.Branch
+	}
+	return BranchName(name)
+}
+
+func displayTargetBranch(branch string) string {
+	if branch == "" {
+		return "detached HEAD"
+	}
+	return branch
+}
+
 // Inspect 检查指定托管 Worktree 的状态。
 func (m *Manager) Inspect(ctx context.Context, name string) (Status, error) {
-	wtPath, err := ManagedPath(m.repo.MainRoot, name)
+	info, err := m.InspectTarget(ctx, name)
 	if err != nil {
 		return Status{}, err
 	}
-	if _, err := os.Stat(wtPath); err != nil {
-		return Status{}, fmt.Errorf("%w: %s", ErrNotFound, name)
+	return info.Status, nil
+}
+
+// InspectTarget 核验指定托管 Worktree 的实际 Git 分支、跨进程占用锁状态与改动摘要。
+func (m *Manager) InspectTarget(ctx context.Context, name string) (TargetInfo, error) {
+	m.mu.Lock()
+	activeName := ""
+	if m.active != nil {
+		activeName = m.active.Name
 	}
-	meta, err := readMetadata(m.repo.MainRoot, name)
-	base := ""
-	if err == nil {
-		base = meta.BaseCommit
+	m.mu.Unlock()
+	if activeName == name {
+		return TargetInfo{}, fmt.Errorf("Worktree %s 当前正在使用中，请先执行 /worktree exit", name)
 	}
-	return InspectStatus(ctx, wtPath, base)
+	wtPath, err := ManagedPath(m.repo.MainRoot, name)
+	if err != nil {
+		return TargetInfo{}, err
+	}
+	registered, err := ListRegistered(ctx, m.repo.MainRoot)
+	if err != nil {
+		return TargetInfo{}, err
+	}
+	canonTarget := canonicalPath(wtPath)
+	reg, isReg := registered[canonTarget]
+	_, statErr := os.Lstat(wtPath)
+	meta, metaErr := readMetadata(m.repo.MainRoot, name)
+	if !isReg && errors.Is(statErr, os.ErrNotExist) && errors.Is(metaErr, os.ErrNotExist) {
+		return TargetInfo{}, fmt.Errorf("%w: %s", ErrNotFound, name)
+	}
+
+	branch := resolveTargetBranch(reg, isReg, meta, metaErr, name)
+	info := TargetInfo{
+		Name:   name,
+		Path:   wtPath,
+		Branch: branch,
+	}
+
+	lock, lockErr := tryAcquireLock(m.repo.MainRoot, name)
+	if lockErr != nil {
+		if errors.Is(lockErr, ErrLocked) {
+			info.LockedByOther = true
+			return info, nil
+		}
+		return TargetInfo{}, lockErr
+	}
+	lock.Release()
+
+	if statErr == nil {
+		base := ""
+		if metaErr == nil {
+			base = meta.BaseCommit
+		}
+		st, err := InspectStatus(ctx, wtPath, base)
+		if err != nil {
+			return TargetInfo{}, err
+		}
+		// 若目录内已切换到非托管分支（不再是 eicode/<name>），即使工作区干净且与基线同提交，
+		// 也必须标记状态不可自动清理，强制走人工确认卡展示真实目标分支。
+		if branch != "" && branch != BranchName(name) && !st.HasChanges() {
+			st.AheadUnknown = true
+		}
+		info.Status = st
+	}
+	return info, nil
 }
 
 // Exit 退出当前活跃 Worktree 并按 mode 处理目录与分支。
@@ -495,6 +581,16 @@ func (m *Manager) Exit(ctx context.Context, mode CleanupMode, force bool) (*Exit
 
 // Remove 删除指定的非活跃托管 Worktree（当前活跃或被他进程锁定时拒绝）。
 func (m *Manager) Remove(ctx context.Context, name string, mode CleanupMode, force bool) error {
+	return m.removeInternal(ctx, name, "", false, mode, force)
+}
+
+// RemoveVerified 在持有独占锁后核验实际目标分支与用户确认的 expectedBranch 一致再执行删除；
+// 若目标分支在确认后发生变化则返回 ErrTargetChanged，不做任何破坏性操作。
+func (m *Manager) RemoveVerified(ctx context.Context, name, expectedBranch string, mode CleanupMode, force bool) error {
+	return m.removeInternal(ctx, name, expectedBranch, true, mode, force)
+}
+
+func (m *Manager) removeInternal(ctx context.Context, name, expectedBranch string, checkExpected bool, mode CleanupMode, force bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -508,15 +604,15 @@ func (m *Manager) Remove(ctx context.Context, name string, mode CleanupMode, for
 	if err != nil {
 		return err
 	}
-	registered, err := ListRegistered(ctx, m.repo.MainRoot)
+	preReg, err := ListRegistered(ctx, m.repo.MainRoot)
 	if err != nil {
 		return err
 	}
 	canonTarget := canonicalPath(wtPath)
-	reg, isReg := registered[canonTarget]
-	_, statErr := os.Lstat(wtPath)
-	meta, metaErr := readMetadata(m.repo.MainRoot, name)
-	if !isReg && errors.Is(statErr, os.ErrNotExist) && errors.Is(metaErr, os.ErrNotExist) {
+	_, preIsReg := preReg[canonTarget]
+	_, preStatErr := os.Lstat(wtPath)
+	_, preMetaErr := readMetadata(m.repo.MainRoot, name)
+	if !preIsReg && errors.Is(preStatErr, os.ErrNotExist) && errors.Is(preMetaErr, os.ErrNotExist) {
 		return fmt.Errorf("%w: %s", ErrNotFound, name)
 	}
 
@@ -526,14 +622,26 @@ func (m *Manager) Remove(ctx context.Context, name string, mode CleanupMode, for
 	}
 	defer lock.Release()
 
-	branch := BranchName(name)
-	if isReg && reg.Branch != "" {
-		branch = reg.Branch
-	} else if metaErr == nil && meta.Branch != "" {
-		branch = meta.Branch
+	registered, err := ListRegistered(ctx, m.repo.MainRoot)
+	if err != nil {
+		return err
+	}
+	reg, isReg := registered[canonTarget]
+	_, statErr := os.Lstat(wtPath)
+	meta, metaErr := readMetadata(m.repo.MainRoot, name)
+	if !isReg && errors.Is(statErr, os.ErrNotExist) && errors.Is(metaErr, os.ErrNotExist) {
+		return fmt.Errorf("%w: %s", ErrNotFound, name)
+	}
+
+	branch := resolveTargetBranch(reg, isReg, meta, metaErr, name)
+	if checkExpected && branch != expectedBranch {
+		return fmt.Errorf("%w: 预期 %s，实际 %s", ErrTargetChanged, displayTargetBranch(expectedBranch), displayTargetBranch(branch))
 	}
 
 	if mode == CleanupRemoved && !force && (isReg || statErr == nil) {
+		if branch != "" && branch != BranchName(name) {
+			return fmt.Errorf("Worktree %s 当前检出分支 %s，已取消自动清理", name, branch)
+		}
 		base := ""
 		if metaErr == nil {
 			base = meta.BaseCommit
@@ -552,7 +660,7 @@ func (m *Manager) Remove(ctx context.Context, name string, mode CleanupMode, for
 			return err
 		}
 	}
-	if mode == CleanupRemoved && branchExists(ctx, m.repo.MainRoot, branch) {
+	if mode == CleanupRemoved && branch != "" && branchExists(ctx, m.repo.MainRoot, branch) {
 		delForce := force || (metaErr == nil && branchAtCommit(ctx, m.repo.MainRoot, branch, meta.BaseCommit))
 		if err := deleteBranch(ctx, m.repo.MainRoot, branch, delForce); err != nil {
 			return err
@@ -560,7 +668,7 @@ func (m *Manager) Remove(ctx context.Context, name string, mode CleanupMode, for
 	}
 	removeMetadata(m.repo.MainRoot, name)
 	_, _ = gitOutput(ctx, m.repo.MainRoot, "worktree", "prune")
-	logx.Usage().Info("worktree remove", "name", name, "mode", string(mode))
+	logx.Usage().Info("worktree remove", "name", name, "mode", string(mode), "branch", branch)
 	return nil
 }
 

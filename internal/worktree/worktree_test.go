@@ -725,3 +725,79 @@ func TestManagerExitPartialFailureReturnsBranchKeptResult(t *testing.T) {
 	}
 }
 
+func TestInspectTargetVerifiedBranchLockAndRemoveVerified(t *testing.T) {
+	repo := initTestRepo(t)
+	ctx := context.Background()
+
+	mgr1, err := NewManager(ctx, repo, "", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr2, err := NewManager(ctx, repo, "", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 跨进程占用：mgr1 持锁 dirty Worktree，mgr2.InspectTarget 必须报告 LockedByOther
+	resBusy, err := mgr1.Enter(ctx, "busy-wt", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(resBusy.Active.Path, "dirty.txt"), []byte("wip\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	busyInfo, err := mgr2.InspectTarget(ctx, "busy-wt")
+	if err != nil {
+		t.Fatalf("InspectTarget(busy-wt) error: %v", err)
+	}
+	if !busyInfo.LockedByOther {
+		t.Fatal("InspectTarget 应检测到另一进程占用锁")
+	}
+	if _, err := mgr1.Exit(ctx, CleanupKept, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 已保留 Worktree 内切到其他分支并提交：InspectTarget 应返回实际 Git 分支 other-branch，
+	//    RemoveVerified 核验不匹配时返回 ErrTargetChanged 并保护目录与分支；匹配后才允许删除。
+	runGit(t, resBusy.Active.Path, "checkout", "-b", "other-branch")
+	runGit(t, resBusy.Active.Path, "add", "dirty.txt")
+	runGit(t, resBusy.Active.Path, "commit", "-m", "commit on other-branch")
+
+	info, err := mgr2.InspectTarget(ctx, "busy-wt")
+	if err != nil {
+		t.Fatalf("InspectTarget after branch switch error: %v", err)
+	}
+	if info.LockedByOther {
+		t.Fatal("释放锁后 LockedByOther 应为 false")
+	}
+	if info.Branch != "other-branch" {
+		t.Fatalf("InspectTarget.Branch = %q, want other-branch", info.Branch)
+	}
+	if !info.Status.HasChanges() {
+		t.Fatalf("switched branch with commit must report HasChanges=true, got %+v", info.Status)
+	}
+
+	// 传入过期分支名 eicode/busy-wt 必须被 ErrTargetChanged 拦截，不得误删 other-branch 或目录
+	if err := mgr2.RemoveVerified(ctx, "busy-wt", BranchName("busy-wt"), CleanupRemoved, true); !errors.Is(err, ErrTargetChanged) {
+		t.Fatalf("RemoveVerified with stale expected branch = %v, want ErrTargetChanged", err)
+	}
+	if _, err := os.Stat(resBusy.Active.Path); err != nil {
+		t.Fatalf("目标变化被拦截后目录必须保留: %v", err)
+	}
+	if !branchExists(ctx, repo, "other-branch") {
+		t.Fatal("目标变化被拦截后 other-branch 必须保留")
+	}
+
+	// 传入经核验的实际分支 other-branch 才允许执行删除
+	if err := mgr2.RemoveVerified(ctx, "busy-wt", "other-branch", CleanupRemoved, true); err != nil {
+		t.Fatalf("RemoveVerified with verified branch error: %v", err)
+	}
+	if _, err := os.Stat(resBusy.Active.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("核验通过后目录应已删除: %v", err)
+	}
+	if branchExists(ctx, repo, "other-branch") {
+		t.Fatal("核验通过后 other-branch 应已删除")
+	}
+}
+
+
