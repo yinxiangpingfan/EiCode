@@ -29,7 +29,10 @@ func (c *ChatApp) commandActions() command.Actions {
 		ValidMode:         func(s string) bool { _, ok := perm.ParseMode(s); return ok },
 		PermissionsReport: c.permissionsReport, StatusReport: c.statusReport, HooksReport: c.hooksReport,
 		Trust: c.trustProject, Skip: c.skipTrustPrompt, Memory: c.memoryPrompt,
-		MCPReport: c.mcpReport, MCPLogin: c.mcpLogin, MCPLogout: c.mcpLogout, Exit: c.exit,
+		MCPReport: c.mcpReport, MCPLogin: c.mcpLogin, MCPLogout: c.mcpLogout,
+		WorktreeList: c.worktreeListReport, WorktreeEnter: c.worktreeEnterCommand,
+		WorktreeExit: c.worktreeExitCommand, WorktreeRemove: c.worktreeRemoveCommand,
+		WorktreePrune: c.worktreePruneCommand, Exit: c.exit,
 	}
 }
 
@@ -105,6 +108,7 @@ func (c *ChatApp) memoryPrompt() {
 }
 
 func (c *ChatApp) exit() {
+	c.dismissWorktreePrompt()
 	if c.app != nil {
 		c.app.Stop()
 	}
@@ -150,6 +154,13 @@ func (c *ChatApp) statusReport() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "会话: %s · %s · %s\n", c.provider, c.model, shortID(c.session.ID))
 	fmt.Fprintf(&b, "目录: %s\n", c.session.Cwd)
+	if c.wt != nil {
+		if act := c.wt.Active(); act != nil {
+			fmt.Fprintf(&b, "Worktree: %s (分支 %s) · %s\n", act.Name, act.Branch, act.Path)
+		} else {
+			b.WriteString("Worktree: 未激活（主仓库）\n")
+		}
+	}
 	fmt.Fprintf(&b, "权限档位: %s", c.mode)
 	if c.engine == nil {
 		b.WriteString(" · 信任: 引擎未启用\n")

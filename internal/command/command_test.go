@@ -405,3 +405,73 @@ func TestHooksCommand(t *testing.T) {
 		t.Fatalf("应提示用法: %v", env.notices)
 	}
 }
+
+func TestWorktreeCommand(t *testing.T) {
+	var calls []string
+	r := Builtins(Actions{
+		WorktreeList: func() string {
+			calls = append(calls, "list")
+			return "主仓库: /repo\n托管 Worktree（共 1 个）"
+		},
+		WorktreeEnter:  func(name string) { calls = append(calls, "enter:"+name) },
+		WorktreeExit:   func() { calls = append(calls, "exit") },
+		WorktreeRemove: func(name string) { calls = append(calls, "remove:"+name) },
+		WorktreePrune:  func() { calls = append(calls, "prune") },
+	})
+
+	spec, ok := r.Lookup("wt")
+	if !ok || spec.Name != "worktree" || spec.Mode != UI {
+		t.Fatalf("/wt 应指向 worktree(UI): %+v %v", spec, ok)
+	}
+
+	valid := []struct {
+		draft string
+		want  string
+	}{
+		{"/worktree", "list"},
+		{"/WT list", "list"},
+		{"/wt enter", "enter:"},
+		{"/worktree enter feat-a", "enter:feat-a"},
+		{"/wt exit", "exit"},
+		{"/worktree remove feat-a", "remove:feat-a"},
+		{"/wt prune", "prune"},
+	}
+	for _, tc := range valid {
+		calls = nil
+		env := newEnv(r)
+		out := Dispatch(r, env, tc.draft)
+		if !out.Action || out.Sent || len(env.submitted) != 0 {
+			t.Fatalf("%q 应作为本地命令执行: %+v submitted=%v", tc.draft, out, env.submitted)
+		}
+		if len(calls) != 1 || calls[0] != tc.want {
+			t.Fatalf("%q 调用 = %v, want [%s]", tc.draft, calls, tc.want)
+		}
+		if tc.want == "list" && (len(env.notices) != 1 || !strings.Contains(env.notices[0], "主仓库")) {
+			t.Fatalf("%q 应输出列表通知: %v", tc.draft, env.notices)
+		}
+	}
+
+	// 子命令大小写敏感且多余/缺失参数按用法错误回退给模型。
+	invalid := []string{
+		"/worktree ENTER feat-a",
+		"/wt List",
+		"/wt remove",
+		"/wt remove a b",
+		"/wt enter a b",
+		"/wt exit extra",
+		"/wt prune extra",
+		"/wt unknown",
+	}
+	for _, draft := range invalid {
+		calls = nil
+		env := newEnv(r)
+		out := Dispatch(r, env, draft)
+		if out.Action || !out.Sent || len(calls) != 0 || len(env.submitted) != 1 || env.submitted[0] != draft {
+			t.Fatalf("非法参数 %q 应回退且不执行: out=%+v calls=%v submitted=%v", draft, out, calls, env.submitted)
+		}
+		if len(env.notices) != 1 || !strings.Contains(env.notices[0], "/worktree") {
+			t.Fatalf("非法参数 %q 应提示用法: %v", draft, env.notices)
+		}
+	}
+}
+

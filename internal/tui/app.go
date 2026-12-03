@@ -127,6 +127,9 @@ type ChatApp struct {
 	timeGapNoted  bool                                                        // 本次打开已提示过时间跨度
 	summaryTurns  int                                                         // 本会话已完成轮次数(摘要节奏用)
 	firstUser     string                                                      // 首条用户文本(摘要用)
+	wt            WorktreeController                                          // 可为 nil:非 Git 或未装配
+	pendingWT     *worktreeConfirm                                            // Worktree 退出/删除单键保护确认卡
+	wtPrompts     chan WorktreePromptRequest                                  // 后台工具(exit_worktree)向 TUI 主循环请求的退出确认通道
 }
 
 type preparedTurn struct {
@@ -186,6 +189,7 @@ func New(a *agent.Agent, session *store.Session, engine *perm.Engine, maxModelCa
 		engine: engine, mode: mode, maxCalls: maxModelCalls,
 		approval: make(map[string]int), mcpNotified: map[string]bool{}, firstTurn: true,
 		notices: make(chan string, 16), loginDone: make(chan loginResult, 1),
+		wtPrompts: make(chan WorktreePromptRequest, 1),
 	}
 	if session != nil {
 		c.SetRuntimeModel(session.Provider, session.Model)
@@ -238,7 +242,13 @@ func (c *ChatApp) Render(app *tui.App) *tui.Element {
 }
 
 func (c *ChatApp) title() string {
-	return fmt.Sprintf("%s · %s · 会话 %s", c.provider, c.model, c.session.ID[:min(6, len(c.session.ID))])
+	base := fmt.Sprintf("%s · %s · 会话 %s", c.provider, c.model, c.session.ID[:min(6, len(c.session.ID))])
+	if c.wt != nil {
+		if act := c.wt.Active(); act != nil {
+			return fmt.Sprintf("%s · [wt:%s · %s]", base, act.Name, act.Branch)
+		}
+	}
+	return base
 }
 
 // LoadHistory restores display entries without starting a model request.
@@ -638,14 +648,22 @@ func (c *ChatApp) resumeCommand(arg string) {
 
 // switchSession 切到另一个会话对象:重载历史、重建压缩状态与估算基线。
 func (c *ChatApp) switchSession(s *store.Session, msg string) {
+	c.dismissWorktreePrompt()
 	if c.session != nil {
 		c.session.Close()
 	}
 	c.session = s
+	var wtMsg string
+	if c.wt != nil {
+		wtMsg = c.wt.OnSessionSwitch(s)
+	}
 	c.resetSessionState()
 	c.LoadHistory()
 	if c.sessionHook != nil { // hook:session_start(resume)
 		c.sessionHook(s.ID, "resume")
+	}
+	if wtMsg != "" {
+		c.notice(wtMsg)
 	}
 	if msg != "" {
 		c.notice(msg)
@@ -887,6 +905,9 @@ func (c *ChatApp) sealReply() {
 }
 
 func (c *ChatApp) finishStream() {
+	if c.pendingWT != nil && c.pendingWT.kind == "tool_exit" {
+		c.dismissWorktreePrompt()
+	}
 	c.compacting = false
 	c.turnCompactions = nil
 	c.turn, c.preparing = nil, nil
@@ -985,6 +1006,9 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 	case agent.EventTurnDone:
 		saveErr := c.saveTurn(ev)
 		c.finishStream()
+		if c.wt != nil {
+			c.wt.OnTurnDone()
+		}
 		c.observeMemory(ev)
 		if saveErr == nil {
 			c.maybeSummarize(ev)
@@ -1165,17 +1189,32 @@ func (c *ChatApp) Run() error {
 			c.drainNotices() // 授权链接先于结果通知显示
 			c.onLoginDone(r.name, r.err)
 			app.Render()
+		case req := <-c.wtPrompts:
+			flushDelta()
+			c.openToolWorktreePrompt(req)
+			app.Render()
 		case ev := <-app.Events():
 			switch e := ev.(type) {
 			case pasteEvent:
 				if !c.busy() && c.editor.IsFocused() && e.text != "" {
 					c.dismissMemoryPrompt()
+					if c.pendingWT != nil && c.pendingWT.kind != "tool_exit" {
+						c.dismissWorktreePrompt()
+					}
 					c.closeCompletion()
 					typed.WriteString(e.text)
 				}
 				continue
 			case tui.KeyEvent:
 				r, insert := inputRune(e)
+				if c.pendingWT != nil && typed.Len() == 0 {
+					isEsc := e.Is(tui.KeyEscape, tui.ModNone)
+					if (isEsc && c.handleWorktreeKey(27, true)) || (insert && c.handleWorktreeKey(r, false)) {
+						flushDelta()
+						app.Render()
+						continue
+					}
+				}
 				if c.turn != nil && len(c.approvalQ) > 0 && strings.TrimSpace(c.editor.Text()) == "" &&
 					insert && (r == 'y' || r == 'a' || r == 'n') {
 					flushDelta()
