@@ -800,4 +800,228 @@ func TestInspectTargetVerifiedBranchLockAndRemoveVerified(t *testing.T) {
 	}
 }
 
+func TestReusedBranchDetachedMainHeadSetsAheadUnknown(t *testing.T) {
+	repo := initTestRepo(t)
+	ctx := context.Background()
+
+	mgr, err := NewManager(ctx, repo, "", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 创建 Worktree 并提交一条独占提交，随后删除目录但保留分支（CleanupBranchKept）
+	res1, err := mgr.Enter(ctx, "reused-br", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res1.CreatedDir || !res1.CreatedBranch {
+		t.Fatalf("首次创建应返回 CreatedDir=true CreatedBranch=true, got %+v", res1)
+	}
+	writeFile(t, filepath.Join(res1.Active.Path, "feat.txt"), "unique work\n", 0o644)
+	runGit(t, res1.Active.Path, "add", "feat.txt")
+	runGit(t, res1.Active.Path, "commit", "-m", "unique commit")
+	uniqueSHA := strings.TrimSpace(runGit(t, res1.Active.Path, "rev-parse", "HEAD"))
+
+	if _, err := mgr.Exit(ctx, CleanupBranchKept, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 主仓库切到该提交形成 detached HEAD 后再重入同名分支：
+	//    绝不能用主仓库当前 HEAD 充当 base_commit（否则 ahead=0 会被误判干净删掉提交！）
+	runGit(t, repo, "checkout", "--detach", uniqueSHA)
+	res2, err := mgr.Enter(ctx, "reused-br", "slash")
+	if err != nil {
+		t.Fatalf("重入保留分支失败: %v", err)
+	}
+	if !res2.CreatedDir || res2.CreatedBranch {
+		t.Fatalf("复用已有分支重入应返回 CreatedDir=true CreatedBranch=false, got %+v", res2)
+	}
+	if res2.Active.BaseCommit != "" {
+		t.Fatalf("主仓库 detached HEAD 下复用分支 BaseCommit 必须为空（AheadUnknown），实际 %q", res2.Active.BaseCommit)
+	}
+	st, err := mgr.InspectActive(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.AheadUnknown || !st.HasChanges() {
+		t.Fatalf("detached HEAD 复用分支必须保守标记 AheadUnknown=true/HasChanges=true，got %+v", st)
+	}
+	if _, err := mgr.Exit(ctx, CleanupRemoved, false); err == nil {
+		t.Fatal("AheadUnknown 时非强制删除必须拒绝并返回错误")
+	}
+	if !branchExists(ctx, repo, BranchName("reused-br")) {
+		t.Fatal("ErrNotClean 后分支必须完好保留")
+	}
+
+	// 3. 主仓库切回 main 分支后再次保留分支重入：应以 merge-base(main, eicode/reused-br) 为基准准确识别 Ahead=1
+	if _, err := mgr.Exit(ctx, CleanupBranchKept, false); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "checkout", "main")
+	res3, err := mgr.Enter(ctx, "reused-br", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainSHA := strings.TrimSpace(runGit(t, repo, "rev-parse", "main"))
+	if res3.Active.BaseCommit != mainSHA {
+		t.Fatalf("主仓库在 main 上复用分支时 BaseCommit = %q, want merge-base %q", res3.Active.BaseCommit, mainSHA)
+	}
+	st3, err := mgr.InspectActive(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st3.AheadUnknown || st3.Ahead != 1 || !st3.HasChanges() {
+		t.Fatalf("复用含 1 个领先提交分支的状态应为 Ahead=1 AheadUnknown=false，got %+v", st3)
+	}
+	if _, err := mgr.Exit(ctx, CleanupRemoved, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnterExistingReverifiesAfterLock(t *testing.T) {
+	repo := initTestRepo(t)
+	ctx := context.Background()
+
+	mgr, err := NewManager(ctx, repo, "", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 场景 1：Restore 路径在获锁前目录被外部删除+prune，获锁后必须复核并返回 ErrNotFound 且不重写元数据
+	res1, err := mgr.Enter(ctx, "race-restore", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt1Path := res1.Active.Path
+	if _, err := mgr.Exit(ctx, CleanupKept, false); err != nil {
+		t.Fatal(err)
+	}
+	mgr.onEnterExistingBeforeLock = func(name string) {
+		_ = os.RemoveAll(wt1Path)
+		_ = os.Remove(metaFilePath(repo, name))
+		runGit(t, repo, "worktree", "prune")
+	}
+	if _, err := mgr.Restore(ctx, "race-restore", wt1Path); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Restore 获锁前被外部删除应返回 ErrNotFound，实际: %v", err)
+	}
+	mgr.onEnterExistingBeforeLock = nil
+	if mgr.Active() != nil {
+		t.Fatalf("Restore 失败后 Active 必须为空，got %+v", mgr.Active())
+	}
+	if _, err := os.Stat(metaFilePath(repo, "race-restore")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Restore 失败后绝不能重写已删除的元数据文件: %v", err)
+	}
+
+	// 场景 2：Enter 复用路径在获锁前目录被外部删除+prune，同样必须返回 ErrNotFound 且不留脏元数据
+	res2, err := mgr.Enter(ctx, "race-enter", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt2Path := res2.Active.Path
+	if _, err := mgr.Exit(ctx, CleanupKept, false); err != nil {
+		t.Fatal(err)
+	}
+	mgr.onEnterExistingBeforeLock = func(name string) {
+		_ = os.RemoveAll(wt2Path)
+		_ = os.Remove(metaFilePath(repo, name))
+		runGit(t, repo, "worktree", "prune")
+	}
+	if _, err := mgr.Enter(ctx, "race-enter", "slash"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Enter 复用路径获锁前被外部删除应返回 ErrNotFound，实际: %v", err)
+	}
+	mgr.onEnterExistingBeforeLock = nil
+	if mgr.Active() != nil {
+		t.Fatalf("Enter 复用失败后 Active 必须为空，got %+v", mgr.Active())
+	}
+	if _, err := os.Stat(metaFilePath(repo, "race-enter")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Enter 复用失败后绝不能重写元数据: %v", err)
+	}
+}
+
+func TestExitDetachedBranchCleanupAfterCancelAndCheckBranchExistsError(t *testing.T) {
+	repo := initTestRepo(t)
+	ctx := context.Background()
+
+	// 1. checkBranchExists 必须区分“分支不存在”与“ctx 取消/执行失败”
+	if exists, err := checkBranchExists(ctx, repo, "eicode/does-not-exist"); err != nil || exists {
+		t.Fatalf("missing branch: exists=%v err=%v, want false nil", exists, err)
+	}
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	if exists, err := checkBranchExists(canceledCtx, repo, "main"); err == nil || exists {
+		t.Fatalf("canceled checkBranchExists: exists=%v err=%v, want false non-nil error", exists, err)
+	}
+
+	// 2. Exit 删除目录后调用方 ctx 立即取消：删分支阶段应使用 detached ctx 继续清理，不遗留孤立分支或误报 CleanupRemoved
+	mgr, err := NewManager(ctx, repo, "", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr.Enter(ctx, "cancel-exit", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exitCtx, cancelExit := context.WithCancel(ctx)
+	defer cancelExit()
+	mgr.onExitAfterRemoveDir = func(string) {
+		cancelExit()
+	}
+	exitRes, exitErr := mgr.Exit(exitCtx, CleanupRemoved, false)
+	mgr.onExitAfterRemoveDir = nil
+	if exitErr != nil {
+		t.Fatalf("目录删除后 ctx 取消时 detached 分支清理应成功，实际 err=%v res=%+v", exitErr, exitRes)
+	}
+	if exitRes == nil || exitRes.Cleanup != CleanupRemoved {
+		t.Fatalf("expected CleanupRemoved, got %+v", exitRes)
+	}
+	if branchExists(ctx, repo, res.Active.Branch) {
+		t.Fatalf("CleanupRemoved 返回后分支 %s 绝不能仍残留", res.Active.Branch)
+	}
+	if mgr.Active() != nil {
+		t.Fatalf("Exit 后 Active 必须为空，got %+v", mgr.Active())
+	}
+}
+
+func TestRestoreRevalidatesAlreadyActiveWorktree(t *testing.T) {
+	repo := initTestRepo(t)
+	ctx := context.Background()
+
+	mgr, err := NewManager(ctx, repo, "", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 活跃 Worktree 目录被外部删除后，再次 Restore 同名绝不能直接复用缓存状态，必须返回 ErrNotFound 并释放锁
+	res, err := mgr.Enter(ctx, "active-vanish", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtPath := res.Active.Path
+	if err := os.RemoveAll(wtPath); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "worktree", "prune")
+
+	if _, err := mgr.Restore(ctx, "active-vanish", wtPath); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("外部删目录后同进程 Restore 应返回 ErrNotFound，实际: %v", err)
+	}
+	if mgr.Active() != nil {
+		t.Fatalf("Restore 校验失败后必须释放活跃锁，got %+v", mgr.Active())
+	}
+
+	// 2. 活跃 Worktree 的 recordedPath 与托管路径不匹配时，同样不能走捷径，必须拒绝并释放锁
+	res2, err := mgr.Enter(ctx, "active-mismatch", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongPath := filepath.Join(repo, "not-this-worktree")
+	if _, err := mgr.Restore(ctx, res2.Active.Name, wrongPath); err == nil {
+		t.Fatal("recordedPath 不匹配时 Restore 必须失败")
+	}
+	if mgr.Active() != nil {
+		t.Fatalf("recordedPath 校验失败后必须释放活跃锁，got %+v", mgr.Active())
+	}
+}
+
+
 

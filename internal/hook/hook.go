@@ -51,17 +51,23 @@ const (
 // asyncLimit 每会话的异步并发上限,超出排队。
 const asyncLimit = 8
 
-// Engine 规则引擎。零值不可用,经 New 构造。
-type Engine struct {
-	cwd   string
-	paths Paths
-	opts  Options
-
-	mu      sync.RWMutex
+type engineSnapshot struct {
+	cwd     string
+	paths   Paths
 	user    *layer
 	project *layer
 	byEvent map[Event][]*rule // 用户级在前、项目级在后
-	runSink func(Run)
+}
+
+// Engine 规则引擎。零值不可用,经 New 构造。
+type Engine struct {
+	opts Options
+
+	loadMu                sync.Mutex // 串行化 Reload / Rebind，避免较慢的旧重载覆盖新工作区快照
+	mu                    sync.RWMutex
+	snap                  *engineSnapshot
+	runSink               func(Run)
+	onReloadBeforePublish func() // 仅用于单元测试模拟加载完成前触发 Fire 的并发窗口
 
 	qMu       sync.Mutex
 	queue     []Reminder
@@ -77,8 +83,15 @@ type Engine struct {
 // New 构造并加载两层文件;加载错误记在 Summaries 里,不阻止构造。
 func New(cwd string, paths Paths, opts Options) *Engine {
 	e := &Engine{
-		cwd: cwd, paths: paths, opts: opts,
-		byEvent: map[Event][]*rule{}, asyncSem: make(chan struct{}, asyncLimit),
+		opts: opts,
+		snap: &engineSnapshot{
+			cwd:     cwd,
+			paths:   paths,
+			user:    &layer{name: "user", path: paths.User},
+			project: &layer{name: "project", path: paths.Project},
+			byEvent: map[Event][]*rule{},
+		},
+		asyncSem: make(chan struct{}, asyncLimit),
 		onceDone: map[string]map[string]bool{},
 	}
 	e.Reload()
@@ -89,28 +102,37 @@ func New(cwd string, paths Paths, opts Options) *Engine {
 func (e *Engine) Cwd() string {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.cwd
+	return e.snap.cwd
 }
 
-// Rebind 动态切换 hook 命令执行目录与项目级 hooks.yaml 路径，并立即重载；
+// Rebind 动态切换 hook 命令执行目录与项目级 hooks.yaml 路径，加载完毕后将目录与规则索引作为单一快照原子发布；
 // 投递队列与 once 计数保留。
 func (e *Engine) Rebind(cwd, projectDir string) {
-	e.mu.Lock()
-	e.cwd = cwd
+	e.loadMu.Lock()
+	defer e.loadMu.Unlock()
+	e.mu.RLock()
+	paths := e.snap.paths
+	e.mu.RUnlock()
 	if projectDir != "" {
-		e.paths.Project = filepath.Join(projectDir, ".eicode", "hooks.yaml")
+		paths.Project = filepath.Join(projectDir, ".eicode", "hooks.yaml")
 	} else {
-		e.paths.Project = ""
+		paths.Project = ""
 	}
-	e.mu.Unlock()
-	e.Reload()
+	e.loadAndPublishLocked(cwd, paths)
 }
 
 // Reload 重新加载两层文件(启动、/trust、Worktree 切换与 /hooks reload 时调用);投递队列与 once 计数保留。
 func (e *Engine) Reload() {
+	e.loadMu.Lock()
+	defer e.loadMu.Unlock()
 	e.mu.RLock()
-	paths := e.paths
+	cwd := e.snap.cwd
+	paths := e.snap.paths
 	e.mu.RUnlock()
+	e.loadAndPublishLocked(cwd, paths)
+}
+
+func (e *Engine) loadAndPublishLocked(cwd string, paths Paths) {
 	ids := map[string]string{}
 	user := loadLayer(paths.User, "user", ids)
 	var project *layer
@@ -123,8 +145,18 @@ func (e *Engine) Reload() {
 	for _, r := range append(append([]*rule{}, user.rules...), project.rules...) {
 		idx[r.Event] = append(idx[r.Event], r)
 	}
+	if e.onReloadBeforePublish != nil {
+		e.onReloadBeforePublish()
+	}
+	next := &engineSnapshot{
+		cwd:     cwd,
+		paths:   paths,
+		user:    user,
+		project: project,
+		byEvent: idx,
+	}
 	e.mu.Lock()
-	e.user, e.project, e.byEvent = user, project, idx
+	e.snap = next
 	e.mu.Unlock()
 }
 
@@ -133,8 +165,9 @@ func (e *Engine) trusted() bool { return e.opts.Trusted != nil && e.opts.Trusted
 // Summaries 两层的状态(user 在前),供 /hooks 与启动提示。
 func (e *Engine) Summaries() []LayerSummary {
 	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return []LayerSummary{e.summary(e.user), e.summary(e.project)}
+	snap := e.snap
+	e.mu.RUnlock()
+	return []LayerSummary{e.summary(snap.user), e.summary(snap.project)}
 }
 
 func (e *Engine) summary(l *layer) LayerSummary {
@@ -169,8 +202,9 @@ func (e *Engine) SetRunSink(fn func(Run)) {
 // RulesFor 事件上的规则数(测试与 /hooks 用)。
 func (e *Engine) RulesFor(ev Event) int {
 	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return len(e.byEvent[ev])
+	snap := e.snap
+	e.mu.RUnlock()
+	return len(snap.byEvent[ev])
 }
 
 // Fire 触发一个事件。app_start 与 session_start 在后台执行、立即返回零值;
@@ -188,9 +222,10 @@ func (e *Engine) Fire(ctx context.Context, ev Event, c Context) Outcome {
 		}
 	}
 	e.mu.RLock()
-	rules := e.byEvent[ev]
-	cwd := e.cwd
+	snap := e.snap
 	e.mu.RUnlock()
+	rules := snap.byEvent[ev]
+	cwd := snap.cwd
 	if len(rules) == 0 {
 		return Outcome{}
 	}

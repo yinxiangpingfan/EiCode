@@ -70,11 +70,19 @@ func (c *ChatApp) setMode(m perm.Mode, msg string) {
 
 // newSession starts a draft without creating an archive or sending to the model.
 func (c *ChatApp) newSession() {
-	if err := c.session.NewDraft(c.provider, c.model); err != nil {
-		logx.Dev().Info("关闭旧会话文件失败", "err", err.Error())
+	c.dismissWorktreePrompt()
+	reset := func() {
+		if err := c.session.NewDraft(c.provider, c.model); err != nil {
+			logx.Dev().Info("关闭旧会话文件失败", "err", err.Error())
+		}
+		c.chat = transcript{follow: true}
+		c.resetSessionState()
 	}
-	c.chat = transcript{follow: true}
-	c.resetSessionState()
+	if c.wt != nil {
+		c.wt.OnNewSession(reset)
+	} else {
+		reset()
+	}
 	c.setStatus("已开启新会话")
 }
 

@@ -212,9 +212,64 @@ func CheckBranchName(ctx context.Context, mainRoot, branch string) error {
 	return nil
 }
 
+// checkBranchExists 区分分支确实不存在（返回 false, nil）与 Git 查询失败/被取消（返回 false, err）。
+func checkBranchExists(ctx context.Context, mainRoot, branch string) (bool, error) {
+	if strings.TrimSpace(branch) == "" {
+		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, gitCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "git", "-C", mainRoot, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err == nil {
+		return true, nil
+	}
+	if runCtx.Err() != nil {
+		return false, fmt.Errorf("检查分支 %s 失败: %w", branch, runCtx.Err())
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" || strings.Contains(msg, "not a valid ref") {
+			return false, nil
+		}
+	}
+	msg := strings.TrimSpace(stderr.String())
+	if msg != "" {
+		return false, fmt.Errorf("检查分支 %s 失败: %s", branch, msg)
+	}
+	return false, fmt.Errorf("检查分支 %s 失败: %w", branch, err)
+}
+
 func branchExists(ctx context.Context, mainRoot, branch string) bool {
-	_, err := gitOutput(ctx, mainRoot, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	ok, err := checkBranchExists(ctx, mainRoot, branch)
+	return err == nil && ok
+}
+
+func commitExists(ctx context.Context, mainRoot, commit string) bool {
+	commit = strings.TrimSpace(commit)
+	if commit == "" {
+		return false
+	}
+	_, err := gitOutput(ctx, mainRoot, "rev-parse", "--verify", "--quiet", commit+"^{commit}")
 	return err == nil
+}
+
+func resolveBranchCommit(ctx context.Context, mainRoot, branch string) (string, error) {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return "", errors.New("分支名为空")
+	}
+	out, err := gitOutput(ctx, mainRoot, "rev-parse", "--verify", "refs/heads/"+branch)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
 }
 
 func branchAtCommit(ctx context.Context, mainRoot, branch, commit string) bool {

@@ -32,6 +32,7 @@ type fakeWorktreeController struct {
 	turnDone         int
 	switchCalls      []*store.Session
 	switchNotice     string
+	newSessionCalls  int
 	enterErr         error
 	exitErr          error
 	removeErr        error
@@ -110,6 +111,13 @@ func (f *fakeWorktreeController) OnTurnDone() { f.turnDone++ }
 func (f *fakeWorktreeController) OnSessionSwitch(session *store.Session) string {
 	f.switchCalls = append(f.switchCalls, session)
 	return f.switchNotice
+}
+
+func (f *fakeWorktreeController) OnNewSession(reset func()) {
+	f.newSessionCalls++
+	if reset != nil {
+		reset()
+	}
 }
 
 func TestWorktreeTitleBadgeAndStatusReport(t *testing.T) {
@@ -807,4 +815,21 @@ func (n *noticeSwitchingController) OnSessionSwitch(s *store.Session) string {
 	}
 	return n.fakeWorktreeController.OnSessionSwitch(s)
 }
+
+func TestWorktreeNewSessionCallsOnNewSession(t *testing.T) {
+	c, _ := newTrustTestApp(t, true, false)
+	wt := &fakeWorktreeController{mainRepo: "/repo"}
+	c.SetWorktree(wt)
+	c.pendingWT = &worktreeConfirm{kind: "exit", name: "wt-x"}
+
+	c.newSession()
+
+	if wt.newSessionCalls != 1 {
+		t.Fatalf("newSession 应通过 wt.OnNewSession 串行重置会话，实际调用次数=%d", wt.newSessionCalls)
+	}
+	if c.pendingWT != nil {
+		t.Fatal("newSession 应关闭残留的 Worktree 退出确认卡")
+	}
+}
+
 

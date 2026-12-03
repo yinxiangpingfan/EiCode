@@ -210,6 +210,13 @@ func (a *Agent) EnqueueNotice(text string) {
 	a.mu.Unlock()
 }
 
+// ClearNotices 清空尚未投递的待注入补充消息队列（供会话切换提交边界防止旧操作提醒串写）。
+func (a *Agent) ClearNotices() {
+	a.mu.Lock()
+	a.pendingNotices = nil
+	a.mu.Unlock()
+}
+
 func (a *Agent) drainNotices() []string {
 	a.mu.Lock()
 	if len(a.pendingNotices) == 0 {

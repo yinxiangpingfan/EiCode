@@ -35,10 +35,12 @@ type Active struct {
 
 // EnterResult 描述进入或恢复 Worktree 的结果与初始化告警。
 type EnterResult struct {
-	Active   Active
-	Reused   bool
-	Init     InitReport
-	Warnings []string
+	Active        Active
+	Reused        bool // 是否复用了已存在的 Worktree 目录
+	CreatedDir    bool // 本次 Enter 是否新建了 Worktree 目录
+	CreatedBranch bool // 本次 Enter 是否新建了 Git 分支
+	Init          InitReport
+	Warnings      []string
 }
 
 // ExitResult 描述退出 Worktree 的结果。
@@ -85,7 +87,9 @@ type Manager struct {
 	active     *Active
 	activeLock *Lock
 
-	onPruneBeforeLock func(name string) // 仅用于单元测试模拟加锁前竞态窗口
+	onPruneBeforeLock         func(name string) // 仅用于单元测试模拟加锁前竞态窗口
+	onEnterExistingBeforeLock func(name string) // 仅用于单元测试模拟复用取锁前竞态窗口
+	onExitAfterRemoveDir      func(name string) // 仅用于单元测试模拟目录删除后、分支确认前的取消窗口
 }
 
 // NewManager 构造主仓库的 Worktree Manager；非 Git 目录返回 ErrNotGitRepo。
@@ -174,10 +178,10 @@ func (m *Manager) Enter(ctx context.Context, name, createdBy string) (*EnterResu
 	}
 
 	canonTarget := canonicalPath(wtPath)
-	// 情况 1：同名托管 Worktree 已存在且已登记 → 校验锁并复用进入
+	// 情况 1：同名托管 Worktree 已存在且已登记 → 取锁后重新核验目录与登记并复用进入
 	if reg, exists := registered[canonTarget]; exists && !reg.Prunable {
 		if _, statErr := os.Stat(wtPath); statErr == nil {
-			return m.enterExistingLocked(ctx, name, wtPath, reg, now)
+			return m.enterExistingLocked(ctx, name, wtPath, now)
 		}
 	}
 
@@ -211,7 +215,11 @@ func (m *Manager) Enter(ctx context.Context, name, createdBy string) (*EnterResu
 		return nil, err
 	}
 
-	reusedBranch := branchExists(ctx, m.repo.MainRoot, branch)
+	reusedBranch, err := checkBranchExists(ctx, m.repo.MainRoot, branch)
+	if err != nil {
+		lock.Release()
+		return nil, err
+	}
 	var addArgs []string
 	if reusedBranch {
 		addArgs = []string{"worktree", "add", wtPath, branch}
@@ -225,12 +233,16 @@ func (m *Manager) Enter(ctx context.Context, name, createdBy string) (*EnterResu
 
 	baseCommit := mainHead
 	if reusedBranch {
-		// 复用已有分支（如选 b 保留分支后同名重入）绝不能以保留分支的 HEAD 作新基线，
-		// 优先保留原元数据中的清理基线，否则退回与主仓库 HEAD 的 merge-base；无法验证基线时留空禁止自动删分支。
-		if oldMeta, err := readMetadata(m.repo.MainRoot, name); err == nil && oldMeta.BaseCommit != "" {
+		// 复用已有分支（如选 b 保留分支后同名重入）绝不能以保留分支顶端或主仓库 detached HEAD 作新基线：
+		// 仅从已验证存在的原元数据 base_commit 或主仓库持久分支（非 detached HEAD 且非目标分支本身）的 merge-base 推导，
+		// 无法验证时留空（触发 AheadUnknown）以禁止自动删分支。
+		baseCommit = ""
+		if oldMeta, err := readMetadata(m.repo.MainRoot, name); err == nil && commitExists(ctx, m.repo.MainRoot, oldMeta.BaseCommit) {
 			baseCommit = oldMeta.BaseCommit
-		} else {
-			baseCommit = mergeBase(ctx, m.repo.MainRoot, mainHead, branch)
+		} else if origBranch != "" && origBranch != branch {
+			if mainBranchCommit, err := resolveBranchCommit(ctx, m.repo.MainRoot, origBranch); err == nil {
+				baseCommit = mergeBase(ctx, m.repo.MainRoot, mainBranchCommit, branch)
+			}
 		}
 	} else if newHead, err := HeadCommit(ctx, wtPath); err == nil && newHead != "" {
 		baseCommit = newHead
@@ -270,14 +282,44 @@ func (m *Manager) Enter(ctx context.Context, name, createdBy string) (*EnterResu
 	m.active = &act
 	m.activeLock = lock
 	logx.Usage().Info("worktree enter", "name", name, "branch", branch, "path", act.Path)
-	return &EnterResult{Active: act, Reused: false, Init: initRep, Warnings: warnings}, nil
+	return &EnterResult{
+		Active:        act,
+		Reused:        false,
+		CreatedDir:    true,
+		CreatedBranch: !reusedBranch,
+		Init:          initRep,
+		Warnings:      warnings,
+	}, nil
 }
 
-func (m *Manager) enterExistingLocked(ctx context.Context, name, wtPath string, reg RegisteredWorktree, now time.Time) (*EnterResult, error) {
+func (m *Manager) enterExistingLocked(ctx context.Context, name, wtPath string, now time.Time) (*EnterResult, error) {
+	if m.onEnterExistingBeforeLock != nil {
+		m.onEnterExistingBeforeLock(name)
+	}
 	lock, err := tryAcquireLock(m.repo.MainRoot, name)
 	if err != nil {
 		return nil, err
 	}
+	// 取得同名锁后重新核验目录存在性与 Git Worktree 登记，防止预检后被他进程清理留下失效目标。
+	if _, statErr := os.Stat(wtPath); statErr != nil {
+		lock.Release()
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %s", ErrNotFound, name)
+		}
+		return nil, statErr
+	}
+	registered, err := ListRegistered(ctx, m.repo.MainRoot)
+	if err != nil {
+		lock.Release()
+		return nil, err
+	}
+	canonTarget := canonicalPath(wtPath)
+	reg, ok := registered[canonTarget]
+	if !ok || reg.Prunable {
+		lock.Release()
+		return nil, fmt.Errorf("路径 %s 未登记为当前仓库的有效 Git Worktree", wtPath)
+	}
+
 	branch := reg.Branch
 	if branch == "" {
 		branch = BranchName(name)
@@ -288,14 +330,14 @@ func (m *Manager) enterExistingLocked(ctx context.Context, name, wtPath string, 
 		// 元数据丢失时保守留空 BaseCommit，避免把已有新提交误判为 ahead=0。
 		meta = Metadata{
 			Name:           name,
-			Path:           canonicalPath(wtPath),
+			Path:           canonTarget,
 			Branch:         branch,
 			BaseCommit:     "",
 			OriginalBranch: origBranch,
 			CreatedAt:      now,
 		}
 	}
-	meta.Path = canonicalPath(wtPath)
+	meta.Path = canonTarget
 	meta.Branch = branch
 	meta.LastActiveAt = now
 	var warnings []string
@@ -313,13 +355,19 @@ func (m *Manager) enterExistingLocked(ctx context.Context, name, wtPath string, 
 	m.active = &act
 	m.activeLock = lock
 	logx.Usage().Info("worktree enter (reused)", "name", name, "branch", branch, "path", act.Path)
-	return &EnterResult{Active: act, Reused: true, Warnings: warnings}, nil
+	return &EnterResult{
+		Active:        act,
+		Reused:        true,
+		CreatedDir:    false,
+		CreatedBranch: false,
+		Warnings:      warnings,
+	}, nil
 }
 
 // Restore 在会话恢复（启动自动恢复 / --resume / /resume）时执行三重身份核验并切入目标 Worktree：
 //  1. 规范化路径位于当前主仓库托管根 .eicode/worktrees/ 内；
-//  2. 在主仓库 git worktree list --porcelain 中合法登记；
-//  3. 成功非阻塞获取 .meta/<name>.lock 独占锁。
+//  2. 在主仓库 git worktree list --porcelain 中合法登记且目录真实存在；
+//  3. 成功非阻塞获取（或已持有并经重新核验的）.meta/<name>.lock 独占锁。
 func (m *Manager) Restore(ctx context.Context, name, recordedPath string) (*EnterResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -327,19 +375,48 @@ func (m *Manager) Restore(ctx context.Context, name, recordedPath string) (*Ente
 	if m.startedInWorktree {
 		return nil, ErrNestedWorktree
 	}
-	// 如果已持锁且正是同一个目标，只需刷新心跳直接返回
+	expectedPath, err := ManagedPath(m.repo.MainRoot, name)
+	if err != nil {
+		if m.active != nil && m.active.Name == name {
+			m.releaseActiveNoTouchLocked()
+		}
+		return nil, err
+	}
+	canonExpected := canonicalPath(expectedPath)
+
+	// 即使当前进程已持有同名锁，仍必须按契约重新核验归档路径、目录存在性与 Git 登记，
+	// 防止目录被外部删除或归档路径伪造后继续在失效目录中工作。
 	if m.active != nil && m.active.Name == name {
+		if recordedPath != "" && canonicalPath(recordedPath) != canonExpected {
+			m.releaseActiveNoTouchLocked()
+			return nil, fmt.Errorf("记录的 Worktree 路径 %s 不属于当前主仓库托管目录", recordedPath)
+		}
+		if _, statErr := os.Stat(expectedPath); statErr != nil {
+			m.releaseActiveNoTouchLocked()
+			if errors.Is(statErr, os.ErrNotExist) {
+				return nil, fmt.Errorf("%w: %s", ErrNotFound, name)
+			}
+			return nil, statErr
+		}
+		registered, regErr := ListRegistered(ctx, m.repo.MainRoot)
+		if regErr != nil {
+			m.releaseActiveNoTouchLocked()
+			return nil, regErr
+		}
+		reg, ok := registered[canonExpected]
+		if !ok || reg.Prunable {
+			m.releaseActiveNoTouchLocked()
+			return nil, fmt.Errorf("路径 %s 未登记为当前仓库的有效 Git Worktree", expectedPath)
+		}
+		if reg.Branch != "" {
+			m.active.Branch = reg.Branch
+		}
 		m.touchLocked(name)
 		return &EnterResult{Active: *m.active, Reused: true}, nil
 	}
 	if m.active != nil {
 		return nil, ErrNestedWorktree
 	}
-	expectedPath, err := ManagedPath(m.repo.MainRoot, name)
-	if err != nil {
-		return nil, err
-	}
-	canonExpected := canonicalPath(expectedPath)
 	if recordedPath != "" && canonicalPath(recordedPath) != canonExpected {
 		return nil, fmt.Errorf("记录的 Worktree 路径 %s 不属于当前主仓库托管目录", recordedPath)
 	}
@@ -357,7 +434,15 @@ func (m *Manager) Restore(ctx context.Context, name, recordedPath string) (*Ente
 	if !ok || reg.Prunable {
 		return nil, fmt.Errorf("路径 %s 未登记为当前仓库的有效 Git Worktree", expectedPath)
 	}
-	return m.enterExistingLocked(ctx, name, expectedPath, reg, m.currentTime())
+	return m.enterExistingLocked(ctx, name, expectedPath, m.currentTime())
+}
+
+func (m *Manager) releaseActiveNoTouchLocked() {
+	if m.activeLock != nil {
+		m.activeLock.Release()
+		m.activeLock = nil
+	}
+	m.active = nil
 }
 
 // TouchActive 原子刷新当前活跃 Worktree 的 last_active_at 心跳（如 TurnDone 时调用）。
@@ -542,24 +627,31 @@ func (m *Manager) Exit(ctx context.Context, mode CleanupMode, force bool) (*Exit
 			return nil, err
 		}
 		removeMetadata(m.repo.MainRoot, act.Name)
-		delForce := force || branchAtCommit(ctx, m.repo.MainRoot, act.Branch, act.BaseCommit)
-		if branchExists(ctx, m.repo.MainRoot, act.Branch) {
-			if err := deleteBranch(ctx, m.repo.MainRoot, act.Branch, delForce); err != nil {
-				// 目录已删除，必须先清理活跃状态与锁，避免留下指向已删除目录的僵尸状态；
-				// 同时返回已降级为 branch_kept 的 ExitResult 供上层落盘退出记录与提示用户。
-				if m.activeLock != nil {
-					m.activeLock.Release()
-					m.activeLock = nil
-				}
-				m.active = nil
-				return &ExitResult{
-					Name:        act.Name,
-					Branch:      act.Branch,
-					Path:        act.Path,
-					Cleanup:     CleanupBranchKept,
-					RestoredCwd: m.repo.MainRoot,
-				}, err
-			}
+		if m.onExitAfterRemoveDir != nil {
+			m.onExitAfterRemoveDir(act.Name)
+		}
+		// 目录已删除，使用独立有界上下文核验与删除分支，避免调用方取消导致把查询失败误判为分支不存在。
+		branchCtx, cancelBranch := detachedBranchCtx(ctx)
+		defer cancelBranch()
+		exists, checkErr := checkBranchExists(branchCtx, m.repo.MainRoot, act.Branch)
+		var branchErr error
+		if checkErr != nil {
+			branchErr = checkErr
+		} else if exists {
+			delForce := force || branchAtCommit(branchCtx, m.repo.MainRoot, act.Branch, act.BaseCommit)
+			branchErr = deleteBranch(branchCtx, m.repo.MainRoot, act.Branch, delForce)
+		}
+		if branchErr != nil {
+			// 目录已删除，必须先清理活跃状态与锁，避免留下指向已删除目录的僵尸状态；
+			// 同时返回已降级为 branch_kept 的 ExitResult 供上层落盘退出记录与提示用户。
+			m.releaseActiveNoTouchLocked()
+			return &ExitResult{
+				Name:        act.Name,
+				Branch:      act.Branch,
+				Path:        act.Path,
+				Cleanup:     CleanupBranchKept,
+				RestoredCwd: m.repo.MainRoot,
+			}, branchErr
 		}
 	default:
 		return nil, fmt.Errorf("未知清理模式 %q", mode)
@@ -660,14 +752,22 @@ func (m *Manager) removeInternal(ctx context.Context, name, expectedBranch strin
 			return err
 		}
 	}
-	if mode == CleanupRemoved && branch != "" && branchExists(ctx, m.repo.MainRoot, branch) {
-		delForce := force || (metaErr == nil && branchAtCommit(ctx, m.repo.MainRoot, branch, meta.BaseCommit))
-		if err := deleteBranch(ctx, m.repo.MainRoot, branch, delForce); err != nil {
-			return err
+	branchCtx, cancelBranch := detachedBranchCtx(ctx)
+	defer cancelBranch()
+	if mode == CleanupRemoved && branch != "" {
+		exists, checkErr := checkBranchExists(branchCtx, m.repo.MainRoot, branch)
+		if checkErr != nil {
+			return checkErr
+		}
+		if exists {
+			delForce := force || (metaErr == nil && branchAtCommit(branchCtx, m.repo.MainRoot, branch, meta.BaseCommit))
+			if err := deleteBranch(branchCtx, m.repo.MainRoot, branch, delForce); err != nil {
+				return err
+			}
 		}
 	}
 	removeMetadata(m.repo.MainRoot, name)
-	_, _ = gitOutput(ctx, m.repo.MainRoot, "worktree", "prune")
+	_, _ = gitOutput(branchCtx, m.repo.MainRoot, "worktree", "prune")
 	logx.Usage().Info("worktree remove", "name", name, "mode", string(mode), "branch", branch)
 	return nil
 }
@@ -871,12 +971,16 @@ func (m *Manager) Prune(ctx context.Context) PruneReport {
 			if branch == "" {
 				branch = BranchName(name)
 			}
-			if branchExists(ctx, m.repo.MainRoot, branch) {
-				delForce := branchAtCommit(ctx, m.repo.MainRoot, branch, lockedMeta.BaseCommit)
-				if err := deleteBranch(ctx, m.repo.MainRoot, branch, delForce); err != nil {
+			branchCtx, cancelBranch := detachedBranchCtx(ctx)
+			if exists, checkErr := checkBranchExists(branchCtx, m.repo.MainRoot, branch); checkErr != nil {
+				logx.Dev().Info("惰性清理检查 worktree 分支失败", "name", name, "branch", branch, "err", checkErr.Error())
+			} else if exists {
+				delForce := branchAtCommit(branchCtx, m.repo.MainRoot, branch, lockedMeta.BaseCommit)
+				if err := deleteBranch(branchCtx, m.repo.MainRoot, branch, delForce); err != nil {
 					logx.Dev().Info("惰性清理 worktree 分支失败", "name", name, "branch", branch, "err", err.Error())
 				}
 			}
+			cancelBranch()
 			removeMetadata(m.repo.MainRoot, name)
 			rep.Removed = append(rep.Removed, name)
 			logx.Usage().Info("worktree pruned", "name", name)
@@ -884,6 +988,13 @@ func (m *Manager) Prune(ctx context.Context) PruneReport {
 	}
 	sort.Strings(rep.Removed)
 	return rep
+}
+
+func detachedBranchCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), gitCmdTimeout)
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), gitCmdTimeout)
 }
 
 func removeWorktreeDir(ctx context.Context, mainRoot, wtPath string, force bool) error {

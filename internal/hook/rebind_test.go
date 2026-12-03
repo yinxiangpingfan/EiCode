@@ -126,3 +126,87 @@ hooks:
 	}
 }
 
+func TestEngineRebindAtomicSnapshotNoTornCwdAndRules(t *testing.T) {
+	mainDir := t.TempDir()
+	wtDir := filepath.Join(mainDir, ".eicode", "worktrees", "wt-atomic")
+	if err := os.MkdirAll(filepath.Join(mainDir, ".eicode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(wtDir, ".eicode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mainYAML := `
+hooks:
+  - id: main-pwd
+    event: user_prompt_submit
+    action:
+      - type: command
+        command: "pwd"
+        inject: true
+`
+	wtYAML := `
+hooks:
+  - id: wt-pwd
+    event: user_prompt_submit
+    action:
+      - type: command
+        command: "pwd"
+        inject: true
+`
+	if err := os.WriteFile(filepath.Join(mainDir, ".eicode", "hooks.yaml"), []byte(mainYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, ".eicode", "hooks.yaml"), []byte(wtYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := New(mainDir, Paths{Project: filepath.Join(mainDir, ".eicode", "hooks.yaml")}, Options{
+		Trusted: func() bool { return true },
+	})
+	ctx := context.Background()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	eng.onReloadBeforePublish = func() {
+		close(entered)
+		<-release
+	}
+
+	rebindDone := make(chan struct{})
+	go func() {
+		eng.Rebind(wtDir, wtDir)
+		close(rebindDone)
+	}()
+
+	// Rebind 读完新规则但尚未原子发布快照时，并发 Fire 必须看到完整旧快照（旧规则在旧目录执行）
+	<-entered
+	eng.Fire(ctx, UserPromptSubmit, Context{"session_id": "s1"})
+	midRems := eng.TakeReminders(ctx)
+	realMain, _ := filepath.EvalSymlinks(mainDir)
+	if len(midRems) != 1 || midRems[0].RuleID != "main-pwd" {
+		close(release)
+		<-rebindDone
+		t.Fatalf("Rebind 发布前 Fire 应只执行旧规则 main-pwd，got %+v", midRems)
+	}
+	if got := strings.TrimSpace(midRems[0].Text); got != realMain {
+		close(release)
+		<-rebindDone
+		t.Fatalf("Rebind 发布前旧规则必须在旧目录 %q 执行（禁止 cwd 与规则撕裂），实际 %q", realMain, got)
+	}
+
+	// 放行原子发布后，Fire 应整体切换到新规则并在新目录执行
+	close(release)
+	<-rebindDone
+
+	eng.Fire(ctx, UserPromptSubmit, Context{"session_id": "s1"})
+	afterRems := eng.TakeReminders(ctx)
+	realWT, _ := filepath.EvalSymlinks(wtDir)
+	if len(afterRems) != 1 || afterRems[0].RuleID != "wt-pwd" {
+		t.Fatalf("Rebind 发布后 Fire 应只执行新规则 wt-pwd，got %+v", afterRems)
+	}
+	if got := strings.TrimSpace(afterRems[0].Text); got != realWT {
+		t.Fatalf("Rebind 发布后新规则必须在新目录 %q 执行，实际 %q", realWT, got)
+	}
+}
+
+

@@ -385,15 +385,26 @@ func (w *worktreeCoord) enterInternal(ctx context.Context, name, createdBy strin
 }
 
 // rollbackEnteredLocked 在被取消或切走会话后回滚尚未提交给会话的 Manager.Enter 状态（调用方必须持有 opMu）。
+// 严格按本次 Enter 实际创建的资源回滚：仅当本次新建了分支时才清理分支；复用既有分支时只清理本次新建目录并保留原分支。
 func (w *worktreeCoord) rollbackEnteredLocked(res *worktree.EnterResult) {
 	if res == nil || w.mgr == nil {
 		return
 	}
-	if !res.Reused {
+	if res.CreatedDir {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if _, err := w.mgr.Exit(cleanCtx, worktree.CleanupRemoved, false); err == nil {
-			return
+		if res.CreatedBranch {
+			if _, err := w.mgr.Exit(cleanCtx, worktree.CleanupRemoved, false); err == nil {
+				return
+			}
+		} else {
+			if _, err := w.mgr.Exit(cleanCtx, worktree.CleanupBranchKept, false); err == nil {
+				return
+			}
+			// 目录系本次取消的 Enter 刚刚新建，即使 init/post_create 写入了临时文件，强制移除该新建目录仍严格保留原有分支。
+			if _, err := w.mgr.Exit(cleanCtx, worktree.CleanupBranchKept, true); err == nil {
+				return
+			}
 		}
 	}
 	w.mgr.ReleaseActive()
@@ -506,7 +517,7 @@ func (w *worktreeCoord) exitInternalLocked(ctx context.Context, targetSession *s
 				Cleanup: string(res.Cleanup),
 			})
 		}
-		if enqueueNotice && w.ag != nil {
+		if enqueueNotice && w.ag != nil && (targetSession == nil || w.currentSession() == targetSession) {
 			w.ag.EnqueueNotice(prompts.NoticeWorktreeExited(res.Name, string(res.Cleanup), res.RestoredCwd))
 		}
 	}
@@ -586,6 +597,21 @@ func (w *worktreeCoord) OnSessionSwitch(session *store.Session) string {
 	return w.RestoreSession(ctx, session)
 }
 
+// OnNewSession 响应 TUI /new 开启草稿会话：先递增代次使在途被脱离的 Enter 回滚，
+// 再持 opMu 等待在途 Exit 写完旧归档后才执行 reset（NewDraft 与清空旧会话提醒），
+// 防止旧归档漏写 exit 或新草稿继承已删除的 Worktree 与过期提醒。
+func (w *worktreeCoord) OnNewSession(reset func()) {
+	w.bumpEpoch()
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+	if reset != nil {
+		reset()
+	}
+	if w.ag != nil {
+		w.ag.ClearNotices()
+	}
+}
+
 // RestoreSession 在启动自动恢复、--resume 或 /resume 时按会话 Worktree 状态同步工作区。
 func (w *worktreeCoord) RestoreSession(ctx context.Context, session *store.Session) string {
 	return w.restoreSessionDetail(ctx, session).notice
@@ -596,11 +622,20 @@ func (w *worktreeCoord) restoreSessionDetail(ctx context.Context, session *store
 	// 使其能感知会话已切换并在释放 opMu 前完成回滚，再执行本次恢复。
 	w.switchTargetSession(session)
 	if w.mgr == nil || session == nil {
+		if w.ag != nil {
+			w.ag.ClearNotices()
+		}
 		return restoreOutcome{status: restoreNoop}
 	}
 
 	w.opMu.Lock()
 	defer w.opMu.Unlock()
+
+	// 持 opMu 后（所有先前的在途操作均已提交或回滚）清空残留的旧会话提醒，
+	// 再按新会话恢复结果入队本次提醒，避免跨会话泄漏过期 Worktree 提醒。
+	if w.ag != nil {
+		w.ag.ClearNotices()
+	}
 
 	aw := session.ActiveWorktree()
 	cur := w.mgr.Active()
@@ -617,11 +652,8 @@ func (w *worktreeCoord) restoreSessionDetail(ctx context.Context, session *store
 		return restoreOutcome{status: restoreNoop}
 	}
 
-	if cur != nil && cur.Name == aw.Name {
-		w.mgr.TouchActive()
-		return restoreOutcome{status: restoreRestored}
-	}
-	if cur != nil {
+	sameActive := cur != nil && cur.Name == aw.Name
+	if cur != nil && !sameActive {
 		w.mgr.ReleaseActive()
 	}
 
@@ -648,6 +680,9 @@ func (w *worktreeCoord) restoreSessionDetail(ctx context.Context, session *store
 		return out
 	}
 	w.applyWorkspace(res.Active.Path)
+	if sameActive {
+		return restoreOutcome{status: restoreRestored}
+	}
 	if sessionHasHistory(session) && w.ag != nil {
 		w.ag.EnqueueNotice(prompts.NoticeWorktreeEntered(res.Active.Name, res.Active.Branch, res.Active.Path, w.mgr.MainRoot()))
 	}
@@ -661,7 +696,7 @@ func (w *worktreeCoord) restoreSessionDetail(ctx context.Context, session *store
 //   - 干净且无新提交：静默自动清理目录、分支与元数据，并向 JSONL 追加 worktree: exit(removed)；
 //   - 目录已删但删分支失败：记录 worktree: exit(branch_kept)，提示分支保留；
 //   - 有未提交改动或新提交：静默保留目录与分支（释放 .lock 锁，保持 JSONL 末条为 enter），
-//     并区分已归档会话（--resume）与草稿（--worktree <name>）返回准确提示。
+//     并区分已归档会话（--resume <id>）与草稿（--worktree <name>）返回准确提示。
 func (w *worktreeCoord) Shutdown(ctx context.Context) string {
 	if w == nil || w.mgr == nil {
 		return ""
@@ -691,6 +726,9 @@ func (w *worktreeCoord) Shutdown(ctx context.Context) string {
 	// 脏态、领先提交或检查/目录删除失败：保守静默保留，释放独占锁。
 	w.mgr.ReleaseActive()
 	if s != nil && s.Archive() != "" {
+		if s.ID != "" {
+			return fmt.Sprintf("已保留 Worktree %s（路径: %s，分支: %s），下次可用 eicode --resume %s 继续", act.Name, act.Path, act.Branch, s.ID)
+		}
 		return fmt.Sprintf("已保留 Worktree %s（路径: %s，分支: %s），下次可用 eicode --resume 继续", act.Name, act.Path, act.Branch)
 	}
 	return fmt.Sprintf("已保留 Worktree %s（路径: %s，分支: %s），当前为未归档草稿，下次可用 eicode --worktree %s 重入", act.Name, act.Path, act.Branch, act.Name)

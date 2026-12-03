@@ -87,6 +87,7 @@ type WorktreeController interface {
 	Prune() (notice string, status string, err error)
 	OnTurnDone()
 	OnSessionSwitch(session *store.Session) string
+	OnNewSession(reset func())
 }
 
 type worktreeConfirm struct {

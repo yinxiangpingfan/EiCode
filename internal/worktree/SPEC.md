@@ -50,7 +50,8 @@ tags: [worktree, isolation, git]
 
 ## 退出清理与惰性过期清理
 
-- 状态检查：`git status --porcelain`（dirty）与 `git rev-list --count <base_commit>..HEAD`（ahead）。
+- 状态检查：`git status --porcelain`（dirty）与 `git rev-list --count <base_commit>..HEAD`（ahead）；当 `base_commit` 为空或无法计算时标记 `AheadUnknown`，保守视为存在改动并禁止自动清理。
+- **复用已有分支时的基线推导**：同名重入已保留分支（新建目录检出既有 `eicode/<name>` 分支）时，优先沿用原元数据中已验证存在的 `base_commit`；若元数据已清除（如先前选择 `b` 仅删目录保分支），仅当主仓库当前检出的是已验证的持久本地分支（非 detached HEAD 且非目标分支本身）时才取主仓库该分支与目标分支的 `merge-base` 作为基线；主仓库处于 detached HEAD 或无法验证基线时一律留空（触发 `AheadUnknown`），禁止自动删除该分支。
 - 退出动作枚举：`removed`（`git worktree remove` + 删 `eicode/<name>` 分支 + 删 `.meta/<name>.json`）、`kept`（仅释放锁并保留目录与分支）、`branch_kept`（删目录与元数据，保留分支）。
 - 惰性清理（启动后台快速扫描与 `/worktree prune`）：**四条硬条件全部满足**才删除（缺一跳过）：
   1. `stale_days > 0` 且 `now - last_active_at > stale_days * 24h`；
