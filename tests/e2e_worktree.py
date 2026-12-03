@@ -12,7 +12,6 @@ import fcntl
 import json
 import os
 import pty
-import re
 import select
 import shutil
 import struct
@@ -32,9 +31,6 @@ if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
 from e2e_compact import ROOT, fake_provider, output
-
-
-ANSI_RE = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 
 
 def zh(text: str) -> bytes:
@@ -108,6 +104,8 @@ class VT100Screen:
         self.grid = [[" "] * cols for _ in range(rows)]
         self.r = 0
         self.c = 0
+        self.in_alt_screen = False
+        self.alt_exits = 0
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._state = "normal"  # normal | esc | csi | osc | osc_esc
         self._buf = ""
@@ -153,10 +151,16 @@ class VT100Screen:
 
     def _handle_csi(self, params: str, final: str) -> None:
         if params.startswith("?"):
-            if final in ("h", "l") and "1049" in params[1:].split(";"):
+            modes = params[1:].split(";")
+            if final in ("h", "l") and any(m in modes for m in ("1049", "1047", "47")):
                 self._clear_all()
                 self.r = 0
                 self.c = 0
+                if final == "h":
+                    self.in_alt_screen = True
+                else:
+                    self.in_alt_screen = False
+                    self.alt_exits += 1
             return
         nums = [int(p) if p.isdigit() else 0 for p in params.split(";")] if params else []
         n0 = nums[0] if nums else 0
@@ -234,14 +238,160 @@ class VT100Screen:
         return ["".join(row).rstrip() for row in self.grid]
 
 
+_BOX_BORDER_CHARS = set("┌┐└┘╭╮╰╯─│ ")
+
+
+def _is_box_border_line(line: str) -> bool:
+    s = line.strip()
+    return bool(s) and all(ch in _BOX_BORDER_CHARS for ch in s)
+
+
+def _strip_box_sides(line: str) -> str:
+    s = line.strip()
+    if not s or _is_box_border_line(s):
+        return ""
+    if s.startswith("│"):
+        s = s[1:]
+    if s.endswith("│"):
+        s = s[:-1]
+    return s.rstrip()
+
+
+def _is_partial_redraw(old_line: str, cur_line: str) -> bool:
+    """判断 cur_line 是否仅为 old_line 的前缀或同列局部重绘残片。"""
+    if cur_line == old_line or old_line.startswith(cur_line):
+        return True
+    if len(cur_line) <= len(old_line) and all(
+        ch == " " or ch == old_line[idx] for idx, ch in enumerate(cur_line)
+    ):
+        return True
+    return False
+
+
+def _is_ordered_partial_subseq(base: list[str], cur: list[str]) -> bool:
+    """判断 cur 的每一行是否都按原顺序对应 base 中某行的完整或局部重绘。"""
+    bi = 0
+    for cl in cur:
+        while bi < len(base) and not _is_partial_redraw(base[bi], cl):
+            bi += 1
+        if bi >= len(base):
+            return False
+        bi += 1
+    return True
+
+
+def _locate_transcript_bounds(lines: list[str]) -> tuple[int, int] | None:
+    """定位 EiCode 主转录边框（┌...┐ 到 └...┘）的起止行号。"""
+    top = None
+    for idx, line in enumerate(lines):
+        s = line.strip()
+        if top is None and s.startswith("┌") and s.endswith("┐"):
+            top = idx
+        elif top is not None and s.startswith("└") and s.endswith("┘"):
+            return (top, idx)
+    return None
+
+
+def _split_screen_regions(lines: list[str], fallback_bounds: tuple[int, int] | None = None) -> tuple[list[str], list[str]]:
+    """将屏幕拆分为可滚动转录区与固定边框/状态栏 chrome 区，均剔除空白与纯边框行。"""
+    bounds = _locate_transcript_bounds(lines) or fallback_bounds
+    if bounds is None:
+        transcript = [_strip_box_sides(line) for line in lines]
+        return ([l for l in transcript if l], [])
+    top, bot = bounds
+    transcript_raw = lines[top + 1 : bot]
+    chrome_raw = lines[:top] + lines[bot + 1 :]
+    transcript = [c for c in (_strip_box_sides(l) for l in transcript_raw) if c]
+    chrome = [c for c in (_strip_box_sides(l) for l in chrome_raw) if c]
+    return (transcript, chrome)
+
+
+def diff_transcript_lines(baseline: list[str], current: list[str]) -> list[str]:
+    """比较操作前后的只追加滚动转录区，仅返回真正新追加的条目。
+
+    特点：
+    - 清屏后单次重绘、分段重绘、行内拆包或乱序光标重绘均为 baseline 的保序局部子序列，严格返回空；
+    - 即使新追加的确认卡与旧确认卡文案完全一致并把旧卡顶出视口上边界，
+      通过最长后缀-前缀重叠对齐（而非全局 LCS）仍能准确提取底部新增卡片。
+    """
+    if not current or current == baseline:
+        return []
+    if _is_ordered_partial_subseq(baseline, current):
+        return []
+    # 最长后缀-前缀精确对齐：baseline[k:] == current[:len(baseline)-k]
+    n = len(baseline)
+    m = len(current)
+    for k in range(n):
+        overlap = n - k
+        if overlap <= m and baseline[k:] == current[:overlap]:
+            return current[overlap:]
+    # 兼容末尾单行原地追加（如流式输出延长最后一行）
+    if n >= 1:
+        for k in range(n):
+            prefix_len = n - 1 - k
+            if prefix_len < m and baseline[k : n - 1] == current[:prefix_len] and current[prefix_len].startswith(baseline[-1]):
+                return current[prefix_len:]
+    return list(current)
+
+
+def diff_chrome_lines(baseline: list[str], current: list[str]) -> list[str]:
+    """比较固定 UI 区域（顶栏/输入框/状态栏），过滤重绘残片，仅返回新增或变化的行。"""
+    if not current or current == baseline:
+        return []
+    if _is_ordered_partial_subseq(baseline, current):
+        return []
+    sm = difflib.SequenceMatcher(None, baseline, current, autojunk=False)
+    added: list[str] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "insert":
+            added.extend(current[j1:j2])
+        elif tag == "replace":
+            old_slice = baseline[i1:i2]
+            for line in current[j1:j2]:
+                if any(_is_partial_redraw(old_line, line) for old_line in old_slice):
+                    continue
+                added.append(line)
+    return added
+
+
+class ScreenTracker:
+    """基于 VT100 屏幕快照的增量转录观察器（不拼接原始 ANSI 流，防止清屏重绘假阳性）。"""
+
+    def __init__(self, rows: int = 36, cols: int = 120):
+        self.vt = VT100Screen(rows=rows, cols=cols)
+
+    def feed(self, data: bytes) -> None:
+        self.vt.feed(data)
+
+    def lines(self) -> list[str]:
+        return self.vt.lines()
+
+    def plain(self) -> bytes:
+        return "\n".join(self.vt.lines()).encode("utf-8")
+
+    def snapshot(self) -> tuple[tuple[str, ...], int]:
+        return (tuple(self.vt.lines()), self.vt.alt_exits)
+
+    def plain_since(self, marker: tuple[tuple[str, ...], int]) -> bytes:
+        baseline, base_alt_exits = marker
+        cur_lines = self.vt.lines()
+        if not self.vt.in_alt_screen and self.vt.alt_exits > base_alt_exits:
+            # 已退出备选屏回到主屏（如 /exit 后打印 stderr 退出提示），当前主屏内容属于退出后的新输出
+            added = [line for line in cur_lines if line]
+        else:
+            base_list = list(baseline)
+            bounds = _locate_transcript_bounds(base_list)
+            base_t, base_c = _split_screen_regions(base_list, fallback_bounds=bounds)
+            cur_t, cur_c = _split_screen_regions(cur_lines, fallback_bounds=bounds)
+            added = diff_transcript_lines(base_t, cur_t) + diff_chrome_lines(base_c, cur_c)
+        return "\n".join(added).encode("utf-8")
+
+
 class WorktreeTerminal:
-    """支持额外 CLI 参数、VT100 帧差量增量游标、原始按键发送与退出后 stderr 捕获的 PTY 终端。"""
+    """支持额外 CLI 参数、基线锚定 VT100 屏幕增量游标、原始按键发送与退出后 stderr 捕获的 PTY 终端。"""
 
     def __init__(self, binary: Path, cwd: Path, config: Path, env: dict, extra_args=None):
-        self.screen = bytearray()
-        self.vt = VT100Screen(rows=36, cols=120)
-        self._prev_lines = self.vt.lines()
-        self.delta_log: list[str] = []
+        self.tracker = ScreenTracker(rows=36, cols=120)
         proc_env = {**env, "TERM": "xterm-256color"}
         argv = [str(binary), "--config", str(config), *(extra_args or [])]
         self.fd, slave = pty.openpty()
@@ -263,16 +413,10 @@ class WorktreeTerminal:
             os.close(slave)
 
     def plain(self) -> bytes:
-        text = "\n".join(self.vt.lines()) + "\n" + "\n".join(self.delta_log)
-        return text.encode("utf-8")
+        return self.tracker.plain()
 
-    def plain_since(self, marker: tuple[int, int]) -> bytes:
-        delta_idx, raw_offset = marker
-        parts = list(self.delta_log[delta_idx:])
-        raw_tail = ANSI_RE.sub(b"", bytes(self.screen[raw_offset:])).decode("utf-8", errors="replace")
-        if raw_tail.strip():
-            parts.append(raw_tail)
-        return "\n".join(parts).encode("utf-8")
+    def plain_since(self, marker: tuple[tuple[str, ...], int]) -> bytes:
+        return self.tracker.plain_since(marker)
 
     def _drain_once(self, wait_s: float) -> bool:
         if not select.select([self.fd], [], [], wait_s)[0]:
@@ -285,24 +429,14 @@ class WorktreeTerminal:
             return False
         if not data:
             return False
-        self.screen.extend(data)
-        self.vt.feed(data)
-        cur_lines = self.vt.lines()
-        if cur_lines != self._prev_lines:
-            sm = difflib.SequenceMatcher(None, self._prev_lines, cur_lines)
-            for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
-                if tag in ("insert", "replace"):
-                    for line in cur_lines[j1:j2]:
-                        if line:
-                            self.delta_log.append(line)
-            self._prev_lines = cur_lines
+        self.tracker.feed(data)
         return True
 
-    def mark(self) -> tuple[int, int]:
-        """排空当前已到达的旧输出并返回帧差量游标，避免后续断言误匹配历史输出。"""
+    def mark(self) -> tuple[tuple[str, ...], int]:
+        """排空当前已到达的旧输出并返回屏幕基线快照，避免清屏重绘或历史转录产生假阳性。"""
         while self._drain_once(0.03):
             pass
-        return (len(self.delta_log), len(self.screen))
+        return self.tracker.snapshot()
 
     def poll_until(self, predicate, timeout: float = 12.0):
         end = time.monotonic() + timeout
@@ -319,15 +453,18 @@ class WorktreeTerminal:
         val = self.poll_until(predicate, timeout=timeout)
         if val:
             return val
-        tail = "\n".join(self.vt.lines())[-2000:]
+        tail = "\n".join(self.tracker.lines())[-2000:]
         raise AssertionError(f"Timed out waiting for {description}; screen:\n{tail}")
 
-    def wait_for_since(self, marker: tuple[int, int], predicate, description: str, timeout: float = 12.0):
+    def wait_for_since(self, marker: tuple[tuple[str, ...], int], predicate, description: str, timeout: float = 12.0):
         val = self.poll_until(lambda: predicate(self.plain_since(marker)), timeout=timeout)
         if val:
             return val
         delta = self.plain_since(marker)[-2000:].decode("utf-8", errors="replace")
-        raise AssertionError(f"Timed out waiting for {description}; new output since mark:\n{delta}")
+        screen = "\n".join(self.tracker.lines())[-1500:]
+        raise AssertionError(
+            f"Timed out waiting for {description}; new output since mark:\n{delta}\n--- screen ---\n{screen}"
+        )
 
     def send(self, text: str) -> None:
         os.write(self.fd, text.encode("utf-8") + b"\r")
@@ -358,7 +495,7 @@ class WorktreeTerminal:
                 return rc
         raise AssertionError(
             f"Process did not exit within {timeout}s; screen:\n"
-            f"{''.join(self.vt.lines())[-1500:]}"
+            f"{''.join(self.tracker.lines())[-1500:]}"
         )
 
     def close(self) -> None:
@@ -863,6 +1000,16 @@ class WorktreeE2E(unittest.TestCase):
             term.send("/exit")
             self.assertEqual(term.wait_exit(), 0)
 
+        # 启动新进程前先确认旧进程 /exit 未提前清理 stale-startup：目录、元数据与分支必须仍存在
+        self.assertTrue(stale_startup.exists(), "旧进程退出不得提前清理超期非活跃 Worktree 目录")
+        self.assertTrue(stale_startup_meta.exists(), "旧进程退出不得提前清理超期非活跃 Worktree 元数据")
+        self.assertIn(
+            "eicode/stale-startup",
+            self.git(self.repo, "branch", "--list", "eicode/stale-startup"),
+            "旧进程退出不得提前清理超期非活跃 Worktree 分支",
+        )
+        self.assertTrue(stale_dirty.exists(), "旧进程退出不得清理超期脏 Worktree 目录")
+
         # 重启真实二进制（不执行 /wt prune）：后台启动清理应自动删除 stale-startup 目录、元数据与分支，并跳过 stale-dirty
         with self.launch() as restart_term:
             deadline = time.monotonic() + 10.0
@@ -1001,6 +1148,120 @@ class WorktreeE2E(unittest.TestCase):
             )
             term.send("/exit")
             self.assertEqual(term.wait_exit(), 0)
+
+
+class ScreenTrackerRegressionTest(unittest.TestCase):
+    """回归验证 ScreenTracker 对清屏重绘、分段重绘与重复卡片滚动追加的精确区分。"""
+
+    @staticmethod
+    def _boxed_frame(transcript_lines: list[str], status: str, header: str = "[wt:protect-wt · eicode/protect-wt]", box_height: int = 8) -> bytes:
+        width = 80
+        inner_w = width - 2
+        rows: list[str] = [
+            header,
+            "┌" + "─" * inner_w + "┐",
+        ]
+        visible = transcript_lines[-box_height:]
+        for line in visible:
+            rows.append("│ " + line)
+        for _ in range(box_height - len(visible)):
+            rows.append("│")
+        rows.append("└" + "─" * inner_w + "┘")
+        rows.append(status)
+        seq = ["\x1b[2J\x1b[H"]
+        for idx, row in enumerate(rows, start=1):
+            seq.append(f"\x1b[{idx};1H{row}")
+        return "".join(seq).encode("utf-8")
+
+    def test_single_chunk_clear_and_redraw_never_matches_old_card(self):
+        tracker = ScreenTracker(rows=14, cols=100)
+        tracker.feed(b"\x1b[?1049h")
+        initial = self._boxed_frame(
+            [
+                "退出 Worktree 保护确认: protect-wt",
+                "检测到未合并内容: 1 未追踪",
+                "已取消 Worktree 操作",
+            ],
+            "default · 就绪",
+        )
+        tracker.feed(initial)
+        marker = tracker.snapshot()
+
+        # 单次读取：清屏并以带 ANSI 颜色重绘完全相同的旧屏幕
+        colored_redraw = initial.replace(
+            "退出 Worktree 保护确认: protect-wt".encode("utf-8"),
+            b"\x1b[33m" + "退出 Worktree 保护确认: protect-wt".encode("utf-8") + b"\x1b[0m",
+        )
+        tracker.feed(colored_redraw)
+        delta = tracker.plain_since(marker)
+        self.assertEqual(delta, b"", f"单次清屏重绘旧屏不应产生新输出: {delta!r}")
+        self.assertNotIn(zh("退出 Worktree 保护确认: protect-wt"), delta)
+
+    def test_split_chunk_clear_and_redraw_never_matches_old_card(self):
+        tracker = ScreenTracker(rows=14, cols=100)
+        tracker.feed(b"\x1b[?1049h")
+        initial = self._boxed_frame(
+            [
+                "退出 Worktree 保护确认: protect-wt",
+                "检测到未合并内容: 1 未追踪",
+                "已取消 Worktree 操作",
+            ],
+            "default · 就绪",
+        )
+        tracker.feed(initial)
+        marker = tracker.snapshot()
+
+        # 场景 A：拆分为清屏 + 多次分段写入（含行内截断与未闭合边框）
+        chunks = [
+            b"\x1b[2J\x1b[H",
+            "\x1b[1;1H[wt:protect-wt · eicode/protect-wt]\x1b[2;1H┌────────".encode("utf-8"),
+            "\x1b[2;1H┌".encode("utf-8") + ("─" * 78 + "┐").encode("utf-8") + "\x1b[3;1H│ 退出 Worktree".encode("utf-8"),
+            " 保护确认: protect-wt\x1b[4;1H│ 检测到未合并内容: 1 未追踪".encode("utf-8"),
+            "\x1b[5;1H│ 已取消 Worktree 操作\x1b[11;1H└".encode("utf-8") + ("─" * 78 + "┘").encode("utf-8"),
+            "\x1b[12;1Hdefault · 就绪".encode("utf-8"),
+        ]
+        for idx, chunk in enumerate(chunks):
+            tracker.feed(chunk)
+            delta = tracker.plain_since(marker)
+            self.assertEqual(delta, b"", f"分段重绘第 {idx + 1} 块不应误报旧内容: {delta!r}")
+
+        # 场景 B：退出并立刻重入备选屏后重绘同一屏幕，也不得误报
+        tracker.feed(b"\x1b[?1049l\x1b[?1049h")
+        tracker.feed(initial)
+        self.assertEqual(tracker.plain_since(marker), b"", "重入备选屏重绘旧内容不应误报")
+
+    def test_appending_identical_new_card_matches_even_when_old_card_scrolls_off(self):
+        tracker = ScreenTracker(rows=14, cols=100)
+        tracker.feed(b"\x1b[?1049h")
+        card = [
+            "退出 Worktree 保护确认: protect-wt",
+            "检测到未合并内容: 领先 1 提交",
+            "  [k] 保留目录与分支",
+            "  [b] 仅删目录保留分支",
+            "  [d] 强制删除",
+        ]
+        before_lines = card + [
+            "已退出 Worktree protect-wt（已删目录、保留分支）",
+            "已创建并进入 Worktree protect-wt",
+        ]
+        tracker.feed(self._boxed_frame(before_lines, "default · 就绪", box_height=8))
+        marker = tracker.snapshot()
+
+        # 追加一张文案完全一致的新确认卡，将旧卡顶出 8 行视口顶部
+        after_lines = before_lines + card
+        tracker.feed(self._boxed_frame(after_lines, "default · Worktree 退出确认: k/b/d", box_height=8))
+        delta = tracker.plain_since(marker)
+        self.assertIn(zh("退出 Worktree 保护确认: protect-wt"), delta)
+        self.assertIn(zh("领先 1 提交"), delta)
+        self.assertIn(zh("Worktree 退出确认:"), delta)
+
+    def test_exit_alt_screen_stderr_captured_after_mark(self):
+        tracker = ScreenTracker(rows=14, cols=100)
+        tracker.feed("\x1b[?1049h\x1b[1;1Hdefault · 就绪".encode("utf-8"))
+        marker = tracker.snapshot()
+        tracker.feed(b"\x1b[?1049l" + "已保留 Worktree draft-wt，下次可用 eicode --worktree draft-wt 重入\r\n".encode("utf-8"))
+        delta = tracker.plain_since(marker)
+        self.assertIn(zh("已保留 Worktree draft-wt"), delta)
 
 
 if __name__ == "__main__":
