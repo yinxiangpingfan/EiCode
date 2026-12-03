@@ -742,21 +742,23 @@ func (c *ChatApp) executeWorktreeAction(p *worktreeConfirm, action WorktreeExitA
 		// /wt exit 与工具退出：执行前重新核验活跃 Worktree 的实际分支与 HEAD，
 		// 与确认卡快照不一致（如 d 与 y 之间切了分支）时中止并要求重新确认，绝不删除卡片所示之外的分支。
 		if p.head != "" || p.branch != "" {
-			cur, _, ierr := c.wt.InspectActive()
+			// 重弹卡必须用本次检查返回的最新状态渲染（提交数、未追踪文件等）并决定 b 是否需二次确认，
+			// 不能沿用旧卡的 p.status，否则用户再次按 d+y 会丢弃新卡未披露的改动。
+			cur, curStatus, ierr := c.wt.InspectActive()
 			if ierr != nil {
 				c.setStatus("操作失败: " + ierr.Error())
 				return
 			}
 			if cur.Branch != p.branch || cur.Head != p.head {
-				c.openExitConfirmWithSnapshot(cur.Name, cur.Branch, cur.Head, cur.Path, p.status, p.kind,
+				c.openExitConfirmWithSnapshot(cur.Name, cur.Branch, cur.Head, cur.Path, curStatus, p.kind,
 					fmt.Sprintf("警告: Worktree %s 目标已变化（原 %s → 现 %s），操作已中止，请重新确认:", p.name, formatTargetSnapshot(p.branch, p.head), formatTargetSnapshot(cur.Branch, cur.Head)), p)
 				return
 			}
 		}
 		notice, status, err = c.wt.ExitVerified(action, p.branch, p.head)
 		if err != nil && errors.Is(err, ErrWorktreeTargetChanged) {
-			if nt, _, rerr := c.wt.InspectActive(); rerr == nil {
-				c.openExitConfirmWithSnapshot(nt.Name, nt.Branch, nt.Head, nt.Path, p.status, p.kind,
+			if nt, ntStatus, rerr := c.wt.InspectActive(); rerr == nil {
+				c.openExitConfirmWithSnapshot(nt.Name, nt.Branch, nt.Head, nt.Path, ntStatus, p.kind,
 					fmt.Sprintf("警告: Worktree %s 目标在执行瞬间发生变化（原 %s → 现 %s），操作已中止，请重新确认:", p.name, formatTargetSnapshot(p.branch, p.head), formatTargetSnapshot(nt.Branch, nt.Head)), p)
 				return
 			}

@@ -851,18 +851,36 @@ func TestDeleteBranchRefusesBranchUsedByDetachedBisect(t *testing.T) {
 		t.Fatal(err)
 	}
 	branch := res.Active.Branch
-	// 分支需要一个独有提交，bisect 才能区分 good/bad
-	writeFile(t, res.Active.Path+"/bis.txt", "b\n", 0o644)
-	runGit(t, res.Active.Path, "add", "bis.txt")
-	runGit(t, res.Active.Path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "bis")
+	// 分支上需要多个独有提交，bisect 才有中点可切（推进后 Worktree 变为 detached）
+	for i := 1; i <= 4; i++ {
+		writeFile(t, res.Active.Path+fmt.Sprintf("/bis%d.txt", i), "b\n", 0o644)
+		runGit(t, res.Active.Path, "add", fmt.Sprintf("bis%d.txt", i))
+		runGit(t, res.Active.Path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", fmt.Sprintf("bis%d", i))
+	}
 	tip, _ := gitOutput(ctx, repo, "rev-parse", "refs/heads/"+branch)
 	if _, err := mgr.Exit(ctx, CleanupKept, false); err != nil {
 		t.Fatal(err)
 	}
-	// 在托管目录内发起真实 bisect（ detached 占用该分支）
+	// 在托管目录内发起真实 bisect，并推进一步使其进入 detached 中点：此时 git worktree list --porcelain
+	// 只报 detached、看不到分支名（上一轮实现的盲区），但 Git 自身仍通过 BISECT_* 拒绝删除。
 	t.Logf("bisect start in %s on %s", res.Active.Path, branch)
 	if out, err := gitOutput(ctx, res.Active.Path, "bisect", "start", branch, "main"); err != nil {
 		t.Fatalf("git bisect start: %v\n%s", err, out)
+	}
+	// bisect start 一旦启动即切到中点，Worktree 立刻变为 detached（porcelain 只报 detached、看不到分支名）。
+	reg, _ := ListRegistered(ctx, repo)
+	for _, r := range reg {
+		if r.Path == canonicalPath(res.Active.Path) && r.Branch == branch {
+			t.Fatalf("前置条件：推进后 Worktree 应为 detached（porcelain 不再报分支），实际 branch=%q", branch)
+		}
+	}
+	// Git 自身的保护作为对照：它通过 BISECT_START 拒绝，而 porcelain 看不到分支名。
+	commonDir, _ := gitOutput(ctx, repo, "rev-parse", "--git-common-dir")
+	if data, err := os.ReadFile(filepath.Join(repo, strings.TrimSpace(commonDir), "worktrees", "bisect-wt", "BISECT_START")); err != nil || strings.TrimSpace(string(data)) != branch {
+		t.Fatalf("前置条件：bisect 应通过 BISECT_START 记录分支占用，实际 file=%q err=%v", string(data), err)
+	}
+	if out, err := gitOutput(ctx, repo, "branch", "-D", branch); err == nil {
+		t.Fatalf("前置条件：git branch -D 应拒绝被 bisect 占用的分支，实际成功: %s", out)
 	}
 
 	err = deleteBranchAtCommit(ctx, repo, branch, strings.TrimSpace(tip))
@@ -876,6 +894,52 @@ func TestDeleteBranchRefusesBranchUsedByDetachedBisect(t *testing.T) {
 		t.Fatalf("bisect 的 Worktree HEAD 必须仍可解析，实际 err=%v out=%q", err, out)
 	}
 	_, _ = gitOutput(ctx, res.Active.Path, "bisect", "reset")
+}
+
+// ExitVerified 核验通过后、exitLocked 删目录前目标被推进：已核验快照必须贯穿删除路径，
+// 发现漂移即中止（ErrTargetChanged）且不删目录，绝不用新值替换删除操作数。
+func TestManagerExitVerifiedAbortsWhenDriftAfterVerification(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	mgr, err := NewManager(ctx, repo, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr.Enter(ctx, "late-drift", "slash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	managedBranch := res.Active.Branch
+	cardHead, _ := gitOutput(ctx, res.Active.Path, "rev-parse", "HEAD")
+
+	// Manager 锁内核验（ExitVerified）通过后，exitLocked 读到目标前推进分支：
+	// 用 CurrentBranch/HeadCommit 之前无法注入钩子，故通过 onExitAfterRemoveDir 之前的 removeWorktreeDir 不可行；
+	// 这里改为直接验证 verifiedTarget 贯穿：构造 exitLockedVerified 的快照与实际不一致。
+	mgr.mu.Lock()
+	_, err = mgr.exitLockedVerified(ctx, CleanupRemoved, true, verifiedTarget{branch: managedBranch, head: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"})
+	mgr.mu.Unlock()
+	if !errors.Is(err, ErrTargetChanged) {
+		t.Fatalf("快照与实际不一致时 exitLockedVerified 必须中止，实际: %v", err)
+	}
+	if _, statErr := os.Stat(res.Active.Path); statErr != nil {
+		t.Fatalf("中止时目录不得删除: %v", statErr)
+	}
+	if !branchExists(ctx, repo, managedBranch) {
+		t.Fatal("中止时分支不得删除")
+	}
+	// 快照一致时正常执行
+	mgr.mu.Lock()
+	exitRes, err := mgr.exitLockedVerified(ctx, CleanupRemoved, true, verifiedTarget{branch: managedBranch, head: strings.TrimSpace(cardHead)})
+	mgr.mu.Unlock()
+	if err != nil {
+		t.Fatalf("快照一致时应成功: %v", err)
+	}
+	if exitRes == nil || exitRes.Cleanup != CleanupRemoved {
+		t.Fatalf("expected CleanupRemoved, got %+v", exitRes)
+	}
+	if branchExists(ctx, repo, managedBranch) {
+		t.Fatal("快照一致时 d+y 应删除托管分支")
+	}
 }
 
 // ExitVerified：确认卡快照 (branch, head) 与执行时实际不一致（如 d 与 y 之间切了分支或提交）必须返回 ErrTargetChanged 且不执行任何删除。

@@ -501,8 +501,9 @@ func TestWorktreeExitConfirmDriftRequiresReconfirmation(t *testing.T) {
 		t.Fatalf("应重开展示 other-branch 的确认卡，实际: %+v", c.pendingWT)
 	}
 
-	// 2. 同分支新增提交（Head 推进）：同样中止并重开
+	// 2. 同分支新增提交（Head 推进）且新增未追踪文件：重开卡必须用最新状态渲染（披露未追踪文件、b 需二次确认），不得沿用旧卡状态
 	wt.active.Head = "2222222bbbbbbb"
+	wt.activeStatus = WorktreeStatus{Ahead: 2, Dirty: true, UntrackedFiles: 3}
 	c.handleWorktreeKey('d', false)
 	c.handleWorktreeKey('y', false)
 	if len(wt.exitCalls) != 0 {
@@ -511,6 +512,20 @@ func TestWorktreeExitConfirmDriftRequiresReconfirmation(t *testing.T) {
 	if c.pendingWT == nil || c.pendingWT.head != "2222222bbbbbbb" {
 		t.Fatalf("应重开携带新 HEAD 的确认卡，实际: %+v", c.pendingWT)
 	}
+	if !c.pendingWT.status.Dirty || c.pendingWT.status.UntrackedFiles != 3 || c.pendingWT.status.Ahead != 2 {
+		t.Fatalf("重开卡必须使用本次 InspectActive 返回的最新状态渲染，实际 status=%+v", c.pendingWT.status)
+	}
+	if n := len(c.chat.entries); n == 0 || !strings.Contains(c.chat.entries[n-1].Notice, "未追踪") {
+		t.Fatalf("重开卡文案应披露新增的未追踪文件: %q", c.chat.entries[len(c.chat.entries)-1].Notice)
+	}
+	// 新卡为脏态：按 b 必须进入二次确认而非直接执行
+	c.handleWorktreeKey('b', false)
+	if c.pendingWT == nil || len(wt.exitCalls) != 0 {
+		t.Fatalf("脏态重开卡按 b 应进入二次确认: pending=%v exitCalls=%v", c.pendingWT, wt.exitCalls)
+	}
+	// 取消二次确认回到第一阶段卡（快照 other-branch@2222222），并把状态恢复为非脏以便继续后续阶段
+	wt.activeStatus = WorktreeStatus{Ahead: 1}
+	c.pendingWT.confirmKey = 0
 	if n := len(c.chat.entries); n == 0 || !strings.Contains(c.chat.entries[n-1].Notice, "1111111") || !strings.Contains(c.chat.entries[n-1].Notice, "2222222") {
 		t.Fatalf("重弹确认卡应展示旧/新快照变化提示: %q", c.chat.entries[len(c.chat.entries)-1].Notice)
 	}

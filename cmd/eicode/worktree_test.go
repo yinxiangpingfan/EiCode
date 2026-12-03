@@ -236,7 +236,7 @@ func TestWorktreeCoordRuntimeSwitch(t *testing.T) {
 	}
 
 	// 强制退出回主仓库，所有运行时组件与信任、AGENTS.md、hooks.yaml 必须完整恢复
-	if _, _, err := coord.ExitVerified(tui.WorktreeActionForceRemove, "", ""); err != nil {
+	if _, _, err := coord.exitUnverified(tui.WorktreeActionForceRemove); err != nil {
 		t.Fatalf("Exit 失败: %v", err)
 	}
 	if coord.Active() != nil {
@@ -796,6 +796,134 @@ func TestShutdownDraftHintAndForeignOrDetachedBranchKept(t *testing.T) {
 	}
 }
 
+// exitInternalLocked 的 mustVerify=true 且快照为空时必须拒绝（不得退化为无校验强删）；
+// mustVerify=false 才允许无快照退出（Shutdown 等无卡路径）。
+func TestExitInternalMustVerifyRejectsEmptySnapshot(t *testing.T) {
+	repo := initTestGitRepo(t)
+	ctx := context.Background()
+	sess, err := store.Open(repo, "noop", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	tools := tool.NewRegistry(repo)
+	mgr, err := worktree.NewManager(ctx, repo, "", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord := newWorktreeCoord(mgr, repo, "m", tools, nil, nil, nil, nil, nil, sess)
+	defer coord.Shutdown(ctx)
+	if _, _, err := coord.Enter("empty-snapshot"); err != nil {
+		t.Fatal(err)
+	}
+	wtPath := mgr.Active().Path
+
+	coord.opMu.Lock()
+	_, err = coord.exitInternalLocked(ctx, sess, tui.WorktreeActionForceRemove, true, true, "", "")
+	coord.opMu.Unlock()
+	if !errors.Is(err, tui.ErrWorktreeTargetChanged) {
+		t.Fatalf("mustVerify 且快照为空必须返回 ErrWorktreeTargetChanged，实际: %v", err)
+	}
+	if _, statErr := os.Stat(wtPath); statErr != nil {
+		t.Fatalf("拒绝时目录不得删除: %v", statErr)
+	}
+	if mgr.Active() == nil {
+		t.Fatal("拒绝时应仍在 Worktree 中")
+	}
+
+	// mustVerify=false 的无卡路径（Shutdown）允许无快照执行
+	coord.opMu.Lock()
+	_, err = coord.exitInternalLocked(ctx, sess, tui.WorktreeActionKeep, true, false, "", "")
+	coord.opMu.Unlock()
+	if err != nil {
+		t.Fatalf("mustVerify=false 无快照 keep 应成功: %v", err)
+	}
+}
+
+// 工具 exit_worktree：d 与 y 之间目标漂移时，协调层必须在 ErrTargetChanged 后刷新快照并再次弹卡，
+// 用新卡确认的快照执行，而不是直接返回错误。
+func TestWorktreeToolExitReconfirmsOnTargetDrift(t *testing.T) {
+	repo := initTestGitRepo(t)
+	ctx := context.Background()
+	sess, err := store.Open(repo, "noop", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	tools := tool.NewRegistry(repo)
+	mgr, err := worktree.NewManager(ctx, repo, "", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord := newWorktreeCoord(mgr, repo, "m", tools, nil, nil, nil, nil, nil, sess)
+	defer coord.Shutdown(ctx)
+	if err := coord.registerWorktreeTools(tools); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := coord.Enter("tool-drift"); err != nil {
+		t.Fatal(err)
+	}
+	wtPath := mgr.Active().Path
+	branch := mgr.Active().Branch
+	// 让状态为"有改动"以强制走确认卡
+	if err := os.WriteFile(filepath.Join(wtPath, "dirty.txt"), []byte("d\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var prompts int
+	var seenHeads []string
+	coord.SetPromptExit(func(_ context.Context, name, br, head, path string, st tui.WorktreeStatus) tui.WorktreeExitAction {
+		prompts++
+		seenHeads = append(seenHeads, head)
+		if prompts == 1 {
+			// 第一次弹卡后、协调层执行前：在 Worktree 内落地一个新提交，使旧快照失效
+			if err := os.WriteFile(filepath.Join(wtPath, "late.txt"), []byte("l\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("git", "-C", wtPath, "add", "late.txt", "dirty.txt")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git add: %v\n%s", err, out)
+			}
+			cmd = exec.Command("git", "-C", wtPath, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "late")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git commit: %v\n%s", err, out)
+			}
+			return tui.WorktreeActionForceRemove // 用户按 d+y，但协调层执行时会发现快照已漂移
+		}
+		return tui.WorktreeActionKeep // 第二次用新快照弹卡，用户改选保留
+	})
+	res := tools.Execute(ctx, "exit_worktree", json.RawMessage(`{"action":"remove"}`))
+	if res.IsError {
+		t.Fatalf("目标漂移后应重新弹卡而非报错，实际: %+v", res)
+	}
+	if prompts < 2 {
+		t.Fatalf("目标漂移后应至少重新弹卡一次，实际 prompts=%d", prompts)
+	}
+	if len(seenHeads) < 2 || seenHeads[0] == seenHeads[1] {
+		t.Fatalf("第二次弹卡应携带刷新后的新 HEAD，实际 heads=%v", seenHeads)
+	}
+	if _, statErr := os.Stat(wtPath); statErr != nil {
+		t.Fatalf("第二次用户选 keep，目录应保留: %v", statErr)
+	}
+	if mgr.Active() != nil {
+		t.Fatalf("keep 后应离开 Worktree，实际 active=%+v", mgr.Active())
+	}
+	if !branchExists(ctx, repo, branch) {
+		t.Fatal("keep 后分支必须保留")
+	}
+	if !strings.Contains(res.Content, "keep") && !strings.Contains(res.Content, branch) {
+		t.Fatalf("工具结果应说明保留结果，实际: %q", res.Content)
+	}
+}
+
+func branchExists(ctx context.Context, repo, branch string) bool {
+	out, err := exec.Command("git", "-C", repo, "branch", "--list", branch).Output()
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(out), branch)
+}
+
 func TestWorktreeCoordInspectLockedAndVerifiedRemove(t *testing.T) {
 	repo := initTestGitRepo(t)
 	ctx := context.Background()
@@ -833,7 +961,7 @@ func TestWorktreeCoordInspectLockedAndVerifiedRemove(t *testing.T) {
 	}
 
 	// coord1 保留退出后，在目录里切换到 custom-branch 并提交
-	if _, _, err := coord1.ExitVerified(tui.WorktreeActionKeep, "", ""); err != nil {
+	if _, _, err := coord1.exitUnverified(tui.WorktreeActionKeep); err != nil {
 		t.Fatal(err)
 	}
 	runGit := func(dir string, args ...string) {
@@ -989,7 +1117,7 @@ func TestRollbackEnteredPreservesReusedBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 	branch := coord.Active().Branch
-	if _, _, err := coord.ExitVerified(tui.WorktreeActionBranchKept, "", ""); err != nil {
+	if _, _, err := coord.exitUnverified(tui.WorktreeActionBranchKept); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1183,7 +1311,7 @@ func TestOnNewSessionSerializesWithInFlightExitAndClearsNotices(t *testing.T) {
 		defer coord.opMu.Unlock()
 		close(locked)
 		time.Sleep(60 * time.Millisecond)
-		_, err := coord.exitInternalLocked(ctx, sess, tui.WorktreeActionRemoveClean, true, "", "")
+		_, err := coord.exitInternalLocked(ctx, sess, tui.WorktreeActionRemoveClean, true, false, "", "")
 		exitDone <- err
 	}()
 	<-locked
@@ -1284,7 +1412,7 @@ func TestOnSessionSwitchClearsStaleExitNoticeFromInFlightExit(t *testing.T) {
 		defer coord.opMu.Unlock()
 		close(locked)
 		time.Sleep(60 * time.Millisecond)
-		_, err := coord.exitInternalLocked(ctx, sess1, tui.WorktreeActionRemoveClean, true, "", "")
+		_, err := coord.exitInternalLocked(ctx, sess1, tui.WorktreeActionRemoveClean, true, false, "", "")
 		exitDone <- err
 	}()
 	<-locked

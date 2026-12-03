@@ -658,7 +658,15 @@ func (m *Manager) ExitVerified(ctx context.Context, mode CleanupMode, force bool
 			displayTargetBranch(expectedBranch), shortCommit(expectedHead),
 			displayTargetBranch(curBranch), shortCommit(curHead))
 	}
-	return m.exitLocked(ctx, mode, force)
+	// 已核验的快照必须贯穿删除路径：exitLocked 删目录前复核、并以该 head 作为分支删除的 CAS 操作数，
+	// 绝不在中途重新读取并采用新值。
+	return m.exitLockedVerified(ctx, mode, force, verifiedTarget{branch: curBranch, head: curHead})
+}
+
+// verifiedTarget 表示已经核验、必须贯穿删除路径的 (branch, head) 快照。
+type verifiedTarget struct {
+	branch string
+	head   string
 }
 
 // Exit 退出当前活跃 Worktree 并按 mode 处理目录与分支。
@@ -670,6 +678,12 @@ func (m *Manager) Exit(ctx context.Context, mode CleanupMode, force bool) (*Exit
 
 // exitLocked 是 Exit/ExitVerified 的共享实现，调用方必须已持有 m.mu。
 func (m *Manager) exitLocked(ctx context.Context, mode CleanupMode, force bool) (*ExitResult, error) {
+	return m.exitLockedVerified(ctx, mode, force, verifiedTarget{})
+}
+
+// exitLockedVerified 是 Exit/ExitVerified 的共享实现；verified 非空时表示删除目标已经确认卡核验，
+// 删目录前若实际检出与快照不一致必须中止，且分支删除固定使用 verified.head 作为 CAS 操作数。
+func (m *Manager) exitLockedVerified(ctx context.Context, mode CleanupMode, force bool, verified verifiedTarget) (*ExitResult, error) {
 	if m.active == nil {
 		return nil, errors.New("当前不在任何托管 Worktree 中")
 	}
@@ -695,6 +709,17 @@ func (m *Manager) exitLocked(ctx context.Context, mode CleanupMode, force bool) 
 		curHead, headErr := HeadCommit(ctx, act.Path)
 		if headErr != nil {
 			return nil, fmt.Errorf("退出前读取 Worktree HEAD 失败: %w", headErr)
+		}
+		// 已核验快照存在时：删目录前复核，任一不一致即中止，绝不用新值替换删除操作数。
+		if verified.branch != "" || verified.head != "" {
+			if curBranch != verified.branch || curHead != verified.head {
+				return nil, fmt.Errorf("%w: 预期 %s (%s)，实际 %s (%s）",
+					ErrTargetChanged,
+					displayTargetBranch(verified.branch), shortCommit(verified.head),
+					displayTargetBranch(curBranch), shortCommit(curHead))
+			}
+			// 分支删除的 CAS 操作数固定为已核验的 head。
+			curHead = verified.head
 		}
 		if !force {
 			if curBranch != BranchName(act.Name) {
@@ -1149,39 +1174,93 @@ func removeWorktreeDir(ctx context.Context, mainRoot, wtPath string, force bool)
 	return nil
 }
 
-// ErrBranchMoved 表示分支在确认后被其他 Git 进程推进或正处于检出状态，已确认的 SHA 不再匹配，分支被保留。
-var ErrBranchMoved = errors.New("分支在确认后已被更新或仍被检出，已保留")
+// ErrBranchMoved 表示分支在确认后被其他 Git 进程推进或正处于检出/bisect 占用状态，已确认的 SHA 不再匹配，分支被保留。
+var ErrBranchMoved = errors.New("分支在确认后已被更新或仍被占用，已保留")
 
-// deleteBranchAtCommit 以已确认的 commit 为前置条件删除分支，并同时保留 Git 自身的 Worktree/bisect 保护。
+// deleteBranchAtCommit 以已确认的 commit 为原子前置条件删除分支，并同时保留 Git 自身的 Worktree/bisect 占用保护。
 //
-// 两个 Git 原语各只有一半保证：`update-ref -d <ref> <sha>` 有 SHA 原子校验但不检查分支是否被
-// Worktree/bisect 使用（实测会把正在 bisect 的分支删掉、留下 HEAD 不可解析的坏 Worktree）；
-// `branch -D` 有 Worktree/bisect 保护却不校验 SHA。因此采用两步法同时强制两者：
-//  1. 锁内 rev-parse 核验 refs/heads/<branch> 仍指向 expectedCommit，否则保留并返回 ErrBranchMoved；
-//  2. 紧接着用 git branch -D 删除，由 Git 拒绝仍被任意 Worktree（含主仓库、detached bisect）占用的分支。
+// 两个 Git 原语各只有一半保证：`update-ref -d <ref> <sha>` 有原子的 SHA 比较删除但不检查占用；
+// `branch -D` 有占用保护却不校验 SHA（核验与删除之间被推进会误删未确认提交）。
+// 因此把两种保证拆开各自强制：
+//  1. 占用预检（见 branchInUse）：覆盖 porcelain 可见的附着检出，以及 detached bisect 通过
+//     .git/worktrees/<id>/BISECT_START|BISECT_NAMES 与主仓库 .git/BISECT_* 记录的占用——后者在 bisect
+//     推进到中点后 Worktree 变为 detached，porcelain 看不到分支名，但 Git 自身仍会拒绝删除；
+//  2. 原子比较删除：`update-ref -d refs/heads/<branch> <expectedCommit>`，当且仅当分支仍指向确认时提交才删除，
+//     彻底消除核验与删除之间被外部 Git 进程推进的窗口。
 //
-// 两步之间仅剩同进程连续 exec 的毫秒级窗口，且本进程持有的 .meta/<name>.lock 已排除其他 EiCode 进程；
-// 纯外部 Git 进程在该窗口内推进分支的概率极低，但这是 Git 未暴露带保护的事务删除接口下唯一可行的方案。
-// 绝不使用无 SHA 校验的 branch -D，也绝不使用无检出保护的 update-ref -d。
+// 占用预检与原子删除之间仍有极短窗口，但与 Git 自身 branch -D 的实现是同一级别的外部进程竞态，
+// 且本进程持有的 .meta/<name>.lock 已排除其他 EiCode 进程。任一检查失败一律保留并返回 ErrBranchMoved。
 func deleteBranchAtCommit(ctx context.Context, mainRoot, branch, expectedCommit string) error {
 	expectedCommit = strings.TrimSpace(expectedCommit)
 	if expectedCommit == "" {
 		return fmt.Errorf("%w: %s（缺少已确认的提交）", ErrBranchMoved, branch)
 	}
-	// 步骤 1：SHA 前置条件。分支已不存在视为已清理（幂等）；仍存在但 SHA 不匹配则保留。
-	cur, err := gitOutput(ctx, mainRoot, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch)
-	if err != nil {
+	// 步骤 1：占用预检。被任何 Worktree 附着检出或被任意 bisect 命名使用时保留。
+	if inUse, where, err := branchInUse(ctx, mainRoot, branch); err != nil {
+		return fmt.Errorf("%w: %s（核验占用状态失败: %v）", ErrBranchMoved, branch, err)
+	} else if inUse {
+		return fmt.Errorf("%w: %s（仍被 %s 使用）", ErrBranchMoved, branch, where)
+	}
+	// 步骤 2：原子比较删除。分支已不存在视为已清理（幂等）；SHA 不匹配则 Git 拒绝并保留。
+	if _, err := gitOutput(ctx, mainRoot, "update-ref", "-d", "refs/heads/"+branch, expectedCommit); err != nil {
 		if !branchExists(ctx, mainRoot, branch) {
 			return nil
 		}
-		return fmt.Errorf("%w: %s（核验提交失败: %v）", ErrBranchMoved, branch, err)
-	}
-	if strings.TrimSpace(cur) != expectedCommit {
-		return fmt.Errorf("%w: %s（已确认 %s，实际 %s）", ErrBranchMoved, branch, shortCommit(expectedCommit), shortCommit(cur))
-	}
-	// 步骤 2：git branch -D 自带 Worktree/bisect 占用保护，拒绝被占用的分支。
-	if _, err := gitOutput(ctx, mainRoot, "branch", "-D", branch); err != nil {
 		return fmt.Errorf("%w: %s: %v", ErrBranchMoved, branch, err)
 	}
 	return nil
+}
+
+// branchInUse 判断分支是否正被任意 Worktree 附着检出（含主仓库），或被任意位置的 bisect 命名使用。
+// 返回占用位置描述供错误信息使用。它复现 Git 自身在 branch -D 中执行的占用判定，使 update-ref 的原子删除
+// 不会绕过这层保护。
+func branchInUse(ctx context.Context, mainRoot, branch string) (bool, string, error) {
+	ref := "refs/heads/" + branch
+	registered, err := ListRegistered(ctx, mainRoot)
+	if err != nil {
+		return false, "", err
+	}
+	for _, reg := range registered {
+		if reg.Branch == branch {
+			return true, reg.Path + " 检出", nil
+		}
+	}
+	// bisect：附着检出阶段 porcelain 能看到；推进到中点后 Worktree 变为 detached，只能读 BISECT_* 文件。
+	commonDir, err := gitOutput(ctx, mainRoot, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return false, "", err
+	}
+	commonDir = strings.TrimSpace(commonDir)
+	if abs, err := filepath.Abs(filepath.Join(mainRoot, commonDir)); err == nil {
+		commonDir = abs
+	}
+	candidates := []string{filepath.Join(commonDir, "BISECT_START"), filepath.Join(commonDir, "BISECT_NAMES")}
+	if entries, err := os.ReadDir(filepath.Join(commonDir, "worktrees")); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			candidates = append(candidates,
+				filepath.Join(commonDir, "worktrees", e.Name(), "BISECT_START"),
+				filepath.Join(commonDir, "worktrees", e.Name(), "BISECT_NAMES"),
+			)
+		}
+	}
+	for _, p := range candidates {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+			// BISECT_NAMES 可能为 "branch" 或 "refs/heads/branch"（或带 good/bad 术语前缀）
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			if line == branch || line == ref || strings.HasSuffix(line, "/"+branch) {
+				return true, "bisect（" + p + "）", nil
+			}
+		}
+	}
+	return false, "", nil
 }
