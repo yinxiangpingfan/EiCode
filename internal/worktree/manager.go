@@ -1,0 +1,739 @@
+package worktree
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"eicode/internal/logx"
+)
+
+// CleanupMode 表示退出或删除 Worktree 时的清理方式。
+type CleanupMode string
+
+const (
+	CleanupRemoved    CleanupMode = "removed"
+	CleanupKept       CleanupMode = "kept"
+	CleanupBranchKept CleanupMode = "branch_kept"
+)
+
+// Active 表示当前进程正处于并持锁的托管 Worktree。
+type Active struct {
+	Name           string
+	Path           string
+	Branch         string
+	BaseCommit     string
+	OriginalCwd    string
+	OriginalBranch string
+}
+
+// EnterResult 描述进入或恢复 Worktree 的结果与初始化告警。
+type EnterResult struct {
+	Active   Active
+	Reused   bool
+	Init     InitReport
+	Warnings []string
+}
+
+// ExitResult 描述退出 Worktree 的结果。
+type ExitResult struct {
+	Name        string
+	Branch      string
+	Path        string
+	Cleanup     CleanupMode
+	RestoredCwd string
+}
+
+// Info 用于 /worktree list 展示单条托管 Worktree 的状态快照。
+type Info struct {
+	Name           string
+	Path           string
+	Branch         string
+	BaseCommit     string
+	OriginalBranch string
+	CreatedAt      time.Time
+	LastActiveAt   time.Time
+	Active         bool
+	LockedByOther  bool
+	Status         Status
+	Missing        bool
+}
+
+// PruneReport 汇报一次过期惰性清理的成果与跳过原因。
+type PruneReport struct {
+	StaleDays int
+	Removed   []string
+	Skipped   map[string]string
+}
+
+// Manager 负责单一 Git 主仓库内全部托管 Worktree 的生命周期与文件锁管理。
+type Manager struct {
+	mu                sync.Mutex
+	repo              RepoInfo
+	startCwd          string
+	userConfigPath    string
+	trusted           func() bool
+	now               func() time.Time
+	startedInWorktree bool
+
+	active     *Active
+	activeLock *Lock
+}
+
+// NewManager 构造主仓库的 Worktree Manager；非 Git 目录返回 ErrNotGitRepo。
+func NewManager(ctx context.Context, cwd, userConfigPath string, trusted func() bool) (*Manager, error) {
+	info, err := DetectRepo(ctx, cwd)
+	if err != nil {
+		return nil, err
+	}
+	absCwd, err := filepath.Abs(cwd)
+	if err != nil {
+		absCwd = cwd
+	}
+	return &Manager{
+		repo:              info,
+		startCwd:          canonicalPath(absCwd),
+		userConfigPath:    userConfigPath,
+		trusted:           trusted,
+		now:               time.Now,
+		startedInWorktree: info.IsWorktree,
+	}, nil
+}
+
+// MainRoot 返回主仓库工作树根目录。
+func (m *Manager) MainRoot() string { return m.repo.MainRoot }
+
+// CommonDir 返回公共 .git 目录。
+func (m *Manager) CommonDir() string { return m.repo.CommonDir }
+
+// StartedInWorktree 报告进程启动时本身是否就位于外部或子 Worktree 目录中。
+func (m *Manager) StartedInWorktree() bool { return m.startedInWorktree }
+
+// Active 返回当前活跃的托管 Worktree 副本（不在 Worktree 中时返回 nil）。
+func (m *Manager) Active() *Active {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.active == nil {
+		return nil
+	}
+	cp := *m.active
+	return &cp
+}
+
+func (m *Manager) isTrusted() bool {
+	return m.trusted != nil && m.trusted()
+}
+
+func (m *Manager) currentTime() time.Time {
+	if m.now != nil {
+		return m.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (m *Manager) projectConfigPath() string {
+	return filepath.Join(m.repo.MainRoot, ".eicode", "worktree.yaml")
+}
+
+// Enter 创建并进入新的托管 Worktree，或进入已存在的空闲同名托管 Worktree。
+// 省略 name 时自动生成唯一短名。禁止在 Worktree 内嵌套调用。
+func (m *Manager) Enter(ctx context.Context, name, createdBy string) (*EnterResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.startedInWorktree || m.active != nil {
+		return nil, ErrNestedWorktree
+	}
+	now := m.currentTime()
+	if strings.TrimSpace(name) == "" {
+		gen, err := GenerateName(m.repo.MainRoot, now)
+		if err != nil {
+			return nil, err
+		}
+		name = gen
+	}
+	wtPath, err := ManagedPath(m.repo.MainRoot, name)
+	if err != nil {
+		return nil, err
+	}
+	branch := BranchName(name)
+	if err := CheckBranchName(ctx, m.repo.MainRoot, branch); err != nil {
+		return nil, err
+	}
+	registered, err := ListRegistered(ctx, m.repo.MainRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	canonTarget := canonicalPath(wtPath)
+	// 情况 1：同名托管 Worktree 已存在且已登记 → 校验锁并复用进入
+	if reg, exists := registered[canonTarget]; exists && !reg.Prunable {
+		if _, statErr := os.Stat(wtPath); statErr == nil {
+			return m.enterExistingLocked(ctx, name, wtPath, reg, now)
+		}
+	}
+
+	// 检查目标目录是否已被非 Worktree 文件/目录占用
+	if _, statErr := os.Lstat(wtPath); statErr == nil {
+		return nil, fmt.Errorf("目标路径 %s 已存在但不是已登记的 Git Worktree", wtPath)
+	}
+	// 检查同名本地分支是否已被其他 Worktree 检出
+	for _, reg := range registered {
+		if reg.Branch == branch && !reg.Prunable {
+			return nil, fmt.Errorf("分支 %s 已被其他 Worktree（%s）检出", branch, reg.Path)
+		}
+	}
+
+	// 写入 .git/info/exclude（零污染，不改 .gitignore）
+	if err := EnsureInfoExclude(m.repo.CommonDir); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(WorktreesRoot(m.repo.MainRoot), 0o755); err != nil {
+		return nil, fmt.Errorf("创建 Worktree 根目录失败: %w", err)
+	}
+	lock, err := tryAcquireLock(m.repo.MainRoot, name)
+	if err != nil {
+		return nil, err
+	}
+
+	origBranch := CurrentBranch(ctx, m.repo.MainRoot)
+	baseCommit, err := HeadCommit(ctx, m.repo.MainRoot)
+	if err != nil {
+		lock.Release()
+		return nil, err
+	}
+
+	var addArgs []string
+	if branchExists(ctx, m.repo.MainRoot, branch) {
+		addArgs = []string{"worktree", "add", wtPath, branch}
+	} else {
+		addArgs = []string{"worktree", "add", "-b", branch, wtPath}
+	}
+	if _, err := gitOutput(ctx, m.repo.MainRoot, addArgs...); err != nil {
+		lock.Release()
+		return nil, fmt.Errorf("创建 Worktree 失败: %w", err)
+	}
+
+	if newHead, err := HeadCommit(ctx, wtPath); err == nil && newHead != "" {
+		baseCommit = newHead
+	}
+
+	cfg, cfgWarnings := LoadConfig(m.userConfigPath, m.projectConfigPath(), m.isTrusted())
+	initRep := InitWorkspace(ctx, m.repo.MainRoot, wtPath, name, cfg)
+	var warnings []string
+	warnings = append(warnings, cfgWarnings...)
+	warnings = append(warnings, initRep.Warnings...)
+	if hookWarn := ConfigureGitHooks(ctx, m.repo.MainRoot, wtPath); hookWarn != "" {
+		warnings = append(warnings, hookWarn)
+	}
+
+	meta := Metadata{
+		Name:           name,
+		Path:           canonicalPath(wtPath),
+		Branch:         branch,
+		BaseCommit:     baseCommit,
+		OriginalBranch: origBranch,
+		CreatedAt:      now,
+		LastActiveAt:   now,
+		CreatedBy:      createdBy,
+	}
+	if err := writeMetadata(m.repo.MainRoot, meta); err != nil {
+		warnings = append(warnings, fmt.Sprintf("写入 Worktree 元数据失败: %v", err))
+	}
+
+	act := Active{
+		Name:           name,
+		Path:           canonicalPath(wtPath),
+		Branch:         branch,
+		BaseCommit:     baseCommit,
+		OriginalCwd:    m.repo.MainRoot,
+		OriginalBranch: origBranch,
+	}
+	m.active = &act
+	m.activeLock = lock
+	logx.Usage().Info("worktree enter", "name", name, "branch", branch, "path", act.Path)
+	return &EnterResult{Active: act, Reused: false, Init: initRep, Warnings: warnings}, nil
+}
+
+func (m *Manager) enterExistingLocked(ctx context.Context, name, wtPath string, reg RegisteredWorktree, now time.Time) (*EnterResult, error) {
+	lock, err := tryAcquireLock(m.repo.MainRoot, name)
+	if err != nil {
+		return nil, err
+	}
+	branch := reg.Branch
+	if branch == "" {
+		branch = BranchName(name)
+	}
+	origBranch := CurrentBranch(ctx, m.repo.MainRoot)
+	meta, err := readMetadata(m.repo.MainRoot, name)
+	if err != nil {
+		// 元数据丢失时保守留空 BaseCommit，避免把已有新提交误判为 ahead=0。
+		meta = Metadata{
+			Name:           name,
+			Path:           canonicalPath(wtPath),
+			Branch:         branch,
+			BaseCommit:     "",
+			OriginalBranch: origBranch,
+			CreatedAt:      now,
+		}
+	}
+	meta.Path = canonicalPath(wtPath)
+	meta.Branch = branch
+	meta.LastActiveAt = now
+	var warnings []string
+	if err := writeMetadata(m.repo.MainRoot, meta); err != nil {
+		warnings = append(warnings, fmt.Sprintf("更新 Worktree 元数据失败: %v", err))
+	}
+	act := Active{
+		Name:           name,
+		Path:           meta.Path,
+		Branch:         branch,
+		BaseCommit:     meta.BaseCommit,
+		OriginalCwd:    m.repo.MainRoot,
+		OriginalBranch: origBranch,
+	}
+	m.active = &act
+	m.activeLock = lock
+	logx.Usage().Info("worktree enter (reused)", "name", name, "branch", branch, "path", act.Path)
+	return &EnterResult{Active: act, Reused: true, Warnings: warnings}, nil
+}
+
+// Restore 在会话恢复（启动自动恢复 / --resume / /resume）时执行三重身份核验并切入目标 Worktree：
+//  1. 规范化路径位于当前主仓库托管根 .eicode/worktrees/ 内；
+//  2. 在主仓库 git worktree list --porcelain 中合法登记；
+//  3. 成功非阻塞获取 .meta/<name>.lock 独占锁。
+func (m *Manager) Restore(ctx context.Context, name, recordedPath string) (*EnterResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.startedInWorktree {
+		return nil, ErrNestedWorktree
+	}
+	// 如果已持锁且正是同一个目标，只需刷新心跳直接返回
+	if m.active != nil && m.active.Name == name {
+		m.touchLocked(name)
+		return &EnterResult{Active: *m.active, Reused: true}, nil
+	}
+	if m.active != nil {
+		return nil, ErrNestedWorktree
+	}
+	expectedPath, err := ManagedPath(m.repo.MainRoot, name)
+	if err != nil {
+		return nil, err
+	}
+	canonExpected := canonicalPath(expectedPath)
+	if recordedPath != "" && canonicalPath(recordedPath) != canonExpected {
+		return nil, fmt.Errorf("记录的 Worktree 路径 %s 不属于当前主仓库托管目录", recordedPath)
+	}
+	if _, err := os.Stat(expectedPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %s", ErrNotFound, name)
+		}
+		return nil, err
+	}
+	registered, err := ListRegistered(ctx, m.repo.MainRoot)
+	if err != nil {
+		return nil, err
+	}
+	reg, ok := registered[canonExpected]
+	if !ok || reg.Prunable {
+		return nil, fmt.Errorf("路径 %s 未登记为当前仓库的有效 Git Worktree", expectedPath)
+	}
+	return m.enterExistingLocked(ctx, name, expectedPath, reg, m.currentTime())
+}
+
+// TouchActive 原子刷新当前活跃 Worktree 的 last_active_at 心跳（如 TurnDone 时调用）。
+func (m *Manager) TouchActive() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.active == nil {
+		return
+	}
+	m.touchLocked(m.active.Name)
+}
+
+func (m *Manager) touchLocked(name string) {
+	meta, err := readMetadata(m.repo.MainRoot, name)
+	if err != nil {
+		return
+	}
+	meta.LastActiveAt = m.currentTime()
+	if err := writeMetadata(m.repo.MainRoot, meta); err != nil {
+		logx.Dev().Info("刷新 worktree 心跳失败", "name", name, "err", err.Error())
+	}
+}
+
+// ReleaseActive 释放当前持有的 Worktree 独占锁并刷新心跳，但不删除目录或分支。
+// 用于切换会话或进程退出静默保留场景。
+func (m *Manager) ReleaseActive() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.active == nil {
+		return
+	}
+	m.touchLocked(m.active.Name)
+	if m.activeLock != nil {
+		m.activeLock.Release()
+		m.activeLock = nil
+	}
+	m.active = nil
+}
+
+// InspectActive 检查当前活跃 Worktree 的未提交改动与新提交数。
+func (m *Manager) InspectActive(ctx context.Context) (Status, error) {
+	m.mu.Lock()
+	act := m.active
+	m.mu.Unlock()
+	if act == nil {
+		return Status{}, errors.New("当前不在任何托管 Worktree 中")
+	}
+	return InspectStatus(ctx, act.Path, act.BaseCommit)
+}
+
+// Inspect 检查指定托管 Worktree 的状态。
+func (m *Manager) Inspect(ctx context.Context, name string) (Status, error) {
+	wtPath, err := ManagedPath(m.repo.MainRoot, name)
+	if err != nil {
+		return Status{}, err
+	}
+	if _, err := os.Stat(wtPath); err != nil {
+		return Status{}, fmt.Errorf("%w: %s", ErrNotFound, name)
+	}
+	meta, err := readMetadata(m.repo.MainRoot, name)
+	base := ""
+	if err == nil {
+		base = meta.BaseCommit
+	}
+	return InspectStatus(ctx, wtPath, base)
+}
+
+// Exit 退出当前活跃 Worktree 并按 mode 处理目录与分支。
+func (m *Manager) Exit(ctx context.Context, mode CleanupMode, force bool) (*ExitResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.active == nil {
+		return nil, errors.New("当前不在任何托管 Worktree 中")
+	}
+	act := *m.active
+	switch mode {
+	case CleanupKept:
+		m.touchLocked(act.Name)
+	case CleanupBranchKept:
+		if err := removeWorktreeDir(ctx, m.repo.MainRoot, act.Path, force); err != nil {
+			return nil, err
+		}
+		removeMetadata(m.repo.MainRoot, act.Name)
+	case CleanupRemoved:
+		if err := removeWorktreeDir(ctx, m.repo.MainRoot, act.Path, force); err != nil {
+			return nil, err
+		}
+		removeMetadata(m.repo.MainRoot, act.Name)
+		delForce := force || branchAtCommit(ctx, m.repo.MainRoot, act.Branch, act.BaseCommit)
+		if branchExists(ctx, m.repo.MainRoot, act.Branch) {
+			if err := deleteBranch(ctx, m.repo.MainRoot, act.Branch, delForce); err != nil {
+				// 目录已删除，必须先清理活跃状态与锁，避免留下指向已删除目录的僵尸状态。
+				if m.activeLock != nil {
+					m.activeLock.Release()
+					m.activeLock = nil
+				}
+				m.active = nil
+				return nil, err
+			}
+		}
+	default:
+		return nil, fmt.Errorf("未知清理模式 %q", mode)
+	}
+	if m.activeLock != nil {
+		m.activeLock.Release()
+		m.activeLock = nil
+	}
+	m.active = nil
+	logx.Usage().Info("worktree exit", "name", act.Name, "cleanup", string(mode))
+	return &ExitResult{
+		Name:        act.Name,
+		Branch:      act.Branch,
+		Path:        act.Path,
+		Cleanup:     mode,
+		RestoredCwd: m.repo.MainRoot,
+	}, nil
+}
+
+// Remove 删除指定的非活跃托管 Worktree（当前活跃或被他进程锁定时拒绝）。
+func (m *Manager) Remove(ctx context.Context, name string, mode CleanupMode, force bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if mode != CleanupRemoved && mode != CleanupBranchKept {
+		return fmt.Errorf("Remove 不支持清理模式 %q", mode)
+	}
+	if m.active != nil && m.active.Name == name {
+		return fmt.Errorf("Worktree %s 当前正在使用中，请先执行 /worktree exit", name)
+	}
+	wtPath, err := ManagedPath(m.repo.MainRoot, name)
+	if err != nil {
+		return err
+	}
+	registered, err := ListRegistered(ctx, m.repo.MainRoot)
+	if err != nil {
+		return err
+	}
+	canonTarget := canonicalPath(wtPath)
+	reg, isReg := registered[canonTarget]
+	_, statErr := os.Lstat(wtPath)
+	meta, metaErr := readMetadata(m.repo.MainRoot, name)
+	if !isReg && errors.Is(statErr, os.ErrNotExist) && errors.Is(metaErr, os.ErrNotExist) {
+		return fmt.Errorf("%w: %s", ErrNotFound, name)
+	}
+
+	lock, err := tryAcquireLock(m.repo.MainRoot, name)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+
+	branch := BranchName(name)
+	if isReg && reg.Branch != "" {
+		branch = reg.Branch
+	} else if metaErr == nil && meta.Branch != "" {
+		branch = meta.Branch
+	}
+
+	if isReg || statErr == nil {
+		if err := removeWorktreeDir(ctx, m.repo.MainRoot, wtPath, force); err != nil {
+			return err
+		}
+	}
+	if mode == CleanupRemoved && branchExists(ctx, m.repo.MainRoot, branch) {
+		delForce := force || (metaErr == nil && branchAtCommit(ctx, m.repo.MainRoot, branch, meta.BaseCommit))
+		if err := deleteBranch(ctx, m.repo.MainRoot, branch, delForce); err != nil {
+			return err
+		}
+	}
+	removeMetadata(m.repo.MainRoot, name)
+	_, _ = gitOutput(ctx, m.repo.MainRoot, "worktree", "prune")
+	logx.Usage().Info("worktree remove", "name", name, "mode", string(mode))
+	return nil
+}
+
+// List 返回本仓库全部托管 Worktree 的状态快照（按名称排序）。
+func (m *Manager) List(ctx context.Context) ([]Info, error) {
+	m.mu.Lock()
+	activeName := ""
+	if m.active != nil {
+		activeName = m.active.Name
+	}
+	m.mu.Unlock()
+
+	registered, err := ListRegistered(ctx, m.repo.MainRoot)
+	if err != nil {
+		return nil, err
+	}
+	wtRoot := canonicalPath(WorktreesRoot(m.repo.MainRoot))
+
+	byName := map[string]*Info{}
+	// 1. 扫描 .meta/*.json
+	if entries, err := os.ReadDir(MetaDir(m.repo.MainRoot)); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			name := strings.TrimSuffix(e.Name(), ".json")
+			if ValidateName(name) != nil {
+				continue
+			}
+			meta, err := readMetadata(m.repo.MainRoot, name)
+			if err != nil {
+				continue
+			}
+			byName[name] = &Info{
+				Name:           name,
+				Path:           canonicalPath(filepath.Join(wtRoot, name)),
+				Branch:         meta.Branch,
+				BaseCommit:     meta.BaseCommit,
+				OriginalBranch: meta.OriginalBranch,
+				CreatedAt:      meta.CreatedAt,
+				LastActiveAt:   meta.LastActiveAt,
+			}
+		}
+	}
+	// 2. 合并 git worktree list --porcelain 中位于托管根下的 Worktree
+	for p, reg := range registered {
+		if !isWithinDir(wtRoot, p) || p == wtRoot {
+			continue
+		}
+		rel, err := filepath.Rel(wtRoot, p)
+		if err != nil || strings.ContainsRune(rel, filepath.Separator) || ValidateName(rel) != nil {
+			continue
+		}
+		it, ok := byName[rel]
+		if !ok {
+			it = &Info{Name: rel, Path: p, Branch: reg.Branch}
+			byName[rel] = it
+		}
+		if reg.Branch != "" {
+			it.Branch = reg.Branch
+		}
+	}
+
+	out := make([]Info, 0, len(byName))
+	for _, it := range byName {
+		it.Active = it.Name == activeName
+		if _, err := os.Stat(it.Path); err != nil {
+			it.Missing = true
+		} else {
+			st, _ := InspectStatus(ctx, it.Path, it.BaseCommit)
+			it.Status = st
+		}
+		if !it.Active {
+			if lk, err := tryAcquireLock(m.repo.MainRoot, it.Name); err != nil {
+				if errors.Is(err, ErrLocked) {
+					it.LockedByOther = true
+				}
+			} else {
+				lk.Release()
+			}
+		}
+		out = append(out, *it)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// Prune 按四条硬安全条件惰性清理过期的托管 Worktree（超时 + 无锁 + 干净 + 无新提交）。
+func (m *Manager) Prune(ctx context.Context) PruneReport {
+	cfg, _ := LoadConfig(m.userConfigPath, m.projectConfigPath(), m.isTrusted())
+	rep := PruneReport{StaleDays: cfg.StaleDays, Skipped: map[string]string{}}
+	defer func() {
+		_, _ = gitOutput(ctx, m.repo.MainRoot, "worktree", "prune")
+	}()
+	if cfg.StaleDays <= 0 {
+		return rep
+	}
+
+	now := m.currentTime()
+	cutoff := time.Duration(cfg.StaleDays) * 24 * time.Hour
+
+	m.mu.Lock()
+	activeName := ""
+	if m.active != nil {
+		activeName = m.active.Name
+	}
+	m.mu.Unlock()
+
+	entries, err := os.ReadDir(MetaDir(m.repo.MainRoot))
+	if err != nil {
+		return rep
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		name := strings.TrimSuffix(e.Name(), ".json")
+		if ValidateName(name) != nil {
+			continue
+		}
+		meta, err := readMetadata(m.repo.MainRoot, name)
+		if err != nil {
+			rep.Skipped[name] = "元数据不可读"
+			continue
+		}
+		// 条件 1：超时
+		if meta.LastActiveAt.IsZero() || now.Sub(meta.LastActiveAt) <= cutoff {
+			rep.Skipped[name] = "未超期"
+			continue
+		}
+		// 条件 2：无人占用
+		if name == activeName {
+			rep.Skipped[name] = "当前会话正在使用"
+			continue
+		}
+		lk, err := tryAcquireLock(m.repo.MainRoot, name)
+		if err != nil {
+			rep.Skipped[name] = "正被其他进程占用"
+			continue
+		}
+		func() {
+			defer lk.Release()
+			wtPath, err := ManagedPath(m.repo.MainRoot, name)
+			if err != nil {
+				rep.Skipped[name] = "路径非法"
+				return
+			}
+			if _, statErr := os.Stat(wtPath); errors.Is(statErr, os.ErrNotExist) {
+				// 目录已不存在：仅回收失效元数据（分支保留以免误删历史提交）
+				removeMetadata(m.repo.MainRoot, name)
+				rep.Removed = append(rep.Removed, name)
+				return
+			}
+			st, err := InspectStatus(ctx, wtPath, meta.BaseCommit)
+			if err != nil {
+				rep.Skipped[name] = "状态检查失败"
+				return
+			}
+			// 条件 3：工作区干净
+			if st.Dirty {
+				rep.Skipped[name] = "存在未提交改动或未追踪文件"
+				return
+			}
+			// 条件 4：无新提交
+			if st.Ahead > 0 || st.AheadUnknown {
+				rep.Skipped[name] = "存在新提交或基线未知"
+				return
+			}
+			if err := removeWorktreeDir(ctx, m.repo.MainRoot, wtPath, false); err != nil {
+				logx.Dev().Info("惰性清理 worktree 目录失败", "name", name, "err", err.Error())
+				rep.Skipped[name] = "删除目录失败"
+				return
+			}
+			branch := meta.Branch
+			if branch == "" {
+				branch = BranchName(name)
+			}
+			if branchExists(ctx, m.repo.MainRoot, branch) {
+				delForce := branchAtCommit(ctx, m.repo.MainRoot, branch, meta.BaseCommit)
+				if err := deleteBranch(ctx, m.repo.MainRoot, branch, delForce); err != nil {
+					logx.Dev().Info("惰性清理 worktree 分支失败", "name", name, "branch", branch, "err", err.Error())
+				}
+			}
+			removeMetadata(m.repo.MainRoot, name)
+			rep.Removed = append(rep.Removed, name)
+			logx.Usage().Info("worktree pruned", "name", name)
+		}()
+	}
+	sort.Strings(rep.Removed)
+	return rep
+}
+
+func removeWorktreeDir(ctx context.Context, mainRoot, wtPath string, force bool) error {
+	args := []string{"worktree", "remove"}
+	if force {
+		args = append(args, "--force")
+	}
+	args = append(args, wtPath)
+	if _, err := gitOutput(ctx, mainRoot, args...); err != nil {
+		// 若已不在 git worktree 登记里，尝试仅在托管目录下安全删除目录
+		if _, statErr := os.Stat(wtPath); errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("删除 Worktree 目录失败: %w", err)
+	}
+	return nil
+}
+
+func deleteBranch(ctx context.Context, mainRoot, branch string, force bool) error {
+	flag := "-d"
+	if force {
+		flag = "-D"
+	}
+	if _, err := gitOutput(ctx, mainRoot, "branch", flag, branch); err != nil {
+		return fmt.Errorf("删除分支 %s 失败: %w", branch, err)
+	}
+	return nil
+}

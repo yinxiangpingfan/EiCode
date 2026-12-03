@@ -1,0 +1,558 @@
+package worktree
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func initTestRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	runGit(t, dir, "init", "-b", "main")
+	runGit(t, dir, "config", "user.email", "test@example.com")
+	runGit(t, dir, "config", "user.name", "Test User")
+	writeFile(t, filepath.Join(dir, "README.md"), "hello\n", 0o644)
+	runGit(t, dir, "add", "README.md")
+	runGit(t, dir, "commit", "-m", "init")
+	return canonicalPath(dir)
+}
+
+func runGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func writeFile(t *testing.T, path, content string, perm os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, []byte(content), perm); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func TestValidateNameAndManagedPath(t *testing.T) {
+	valid := []string{"a", "feat-a", "v1.2_3", strings.Repeat("a", 64)}
+	for _, name := range valid {
+		if err := ValidateName(name); err != nil {
+			t.Errorf("ValidateName(%q) unexpected err: %v", name, err)
+		}
+	}
+	invalid := []string{
+		"", ".", "..", ".meta", "-rf", "_lead", ".lead",
+		"../a", "a/b", `a\b`, "/tmp/x", "a..b",
+		"bad\nname", "bad\x00name", strings.Repeat("a", 65),
+	}
+	for _, name := range invalid {
+		if err := ValidateName(name); !errors.Is(err, ErrInvalidName) {
+			t.Errorf("ValidateName(%q) = %v, want ErrInvalidName", name, err)
+		}
+	}
+
+	// 验证 .eicode/worktrees 被符号链接指向仓库外部时被拒绝
+	repo := t.TempDir()
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".eicode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, ".eicode", "worktrees")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ManagedPath(repo, "feat-escape"); !errors.Is(err, ErrInvalidName) {
+		t.Fatalf("ManagedPath with external symlink = %v, want ErrInvalidName", err)
+	}
+}
+
+func TestLoadConfigTwoLayerAndFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	userCfg := filepath.Join(dir, "user.yaml")
+	projCfg := filepath.Join(dir, "project.yaml")
+
+	// 文件不存在时返回默认值
+	cfg, warns := LoadConfig(userCfg, projCfg, false)
+	if cfg.StaleDays != DefaultStaleDays || len(warns) != 0 {
+		t.Fatalf("default config = %+v, warns=%v", cfg, warns)
+	}
+
+	writeFile(t, userCfg, `
+copy:
+  - .env
+  - .env.local
+symlink:
+  - node_modules
+post_create:
+  - cmd: "echo user"
+    timeout: 15s
+cleanup:
+  stale_days: 10
+`, 0o644)
+	writeFile(t, projCfg, `
+copy:
+  - .env
+  - config/local.yaml
+symlink:
+  - node_modules
+  - .venv
+post_create:
+  - cmd: "echo proj"
+    timeout: 30
+cleanup:
+  stale_days: 0
+`, 0o644)
+
+	// 未信任项目：跳过项目级 post_create 并提示，但保留 copy/symlink/stale_days
+	cfg, warns = LoadConfig(userCfg, projCfg, false)
+	if cfg.StaleDays != 0 {
+		t.Fatalf("StaleDays = %d, want 0", cfg.StaleDays)
+	}
+	if strings.Join(cfg.Copy, ",") != ".env,.env.local,config/local.yaml" {
+		t.Fatalf("Copy = %v", cfg.Copy)
+	}
+	if strings.Join(cfg.Symlink, ",") != "node_modules,.venv" {
+		t.Fatalf("Symlink = %v", cfg.Symlink)
+	}
+	if len(cfg.PostCreate) != 1 || cfg.PostCreate[0].Cmd != "echo user" || cfg.PostCreate[0].Timeout != 15*time.Second {
+		t.Fatalf("untrusted PostCreate = %+v", cfg.PostCreate)
+	}
+	if len(warns) != 1 || !strings.Contains(warns[0], "/trust") {
+		t.Fatalf("untrusted warns = %v", warns)
+	}
+
+	// 已信任项目：两层 post_create 均保留
+	cfg, warns = LoadConfig(userCfg, projCfg, true)
+	if len(warns) != 0 {
+		t.Fatalf("trusted warns = %v", warns)
+	}
+	if len(cfg.PostCreate) != 2 || cfg.PostCreate[1].Cmd != "echo proj" || cfg.PostCreate[1].Timeout != 30*time.Second {
+		t.Fatalf("trusted PostCreate = %+v", cfg.PostCreate)
+	}
+
+	// 失败闭环：项目级配置出错（未知字段 / 越界路径 / .git）时仅跳过项目层，保留用户层
+	badCases := []string{
+		"unknown_field: 1\n",
+		"copy:\n  - ../secret\n",
+		"copy:\n  - .git/config\n",
+		"symlink:\n  - .eicode/worktrees\n",
+		"cleanup:\n  stale_days: -1\n",
+		"post_create:\n  - cmd: echo hi\n    timeout: 9999s\n",
+	}
+	for _, body := range badCases {
+		writeFile(t, projCfg, body, 0o644)
+		cfg, warns = LoadConfig(userCfg, projCfg, true)
+		if len(warns) == 0 {
+			t.Errorf("expected warning for bad config:\n%s", body)
+		}
+		if cfg.StaleDays != 10 || len(cfg.Copy) != 2 {
+			t.Errorf("valid user layer should be preserved for bad proj config:\n%s got=%+v", body, cfg)
+		}
+	}
+}
+
+func TestEnsureInfoExcludeIdempotent(t *testing.T) {
+	commonDir := t.TempDir()
+	excludePath := filepath.Join(commonDir, "info", "exclude")
+	writeFile(t, excludePath, "# no trailing newline", 0o644)
+
+	if err := EnsureInfoExclude(commonDir); err != nil {
+		t.Fatalf("EnsureInfoExclude #1: %v", err)
+	}
+	if err := EnsureInfoExclude(commonDir); err != nil {
+		t.Fatalf("EnsureInfoExclude #2: %v", err)
+	}
+	data, err := os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	if strings.Count(text, ".eicode/worktrees/") != 1 {
+		t.Fatalf("expected exactly one exclude entry, got:\n%s", text)
+	}
+	if !strings.Contains(text, "# no trailing newline\n.eicode/worktrees/\n") {
+		t.Fatalf("unexpected exclude format:\n%q", text)
+	}
+}
+
+func TestManagerNonGitRepo(t *testing.T) {
+	nonGit := t.TempDir()
+	if _, err := NewManager(context.Background(), nonGit, "", nil); !errors.Is(err, ErrNotGitRepo) {
+		t.Fatalf("NewManager(nonGit) = %v, want ErrNotGitRepo", err)
+	}
+}
+
+func TestManagerEnterExitReuseAndZeroPollution(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	mgr, err := NewManager(ctx, repo, "", func() bool { return false })
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// 1. 自动命名进入
+	res, err := mgr.Enter(ctx, "", "cli")
+	if err != nil {
+		t.Fatalf("Enter(auto): %v", err)
+	}
+	if res.Reused || !strings.HasPrefix(res.Active.Name, "wt-") {
+		t.Fatalf("unexpected auto enter result: %+v", res)
+	}
+	if res.Active.Branch != BranchName(res.Active.Name) {
+		t.Fatalf("branch = %q", res.Active.Branch)
+	}
+	// 验证零污染：不改 .gitignore，且主仓库 git status 干净
+	if _, err := os.Stat(filepath.Join(repo, ".gitignore")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf(".gitignore should not be created")
+	}
+	if st := runGit(t, repo, "status", "--porcelain"); st != "" {
+		t.Fatalf("main repo should be clean, got: %q", st)
+	}
+	// 禁止嵌套
+	if _, err := mgr.Enter(ctx, "nested", "cli"); !errors.Is(err, ErrNestedWorktree) {
+		t.Fatalf("nested Enter = %v, want ErrNestedWorktree", err)
+	}
+	// 干净退出并彻底删除
+	exitRes, err := mgr.Exit(ctx, CleanupRemoved, false)
+	if err != nil {
+		t.Fatalf("Exit(removed): %v", err)
+	}
+	if exitRes.Cleanup != CleanupRemoved || mgr.Active() != nil {
+		t.Fatalf("unexpected exit result: %+v active=%+v", exitRes, mgr.Active())
+	}
+	if _, err := os.Stat(res.Active.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worktree dir should be removed")
+	}
+	if branchExists(ctx, repo, res.Active.Branch) {
+		t.Fatalf("branch %s should be deleted", res.Active.Branch)
+	}
+
+	// 2. 具名进入 → 修改文件 → keep 退出 → 复用进入 → branch_kept 退出 → 复用已有分支重新进入
+	res, err = mgr.Enter(ctx, "feat-auth", "slash")
+	if err != nil {
+		t.Fatalf("Enter(feat-auth): %v", err)
+	}
+	writeFile(t, filepath.Join(res.Active.Path, "draft.txt"), "wip\n", 0o644)
+	st, err := mgr.InspectActive(ctx)
+	if err != nil || !st.Dirty || st.UntrackedFiles != 1 || st.Ahead != 0 {
+		t.Fatalf("InspectActive = %+v, err=%v", st, err)
+	}
+	if _, err := mgr.Exit(ctx, CleanupKept, false); err != nil {
+		t.Fatalf("Exit(kept): %v", err)
+	}
+	// 再次进入应复用已有目录
+	reused, err := mgr.Enter(ctx, "feat-auth", "slash")
+	if err != nil || !reused.Reused {
+		t.Fatalf("reused Enter = %+v, err=%v", reused, err)
+	}
+	// 提交一个新 commit，验证 Ahead == 1
+	runGit(t, reused.Active.Path, "add", "draft.txt")
+	runGit(t, reused.Active.Path, "commit", "-m", "wip commit")
+	st, err = mgr.InspectActive(ctx)
+	if err != nil || st.Dirty || st.Ahead != 1 {
+		t.Fatalf("InspectActive after commit = %+v, err=%v", st, err)
+	}
+	// 仅删目录保留分支
+	if _, err := mgr.Exit(ctx, CleanupBranchKept, false); err != nil {
+		t.Fatalf("Exit(branch_kept): %v", err)
+	}
+	if _, err := os.Stat(reused.Active.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dir should be removed on branch_kept")
+	}
+	if !branchExists(ctx, repo, "eicode/feat-auth") {
+		t.Fatalf("branch eicode/feat-auth should be kept")
+	}
+	// 再次以同名进入应复用尚未检出的 eicode/feat-auth 分支（包含 draft.txt）
+	recreate, err := mgr.Enter(ctx, "feat-auth", "slash")
+	if err != nil {
+		t.Fatalf("Enter reusing branch: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(recreate.Active.Path, "draft.txt")); err != nil {
+		t.Fatalf("expected draft.txt from reused branch: %v", err)
+	}
+	// List 应能看到活跃项
+	items, err := mgr.List(ctx)
+	if err != nil || len(items) != 1 || !items[0].Active || items[0].Name != "feat-auth" {
+		t.Fatalf("List = %+v, err=%v", items, err)
+	}
+	if _, err := mgr.Exit(ctx, CleanupRemoved, true); err != nil {
+		t.Fatalf("Exit(removed, force): %v", err)
+	}
+}
+
+func TestManagerInitWorkspaceAndRelativeGitHooks(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+
+	// 准备主仓库本地文件与目录
+	writeFile(t, filepath.Join(repo, ".env"), "SECRET=1\n", 0o600)
+	writeFile(t, filepath.Join(repo, "localdir", "a.txt"), "alpha\n", 0o644)
+	writeFile(t, filepath.Join(repo, "cache", "item.bin"), "bin\n", 0o644)
+	// 构造指向仓库外部的符号链接，应被拒绝复制
+	outsideFile := filepath.Join(t.TempDir(), "outside.txt")
+	writeFile(t, outsideFile, "nope\n", 0o644)
+	if err := os.Symlink(outsideFile, filepath.Join(repo, "badlink.txt")); err != nil {
+		t.Fatal(err)
+	}
+	// 相对路径 core.hooksPath（未追踪目录）
+	writeFile(t, filepath.Join(repo, ".myhooks", "pre-commit"), "#!/bin/sh\nexit 0\n", 0o755)
+	runGit(t, repo, "config", "core.hooksPath", ".myhooks")
+
+	// 项目 worktree.yaml
+	writeFile(t, filepath.Join(repo, ".eicode", "worktree.yaml"), `
+copy:
+  - .env
+  - localdir
+  - README.md
+  - missing.env
+  - badlink.txt
+symlink:
+  - cache
+  - missing-cache
+post_create:
+  - cmd: 'printf "%s|%s|%s" "$EICODE_WORKTREE_NAME" "$EICODE_WORKTREE_PATH" "$EICODE_MAIN_REPO" > .post_out'
+    timeout: 10s
+`, 0o644)
+
+	// 1. 未信任时：copy/symlink 生效，项目 post_create 被跳过
+	mgrUntrusted, err := NewManager(ctx, repo, "", func() bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	res1, err := mgrUntrusted.Enter(ctx, "untrusted-wt", "cli")
+	if err != nil {
+		t.Fatalf("Enter untrusted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(res1.Active.Path, ".post_out")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("project post_create should not run when untrusted")
+	}
+	envData, err := os.ReadFile(filepath.Join(res1.Active.Path, ".env"))
+	if err != nil || string(envData) != "SECRET=1\n" {
+		t.Fatalf("copied .env = %q, err=%v", string(envData), err)
+	}
+	if info, err := os.Lstat(filepath.Join(res1.Active.Path, "cache")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("cache should be symlink, err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(res1.Active.Path, "badlink.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("external symlink should not be copied")
+	}
+	// 检查 worktree 级别的 core.hooksPath 指向主仓库绝对路径
+	gotHooks := runGit(t, res1.Active.Path, "config", "--get", "core.hooksPath")
+	wantHooks := canonicalPath(filepath.Join(repo, ".myhooks"))
+	if gotHooks != wantHooks {
+		t.Fatalf("worktree core.hooksPath = %q, want %q", gotHooks, wantHooks)
+	}
+	if _, err := mgrUntrusted.Exit(ctx, CleanupRemoved, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 已信任时：项目 post_create 执行并拿到环境变量
+	mgrTrusted, err := NewManager(ctx, repo, "", func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2, err := mgrTrusted.Enter(ctx, "trusted-wt", "cli")
+	if err != nil {
+		t.Fatalf("Enter trusted: %v", err)
+	}
+	outData, err := os.ReadFile(filepath.Join(res2.Active.Path, ".post_out"))
+	if err != nil {
+		t.Fatalf("read .post_out: %v", err)
+	}
+	wantOut := "trusted-wt|" + res2.Active.Path + "|" + repo
+	if string(outData) != wantOut {
+		t.Fatalf(".post_out = %q, want %q", string(outData), wantOut)
+	}
+	if _, err := mgrTrusted.Exit(ctx, CleanupRemoved, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagerStartedInExternalWorktree(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	extDir := filepath.Join(t.TempDir(), "ext-wt")
+	runGit(t, repo, "worktree", "add", "-b", "ext-branch", extDir)
+
+	mgr, err := NewManager(ctx, extDir, "", nil)
+	if err != nil {
+		t.Fatalf("NewManager(extDir): %v", err)
+	}
+	if !mgr.StartedInWorktree() {
+		t.Fatalf("expected StartedInWorktree() == true")
+	}
+	if mgr.MainRoot() != repo {
+		t.Fatalf("MainRoot() = %q, want %q", mgr.MainRoot(), repo)
+	}
+	if _, err := mgr.Enter(ctx, "nested", "cli"); !errors.Is(err, ErrNestedWorktree) {
+		t.Fatalf("Enter in external worktree = %v, want ErrNestedWorktree", err)
+	}
+}
+
+func TestManagerRestoreTripleVerificationAndLocking(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	mgr1, err := NewManager(ctx, repo, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr2, err := NewManager(ctx, repo, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 不存在
+	if _, err := mgr1.Restore(ctx, "ghost", ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Restore(ghost) = %v, want ErrNotFound", err)
+	}
+
+	// 2. 仅普通目录、未登记在 git worktree list
+	fakeDir := filepath.Join(WorktreesRoot(repo), "fake-dir")
+	if err := os.MkdirAll(fakeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr1.Restore(ctx, "fake-dir", fakeDir); err == nil {
+		t.Fatalf("Restore(unregistered plain dir) should fail")
+	}
+
+	// 3. 合法创建并保留后校验 recordedPath、锁互斥、恢复成功
+	entered, err := mgr1.Enter(ctx, "keep-me", "cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// mgr1 仍持锁时，mgr2 尝试 Restore / Remove 均返回 ErrLocked
+	if _, err := mgr2.Restore(ctx, "keep-me", entered.Active.Path); !errors.Is(err, ErrLocked) {
+		t.Fatalf("Restore while locked = %v, want ErrLocked", err)
+	}
+	if err := mgr2.Remove(ctx, "keep-me", CleanupRemoved, true); !errors.Is(err, ErrLocked) {
+		t.Fatalf("Remove while locked = %v, want ErrLocked", err)
+	}
+	// 释放锁（静默保留）
+	mgr1.ReleaseActive()
+
+	// 错误 recordedPath 被拒
+	if _, err := mgr2.Restore(ctx, "keep-me", "/tmp/evil-path"); err == nil {
+		t.Fatalf("Restore with mismatched recordedPath should fail")
+	}
+	// 正确路径恢复成功
+	restored, err := mgr2.Restore(ctx, "keep-me", entered.Active.Path)
+	if err != nil || !restored.Reused || restored.Active.Name != "keep-me" {
+		t.Fatalf("Restore valid = %+v, err=%v", restored, err)
+	}
+	// 幂等 Restore 同一个活跃 worktree
+	same, err := mgr2.Restore(ctx, "keep-me", entered.Active.Path)
+	if err != nil || same.Active.Name != "keep-me" {
+		t.Fatalf("idempotent Restore = %+v, err=%v", same, err)
+	}
+	// 活跃时 Remove 拒绝
+	if err := mgr2.Remove(ctx, "keep-me", CleanupRemoved, true); err == nil {
+		t.Fatalf("Remove active worktree should fail")
+	}
+	mgr2.ReleaseActive()
+	// 空闲时 Remove 成功
+	if err := mgr2.Remove(ctx, "keep-me", CleanupRemoved, false); err != nil {
+		t.Fatalf("Remove idle worktree: %v", err)
+	}
+}
+
+func TestManagerPruneFourHardConditions(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	baseNow := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+
+	mgr, err := NewManager(ctx, repo, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.now = func() time.Time { return baseNow }
+
+	createAndKeep := func(name string, ageDays int, setup func(wtPath string)) string {
+		t.Helper()
+		res, err := mgr.Enter(ctx, name, "cli")
+		if err != nil {
+			t.Fatalf("Enter(%s): %v", name, err)
+		}
+		if setup != nil {
+			setup(res.Active.Path)
+		}
+		if _, err := mgr.Exit(ctx, CleanupKept, false); err != nil {
+			t.Fatalf("Exit(%s): %v", name, err)
+		}
+		meta, err := readMetadata(repo, name)
+		if err != nil {
+			t.Fatalf("readMetadata(%s): %v", name, err)
+		}
+		meta.LastActiveAt = baseNow.Add(-time.Duration(ageDays) * 24 * time.Hour)
+		if err := writeMetadata(repo, meta); err != nil {
+			t.Fatalf("writeMetadata(%s): %v", name, err)
+		}
+		return res.Active.Path
+	}
+
+	// 1. 未超期（2 天）
+	createAndKeep("wt-fresh", 2, nil)
+	// 2. 超期但被另一进程持锁（10 天）
+	createAndKeep("wt-locked", 10, nil)
+	otherLock, err := tryAcquireLock(repo, "wt-locked")
+	if err != nil {
+		t.Fatalf("acquire other lock: %v", err)
+	}
+	defer otherLock.Release()
+	// 3. 超期但有未追踪文件（脏）
+	createAndKeep("wt-dirty", 10, func(wtPath string) {
+		writeFile(t, filepath.Join(wtPath, "untracked.txt"), "dirty\n", 0o644)
+	})
+	// 4. 超期但领先 1 个提交
+	createAndKeep("wt-ahead", 10, func(wtPath string) {
+		writeFile(t, filepath.Join(wtPath, "committed.txt"), "new\n", 0o644)
+		runGit(t, wtPath, "add", "committed.txt")
+		runGit(t, wtPath, "commit", "-m", "ahead commit")
+	})
+	// 5. 超期 + 无锁 + 干净 + 0 新提交 → 必须被清理
+	staleCleanPath := createAndKeep("wt-stale-clean", 10, nil)
+	// 6. 超期 + 目录已被外部删除 → 仅清理失效元数据，分支保留
+	missingPath := createAndKeep("wt-missing", 10, nil)
+	if err := os.RemoveAll(missingPath); err != nil {
+		t.Fatal(err)
+	}
+
+	rep := mgr.Prune(ctx)
+	if rep.StaleDays != DefaultStaleDays {
+		t.Fatalf("StaleDays = %d, want %d", rep.StaleDays, DefaultStaleDays)
+	}
+	removed := strings.Join(rep.Removed, ",")
+	if removed != "wt-missing,wt-stale-clean" {
+		t.Fatalf("Removed = %v, Skipped = %v", rep.Removed, rep.Skipped)
+	}
+	for _, kept := range []string{"wt-fresh", "wt-locked", "wt-dirty", "wt-ahead"} {
+		if _, ok := rep.Skipped[kept]; !ok {
+			t.Errorf("expected %s to be skipped, got Skipped=%v", kept, rep.Skipped)
+		}
+	}
+	if _, err := os.Stat(staleCleanPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("wt-stale-clean dir should be removed")
+	}
+	if branchExists(ctx, repo, "eicode/wt-stale-clean") {
+		t.Fatalf("eicode/wt-stale-clean branch should be deleted")
+	}
+	if !branchExists(ctx, repo, "eicode/wt-missing") {
+		t.Fatalf("eicode/wt-missing branch should be preserved when dir was externally deleted")
+	}
+
+	// stale_days: 0 应完全禁用清理
+	writeFile(t, filepath.Join(repo, ".eicode", "worktree.yaml"), "cleanup:\n  stale_days: 0\n", 0o644)
+	createAndKeep("wt-disabled", 30, nil)
+	rep2 := mgr.Prune(ctx)
+	if rep2.StaleDays != 0 || len(rep2.Removed) != 0 {
+		t.Fatalf("stale_days=0 should disable prune, got %+v", rep2)
+	}
+}
