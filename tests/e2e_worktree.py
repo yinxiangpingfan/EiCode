@@ -14,6 +14,7 @@ import os
 import pty
 import select
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -112,6 +113,17 @@ class VT100Screen:
 
     def _clear_all(self) -> None:
         self.grid = [[" "] * self.cols for _ in range(self.rows)]
+
+    def resize(self, rows: int, cols: int) -> None:
+        new_grid = [[" "] * cols for _ in range(rows)]
+        for rr in range(min(self.rows, rows)):
+            copy_cols = min(self.cols, cols)
+            new_grid[rr][:copy_cols] = self.grid[rr][:copy_cols]
+        self.rows = rows
+        self.cols = cols
+        self.grid = new_grid
+        self.r = max(0, min(self.rows - 1, self.r))
+        self.c = max(0, min(self.cols - 1, self.c))
 
     def _clear_line(self, mode: int) -> None:
         row = self.grid[self.r]
@@ -292,9 +304,10 @@ def _locate_transcript_bounds(lines: list[str]) -> tuple[int, int] | None:
     return None
 
 
-def _split_screen_regions(lines: list[str], fallback_bounds: tuple[int, int] | None = None) -> tuple[list[str], list[str]]:
+def _split_screen_regions(lines: list[str], bounds: tuple[int, int] | None = None) -> tuple[list[str], list[str]]:
     """将屏幕拆分为可滚动转录区与固定边框/状态栏 chrome 区，均剔除空白与纯边框行。"""
-    bounds = _locate_transcript_bounds(lines) or fallback_bounds
+    if bounds is None:
+        bounds = _locate_transcript_bounds(lines)
     if bounds is None:
         transcript = [_strip_box_sides(line) for line in lines]
         return ([l for l in transcript if l], [])
@@ -306,32 +319,105 @@ def _split_screen_regions(lines: list[str], fallback_bounds: tuple[int, int] | N
     return (transcript, chrome)
 
 
-def diff_transcript_lines(baseline: list[str], current: list[str]) -> list[str]:
-    """比较操作前后的只追加滚动转录区，仅返回真正新追加的条目。
+def _is_live_tool_transition(old_line: str, new_line: str) -> bool:
+    """判断 old_line 是否为运行中工具行（▸/▾ <name> · …）且 new_line 为其原地完成态更新。"""
+    old_s = old_line.lstrip()
+    new_s = new_line.lstrip()
+    if not old_s.startswith(("▸ ", "▾ ")) or " · …" not in old_s:
+        return False
+    prefix = old_s.split(" · …", 1)[0] + " · "
+    return new_s.startswith(prefix)
+
+
+def _transcript_lines_match(old_lines: list[str], new_lines: list[str]) -> bool:
+    return len(old_lines) == len(new_lines) and all(
+        o == n or _is_live_tool_transition(o, n) for o, n in zip(old_lines, new_lines)
+    )
+
+
+def _collect_transitioned(old_lines: list[str], new_lines: list[str]) -> list[str]:
+    return [n for o, n in zip(old_lines, new_lines) if o != n]
+
+
+def _align_transcript_lines(baseline: list[str], current: list[str]) -> tuple[list[str], list[str] | None]:
+    """对齐基线与当前只追加滚动转录区，返回 (新增/完成态变更行, 扩窗后应补全的新基线或 None)。
 
     特点：
-    - 清屏后单次重绘、分段重绘、行内拆包或乱序光标重绘均为 baseline 的保序局部子序列，严格返回空；
+    - 清屏后单次重绘、分段重绘、行内拆包、窗口收缩均为 baseline 的保序局部子序列，严格返回空；
+    - 窗口垂直扩张（如 25 行扩到 36 行）导致视口顶部露出更早历史时，在 current 中定位
+      完整 baseline 的最右侧锚点，仅返回其后的新增行，并把顶部露出的旧历史补全进基线；
+      这样既不会把视口顶部更早的同文案旧卡片误判为新增，又能在扩窗后再追加同文案新卡片时准确命中；
+    - 兼容运行中工具行（▸ <name> · …）原地更新为完成态（✓/✗）且不影响周围基线对齐；
     - 即使新追加的确认卡与旧确认卡文案完全一致并把旧卡顶出视口上边界，
-      通过最长后缀-前缀重叠对齐（而非全局 LCS）仍能准确提取底部新增卡片。
+      通过最长后缀-前缀重叠对齐（而非全局 LCS）仍能准确提取底部新增卡片；
+    - 遇到与非空基线无法对齐的帧（如宽窄重排导致折行变化、异常跳帧或历史回卷错位）时，
+      保守返回空并继续等待可归因于本次操作的新状态或可对齐的追加记录，绝不把整屏旧文字误判为新增。
     """
     if not current or current == baseline:
-        return []
+        return ([], None)
+    if not baseline:
+        return (list(current), None)
     if _is_ordered_partial_subseq(baseline, current):
-        return []
-    # 最长后缀-前缀精确对齐：baseline[k:] == current[:len(baseline)-k]
-    n = len(baseline)
+        return ([], None)
+    base_eff = list(baseline)
+    while base_eff and base_eff[-1].strip() == "…":
+        base_eff.pop()
+    if not base_eff:
+        return (list(current), None)
+    n = len(base_eff)
     m = len(current)
-    for k in range(n):
+    # 1. 完整 baseline 仍位于顶部（未滚出视口上边界）：直接提取原地完成态工具行与底部新增/末尾行延长
+    if m >= n and _transcript_lines_match(base_eff, current[:n]):
+        return (_collect_transitioned(base_eff, current[:n]) + current[n:], None)
+    if (
+        m >= n
+        and _transcript_lines_match(base_eff[: n - 1], current[: n - 1])
+        and current[n - 1].startswith(base_eff[-1])
+        and (m > n or current[n - 1] != base_eff[-1])
+    ):
+        return (_collect_transitioned(base_eff[: n - 1], current[: n - 1]) + current[n - 1 :], None)
+    # 2. 窗口垂直扩张导致视口顶部露出更早转录：在 current 内部查找完整 baseline 的最右侧锚点，
+    #    其上方 current[:idx] 属于 mark 之前的旧历史，将其前置补全到基线中，仅返回锚点内完成态变化及其后新增行。
+    if m >= n:
+        for idx in range(m - n, 0, -1):
+            if _transcript_lines_match(base_eff, current[idx : idx + n]):
+                enriched = list(current[:idx]) + list(base_eff)
+                return (_collect_transitioned(base_eff, current[idx : idx + n]) + current[idx + n :], enriched)
+        for idx in range(m - n, 0, -1):
+            if (
+                _transcript_lines_match(base_eff[: n - 1], current[idx : idx + n - 1])
+                and current[idx + n - 1].startswith(base_eff[-1])
+            ):
+                enriched = list(current[:idx]) + list(base_eff)
+                trans = _collect_transitioned(base_eff[: n - 1], current[idx : idx + n - 1])
+                if idx + n == m and current[idx + n - 1] == base_eff[-1]:
+                    return (trans, enriched)
+                return (trans + current[idx + n - 1 :], enriched)
+    # 3. 底部追加把 baseline 顶部 k 行顶出视口：最长后缀-前缀精确对齐
+    #    当基线至少有 2 行时要求至少 2 行连续重叠，防止宽窄重排后首行偶发撞词把整屏旧历史误判为新增。
+    min_overlap = 2 if n >= 2 else 1
+    for k in range(1, n - min_overlap + 1):
         overlap = n - k
-        if overlap <= m and baseline[k:] == current[:overlap]:
-            return current[overlap:]
-    # 兼容末尾单行原地追加（如流式输出延长最后一行）
-    if n >= 1:
-        for k in range(n):
+        if overlap <= m and _transcript_lines_match(base_eff[k:], current[:overlap]):
+            return (_collect_transitioned(base_eff[k:], current[:overlap]) + current[overlap:], None)
+    # 4. 兼容滚出上边界同时末尾单行原地追加（要求至少 1 行完整前序锚点）
+    if n >= 2:
+        for k in range(1, n - 1):
             prefix_len = n - 1 - k
-            if prefix_len < m and baseline[k : n - 1] == current[:prefix_len] and current[prefix_len].startswith(baseline[-1]):
-                return current[prefix_len:]
-    return list(current)
+            if (
+                prefix_len < m
+                and _transcript_lines_match(base_eff[k : n - 1], current[:prefix_len])
+                and current[prefix_len].startswith(base_eff[-1])
+            ):
+                return (_collect_transitioned(base_eff[k : n - 1], current[:prefix_len]) + current[prefix_len:], None)
+    # 5. 无法与非空基线对齐：保守返回空，等待可归因于本次操作的新状态或可对齐帧
+    return ([], None)
+
+
+def diff_transcript_lines(baseline: list[str], current: list[str]) -> list[str]:
+    """比较操作前后的只追加滚动转录区，仅返回真正可归因于本次操作的新追加条目。"""
+    added, _ = _align_transcript_lines(baseline, current)
+    return added
 
 
 def diff_chrome_lines(baseline: list[str], current: list[str]) -> list[str]:
@@ -354,6 +440,15 @@ def diff_chrome_lines(baseline: list[str], current: list[str]) -> list[str]:
     return added
 
 
+class ScreenMarker:
+    """mark() 记录的屏幕基线快照，支持在扩窗露出更早历史时幂等补全 mark 之前的转录前缀。"""
+
+    def __init__(self, lines: list[str], alt_exits: int):
+        self.alt_exits = alt_exits
+        self.base_bounds = _locate_transcript_bounds(lines)
+        self.base_transcript, self.base_chrome = _split_screen_regions(lines, bounds=self.base_bounds)
+
+
 class ScreenTracker:
     """基于 VT100 屏幕快照的增量转录观察器（不拼接原始 ANSI 流，防止清屏重绘假阳性）。"""
 
@@ -363,40 +458,47 @@ class ScreenTracker:
     def feed(self, data: bytes) -> None:
         self.vt.feed(data)
 
+    def resize(self, rows: int, cols: int) -> None:
+        self.vt.resize(rows=rows, cols=cols)
+
     def lines(self) -> list[str]:
         return self.vt.lines()
 
     def plain(self) -> bytes:
         return "\n".join(self.vt.lines()).encode("utf-8")
 
-    def snapshot(self) -> tuple[tuple[str, ...], int]:
-        return (tuple(self.vt.lines()), self.vt.alt_exits)
+    def snapshot(self) -> ScreenMarker:
+        return ScreenMarker(self.vt.lines(), self.vt.alt_exits)
 
-    def plain_since(self, marker: tuple[tuple[str, ...], int]) -> bytes:
-        baseline, base_alt_exits = marker
+    def plain_since(self, marker: ScreenMarker) -> bytes:
         cur_lines = self.vt.lines()
-        if not self.vt.in_alt_screen and self.vt.alt_exits > base_alt_exits:
+        if not self.vt.in_alt_screen and self.vt.alt_exits > marker.alt_exits:
             # 已退出备选屏回到主屏（如 /exit 后打印 stderr 退出提示），当前主屏内容属于退出后的新输出
             added = [line for line in cur_lines if line]
         else:
-            base_list = list(baseline)
-            bounds = _locate_transcript_bounds(base_list)
-            base_t, base_c = _split_screen_regions(base_list, fallback_bounds=bounds)
-            cur_t, cur_c = _split_screen_regions(cur_lines, fallback_bounds=bounds)
-            added = diff_transcript_lines(base_t, cur_t) + diff_chrome_lines(base_c, cur_c)
+            cur_bounds = _locate_transcript_bounds(cur_lines)
+            if marker.base_bounds is not None and cur_bounds is None:
+                # 基线带边框而当前帧边框尚未闭合（清屏或窗口调整后的半成品重绘帧），
+                # 绝不用旧行号硬拆以免把扩张后的转录行误归入 chrome，等待完整帧到达。
+                return b""
+            cur_t, cur_c = _split_screen_regions(cur_lines, bounds=cur_bounds)
+            added_t, enriched = _align_transcript_lines(marker.base_transcript, cur_t)
+            if enriched is not None:
+                marker.base_transcript = enriched
+            added = added_t + diff_chrome_lines(marker.base_chrome, cur_c)
         return "\n".join(added).encode("utf-8")
 
 
 class WorktreeTerminal:
-    """支持额外 CLI 参数、基线锚定 VT100 屏幕增量游标、原始按键发送与退出后 stderr 捕获的 PTY 终端。"""
+    """支持额外 CLI 参数、基线锚定 VT100 屏幕增量游标、窗口调整、原始按键发送与退出后 stderr 捕获的 PTY 终端。"""
 
-    def __init__(self, binary: Path, cwd: Path, config: Path, env: dict, extra_args=None):
-        self.tracker = ScreenTracker(rows=36, cols=120)
+    def __init__(self, binary: Path, cwd: Path, config: Path, env: dict, extra_args=None, rows: int = 36, cols: int = 120):
+        self.tracker = ScreenTracker(rows=rows, cols=cols)
         proc_env = {**env, "TERM": "xterm-256color"}
         argv = [str(binary), "--config", str(config), *(extra_args or [])]
         self.fd, slave = pty.openpty()
         try:
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
             self.process = subprocess.Popen(
                 argv,
                 cwd=str(cwd),
@@ -412,10 +514,19 @@ class WorktreeTerminal:
         finally:
             os.close(slave)
 
+    def resize(self, rows: int, cols: int) -> None:
+        self.tracker.resize(rows=rows, cols=cols)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        if self.process.poll() is None:
+            try:
+                os.kill(self.process.pid, signal.SIGWINCH)
+            except ProcessLookupError:
+                pass
+
     def plain(self) -> bytes:
         return self.tracker.plain()
 
-    def plain_since(self, marker: tuple[tuple[str, ...], int]) -> bytes:
+    def plain_since(self, marker: ScreenMarker) -> bytes:
         return self.tracker.plain_since(marker)
 
     def _drain_once(self, wait_s: float) -> bool:
@@ -432,7 +543,7 @@ class WorktreeTerminal:
         self.tracker.feed(data)
         return True
 
-    def mark(self) -> tuple[tuple[str, ...], int]:
+    def mark(self) -> ScreenMarker:
         """排空当前已到达的旧输出并返回屏幕基线快照，避免清屏重绘或历史转录产生假阳性。"""
         while self._drain_once(0.03):
             pass
@@ -456,7 +567,7 @@ class WorktreeTerminal:
         tail = "\n".join(self.tracker.lines())[-2000:]
         raise AssertionError(f"Timed out waiting for {description}; screen:\n{tail}")
 
-    def wait_for_since(self, marker: tuple[tuple[str, ...], int], predicate, description: str, timeout: float = 12.0):
+    def wait_for_since(self, marker: ScreenMarker, predicate, description: str, timeout: float = 12.0):
         val = self.poll_until(lambda: predicate(self.plain_since(marker)), timeout=timeout)
         if val:
             return val
@@ -629,7 +740,7 @@ class WorktreeE2E(unittest.TestCase):
         return run_git(cwd, self.env, *args)
 
     @contextmanager
-    def launch(self, cwd: Path | None = None, extra_args=None, extra_env=None):
+    def launch(self, cwd: Path | None = None, extra_args=None, extra_env=None, rows: int = 36, cols: int = 120):
         env = {**self.env, **(extra_env or {})}
         term = WorktreeTerminal(
             self.binary,
@@ -637,6 +748,8 @@ class WorktreeE2E(unittest.TestCase):
             self.config,
             env=env,
             extra_args=extra_args,
+            rows=rows,
+            cols=cols,
         )
         try:
             term.wait_for(
@@ -1149,9 +1262,84 @@ class WorktreeE2E(unittest.TestCase):
             term.send("/exit")
             self.assertEqual(term.wait_exit(), 0)
 
+    def test_real_pty_window_expansion_after_esc_never_matches_old_card(self):
+        """回归 rc_f1514d51：真实 PTY 25 行下 Esc 取消确认卡并 mark() 后扩窗到 36 行，
+        视口顶部露出更早历史时绝不能把旧确认卡误判为新输出，且后续真实 /wt exit 仍可命中。
+        """
+        with self.launch(rows=25, cols=120) as term:
+            self.wait_prompt_ready(term)
+            term.send_and_wait(
+                "/wt enter resize-wt",
+                lambda out: b"wt:resize-wt" in out and zh("已创建并进入 Worktree resize-wt") in out,
+                "enter resize-wt at 25 rows",
+            )
+            wt_path = (self.repo / ".eicode" / "worktrees" / "resize-wt").resolve()
+            (wt_path / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+
+            # 生成足够多的前置转录，使 25 行视口在弹出确认卡后把早期 /wt enter 条目顶出上边界
+            term.send_and_wait(
+                "/wt list",
+                lambda out: zh("托管 Worktree（共 1 个）:") in out and b"* resize-wt (eicode/resize-wt)" in out,
+                "/wt list before resize",
+            )
+            term.send_and_wait(
+                "/wt exit",
+                lambda out: zh("Worktree 退出确认:") in out and zh("退出 Worktree 保护确认: resize-wt") in term.plain(),
+                "exit protection card at 25 rows",
+            )
+            term.send_raw_and_wait(b"\x1b", lambda out: zh("已取消 Worktree 操作") in out, "Esc cancels exit card")
+
+            # 在 25 行窗口下取基线，此时早期 /wt list 记录已被顶出视口顶部
+            pos = term.mark()
+            before_plain = term.plain()
+            self.assertIn(zh("退出 Worktree 保护确认: resize-wt"), before_plain)
+            self.assertNotIn(zh("已创建并进入 Worktree resize-wt"), before_plain, "25 行窗口应已将早期记录顶出顶部以复现扩窗露出历史")
+
+            # 仅将真实 PTY 从 25 行扩到 36 行（不发送任何新命令），逐帧监控重绘
+            term.resize(36, 120)
+            revealed = False
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                term._drain_once(0.05)
+                delta = term.plain_since(pos)
+                self.assertNotIn(
+                    zh("退出 Worktree 保护确认: resize-wt"),
+                    delta,
+                    f"窗口从 25 行扩到 36 行重绘历史帧时不得误判旧确认卡为新输出: {delta.decode('utf-8', 'replace')}",
+                )
+                self.assertNotIn(
+                    zh("1 未追踪"),
+                    delta,
+                    f"窗口扩张露出历史转录不得误报未追踪摘要: {delta.decode('utf-8', 'replace')}",
+                )
+                if zh("已创建并进入 Worktree resize-wt") in term.plain():
+                    revealed = True
+                    # 继续排空剩余帧确保重绘完全稳定
+                    for _ in range(4):
+                        term._drain_once(0.05)
+                        delta = term.plain_since(pos)
+                        self.assertNotIn(zh("退出 Worktree 保护确认: resize-wt"), delta)
+                    break
+            self.assertTrue(revealed, "扩窗到 36 行后全屏应已露出早期 /wt enter 历史以验证真实扩窗重绘")
+
+            # 扩窗后复用同一个扩窗前基线 pos 发送真正的 /wt exit，必须能准确命中新确认卡与新状态
+            term.send("/wt exit")
+            term.wait_for_since(
+                pos,
+                lambda out: (
+                    zh("退出 Worktree 保护确认: resize-wt") in out
+                    and zh("1 未追踪") in out
+                    and zh("Worktree 退出确认:") in out
+                ),
+                "real /wt exit after window expansion",
+            )
+            term.send_raw_and_wait(b"k", lambda out: zh("已退出 Worktree resize-wt") in out, "keep after resize")
+            term.send("/exit")
+            self.assertEqual(term.wait_exit(), 0)
+
 
 class ScreenTrackerRegressionTest(unittest.TestCase):
-    """回归验证 ScreenTracker 对清屏重绘、分段重绘与重复卡片滚动追加的精确区分。"""
+    """回归验证 ScreenTracker 对清屏重绘、分段重绘、扩窗露出历史、无法对齐重排与重复卡片滚动追加的精确区分。"""
 
     @staticmethod
     def _boxed_frame(transcript_lines: list[str], status: str, header: str = "[wt:protect-wt · eicode/protect-wt]", box_height: int = 8) -> bytes:
@@ -1230,6 +1418,57 @@ class ScreenTrackerRegressionTest(unittest.TestCase):
         tracker.feed(initial)
         self.assertEqual(tracker.plain_since(marker), b"", "重入备选屏重绘旧内容不应误报")
 
+    def test_window_expansion_and_unalignable_redraw_never_matches_old_card(self):
+        tracker = ScreenTracker(rows=14, cols=100)
+        tracker.feed(b"\x1b[?1049h")
+        earlier = [
+            "  [Esc]/[n] 取消操作",  # 故意与基线尾行撞词，验证不会按单行重叠把整屏误判为新增
+            "已创建并进入 Worktree protect-wt",
+            "托管 Worktree（共 1 个）:",
+            "* protect-wt (eicode/protect-wt) · 当前活跃, 1 未追踪",
+        ]
+        card = [
+            "退出 Worktree 保护确认: protect-wt（分支 eicode/protect-wt）",
+            "路径: /repo/.eicode/worktrees/protect-wt",
+            "检测到未合并内容: 1 未追踪",
+            "请选择处理方式:",
+            "  [k] 保留目录与分支并返回主仓库",
+            "  [b] 仅删目录保留分支（将丢弃未提交改动，按 b 后再按 y 确认）",
+            "  [d] 强制彻底删除目录与分支 eicode/protect-wt（不可恢复，按 d 后再按 y 确认）",
+            "  [Esc]/[n] 取消操作",
+        ]
+        full_before = earlier + card
+        # 1. 较矮窗口（box_height=8）下仅显示旧确认卡，earlier 在视口上方不可见
+        tracker.feed(self._boxed_frame(full_before, "default · 已取消 Worktree 操作", box_height=8))
+        marker = tracker.snapshot()
+
+        # 2. 窗口从 14 行扩到 24 行（box_height=16）且分段到达：顶部露出 earlier，旧确认卡下移
+        tracker.resize(24, 100)
+        expanded = self._boxed_frame(full_before, "default · 已取消 Worktree 操作", box_height=16)
+        split_at = len(expanded) // 2
+        tracker.feed(expanded[:split_at])
+        self.assertEqual(tracker.plain_since(marker), b"", "扩窗半成品帧不得把下移的旧转录漏入 chrome 误报")
+        tracker.feed(expanded[split_at:])
+        self.assertEqual(tracker.plain_since(marker), b"", "扩窗后露出更早历史重绘不得把旧确认卡误判为新输出")
+
+        # 3. 模拟宽窄重排导致无法与基线逐行对齐（例如行内折行变化）：保守返回空，不把整屏旧确认卡当成新增
+        reflowed = [
+            "  [Esc]/[n] 取消操作",
+            "已创建并进入 Worktree protect-wt（宽窄重排行）",
+            "退出 Worktree 保护确认: protect-wt（分支 eicode/protect-wt）",
+            "检测到未合并内容: 1 未追踪",
+            "  [k] 保留目录与分支并返回主仓库（折行变化）",
+        ]
+        tracker.feed(self._boxed_frame(reflowed, "default · 已取消 Worktree 操作", box_height=16))
+        self.assertEqual(tracker.plain_since(marker), b"", "无法与基线对齐的重排帧不得把整屏旧内容误判为新增")
+
+        # 4. 恢复可对齐帧后真正追加一张新确认卡 + 新状态栏：必须准确提取新增内容
+        tracker.feed(self._boxed_frame(full_before + card, "default · Worktree 退出确认: k 保留 / b / d", box_height=16))
+        delta = tracker.plain_since(marker)
+        self.assertIn(zh("退出 Worktree 保护确认: protect-wt"), delta)
+        self.assertIn(zh("1 未追踪"), delta)
+        self.assertIn(zh("Worktree 退出确认:"), delta)
+
     def test_appending_identical_new_card_matches_even_when_old_card_scrolls_off(self):
         tracker = ScreenTracker(rows=14, cols=100)
         tracker.feed(b"\x1b[?1049h")
@@ -1254,6 +1493,36 @@ class ScreenTrackerRegressionTest(unittest.TestCase):
         self.assertIn(zh("退出 Worktree 保护确认: protect-wt"), delta)
         self.assertIn(zh("领先 1 提交"), delta)
         self.assertIn(zh("Worktree 退出确认:"), delta)
+
+    def test_live_tool_transition_preserves_alignment(self):
+        tracker = ScreenTracker(rows=16, cols=100)
+        tracker.feed(b"\x1b[?1049h")
+        before = [
+            "LLMENTERWRITEDONE",
+            "你",
+            "  llm exit remove",
+            '▸ exit_worktree · …  {"action": "remove"}',
+            "退出 Worktree（工具请求）: llm-wt（分支 eicode/llm-wt）",
+            "检测到未合并内容: 1 未追踪",
+            "  [Esc]/[n] 取消操作",
+        ]
+        tracker.feed(self._boxed_frame(before, "yolo · Worktree 退出确认: k/b/d", box_height=10))
+        marker = tracker.snapshot()
+
+        after = [
+            "你",
+            "  llm exit remove",
+            '▸ exit_worktree · ✓ 0.1s  {"action": "remove"}  ‹mode.yolo›',
+            "退出 Worktree（工具请求）: llm-wt（分支 eicode/llm-wt）",
+            "检测到未合并内容: 1 未追踪",
+            "  [Esc]/[n] 取消操作",
+            "EiCode",
+            "LLMEXITDONE",
+        ]
+        tracker.feed(self._boxed_frame(after, "yolo · 就绪", box_height=10))
+        delta = tracker.plain_since(marker)
+        self.assertIn(b"LLMEXITDONE", delta)
+        self.assertNotIn(zh("退出 Worktree（工具请求）: llm-wt"), delta)
 
     def test_exit_alt_screen_stderr_captured_after_mark(self):
         tracker = ScreenTracker(rows=14, cols=100)
