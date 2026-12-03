@@ -96,6 +96,8 @@ depends-on: [eicode-tool, eicode-prompts]
   (主体是命令文本),由档位询问与危险集兜底。
 - 只读根(`Engine.AddReadOnlyRoot`):只对 read/glob/grep 开放的目录,写工具仍按越界拒绝;
   用于工具结果落盘目录,规则重载后保留。
+- **Worktree 切换(`Engine.Rebind`)**:进出托管 Worktree 时通过 `Rebind(cwd, projectDir, keepTrust)` 逻辑切换工作区与项目级规则路径,不调用 `os.Chdir`:重建沙箱根到新 `cwd`(保留既有的 `readOnlyRoots` 与系统 temp 根),重载新目录的 `.eicode/permissions*.yaml`;托管 Worktree 传入 `keepTrust=true` 以保持信任标记路径锚定主仓库 `ProjectDir(mainKey)/trusted`,自动继承主仓库 `/trust`。
+- **Worktree 工具归类**:`enter_worktree` 与 `exit_worktree` 属于非只读、非文件、非通道工具——`plan` 档直接拒绝,`default`/`strict` 档基线询问(`OptionsOnceOnly`),`yolo` 档放行,同样受 `permissions.yaml` 的 deny/ask/allow 与 hook `pre_tool_use` 管控。
 
 ## 审批契约(与 agent/TUI 的接口)
 

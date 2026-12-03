@@ -64,9 +64,11 @@ type Session struct {
 	compactions   []Compact
 
 	recoveryState
-	customTitle string // /rename 的手工标题(可回放,重建 meta 不丢)
-	recovered   bool   // 本次打开经历过容错恢复,供 TUI 提示
-	recoveryMsg string // 提示文本
+	customTitle      string         // /rename 的手工标题(可回放,重建 meta 不丢)
+	activeWorktree   *WorktreeState // 当前会话活跃的托管 Worktree(可回放,供 --resume / /resume 恢复)
+	activeWorktreeTS time.Time
+	recovered        bool   // 本次打开经历过容错恢复,供 TUI 提示
+	recoveryMsg      string // 提示文本
 }
 
 // wire 类型(JSONL 行)
@@ -220,6 +222,40 @@ type firstPromptJSON struct {
 type envJSON struct {
 	Type    string  `json:"type"` // "env"
 	Message msgJSON `json:"message"`
+}
+
+// worktreeJSON 托管 Worktree 切换记录（append-only）：不修改首行 meta.cwd。
+type worktreeJSON struct {
+	Type           string `json:"type"` // "worktree"
+	TS             string `json:"ts"`
+	Action         string `json:"action"` // "enter" | "exit"
+	Name           string `json:"name"`
+	Branch         string `json:"branch,omitempty"`
+	Path           string `json:"path,omitempty"`
+	OriginalBranch string `json:"original_branch,omitempty"`
+	BaseCommit     string `json:"base_commit,omitempty"`
+	Cleanup        string `json:"cleanup,omitempty"` // "removed" | "kept" | "branch_kept" (仅 exit)
+}
+
+// WorktreeState 描述会话当前活跃的托管 Worktree 状态（nil = 主仓库）。
+type WorktreeState struct {
+	Name           string
+	Branch         string
+	Path           string
+	OriginalBranch string
+	BaseCommit     string
+}
+
+// WorktreeRecord 描述一次进入或退出托管 Worktree 的事件记录。
+type WorktreeRecord struct {
+	TS             time.Time
+	Action         string // "enter" | "exit"
+	Name           string
+	Branch         string
+	Path           string
+	OriginalBranch string
+	BaseCommit     string
+	Cleanup        string // "removed" | "kept" | "branch_kept"
 }
 
 // compactJSON 上下文压缩记录(append-only):不删除旧 turn,标记压缩边界。
@@ -518,6 +554,25 @@ func (s *Session) createArchiveLocked() error {
 		}
 		header = append(append(header, line...), '\n')
 	}
+	if s.activeWorktree != nil {
+		ts := s.activeWorktreeTS
+		if ts.IsZero() {
+			ts = s.StartedAt
+		}
+		line, err := encodeWorktree(WorktreeRecord{
+			TS:             ts,
+			Action:         "enter",
+			Name:           s.activeWorktree.Name,
+			Branch:         s.activeWorktree.Branch,
+			Path:           s.activeWorktree.Path,
+			OriginalBranch: s.activeWorktree.OriginalBranch,
+			BaseCommit:     s.activeWorktree.BaseCommit,
+		})
+		if err != nil {
+			return err
+		}
+		header = append(append(header, line...), '\n')
+	}
 	if s.firstPrompt != "" {
 		line, err := json.Marshal(firstPromptJSON{Type: "first_prompt", User: s.firstPrompt})
 		if err != nil {
@@ -548,6 +603,7 @@ func (s *Session) createArchiveLocked() error {
 }
 
 // NewDraft closes the old archive and resets the session without creating a file.
+// 当前活跃的托管 Worktree 状态在新草稿中保持继承，待首轮归档时自动落盘。
 func (s *Session) NewDraft(provider, model string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -556,7 +612,14 @@ func (s *Session) NewDraft(provider, model string) error {
 		err = s.file.Close()
 		s.file = nil
 	}
+	var keptWT *WorktreeState
+	if s.activeWorktree != nil {
+		cp := *s.activeWorktree
+		keptWT = &cp
+	}
+	keptTS := s.activeWorktreeTS
 	s.resetMemory()
+	s.activeWorktree, s.activeWorktreeTS = keptWT, keptTS
 	s.Provider, s.Model = provider, model
 	return err
 }
@@ -688,6 +751,97 @@ func encodeEnv(msg llm.Message) ([]byte, error) {
 	return json.Marshal(envJSON{Type: "env", Message: toMsgJSON(msg)})
 }
 
+func encodeWorktree(rec WorktreeRecord) ([]byte, error) {
+	ts := rec.TS
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	return json.Marshal(worktreeJSON{
+		Type:           "worktree",
+		TS:             ts.Format(time.RFC3339),
+		Action:         rec.Action,
+		Name:           rec.Name,
+		Branch:         rec.Branch,
+		Path:           rec.Path,
+		OriginalBranch: rec.OriginalBranch,
+		BaseCommit:     rec.BaseCommit,
+		Cleanup:        rec.Cleanup,
+	})
+}
+
+// ActiveWorktree 返回会话记录中当前活跃的托管 Worktree 副本（不在 Worktree 中返回 nil）。
+func (s *Session) ActiveWorktree() *WorktreeState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeWorktree == nil {
+		return nil
+	}
+	cp := *s.activeWorktree
+	return &cp
+}
+
+// SetDraftWorktree 在未归档草稿态下按协调器确认的活跃 Worktree 覆盖内存状态（已归档会话不做修改）。
+// state 为 nil 时清除草稿中继承的旧 Worktree 状态，避免恢复失败后 /new 把失效目录写入新归档。
+func (s *Session) SetDraftWorktree(state *WorktreeState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file != nil {
+		return
+	}
+	if state == nil {
+		s.activeWorktree = nil
+		s.activeWorktreeTS = time.Time{}
+		return
+	}
+	cp := *state
+	s.activeWorktree = &cp
+	if s.activeWorktreeTS.IsZero() {
+		s.activeWorktreeTS = time.Now().UTC()
+	}
+}
+
+// AppendWorktree 追加一条进入或退出托管 Worktree 的事件记录（append-only）。
+// 草稿态仅更新内存，待首次归档时连同 header 一起落盘；已归档会话立即追加到 JSONL。
+func (s *Session) AppendWorktree(rec WorktreeRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rec.Action != "enter" && rec.Action != "exit" {
+		return fmt.Errorf("无效的 worktree 动作 %q", rec.Action)
+	}
+	if rec.Action == "enter" && strings.TrimSpace(rec.Name) == "" {
+		return fmt.Errorf("worktree enter 记录缺少名称")
+	}
+	if rec.TS.IsZero() {
+		rec.TS = time.Now().UTC()
+	}
+	if rec.Action == "enter" {
+		s.activeWorktree = &WorktreeState{
+			Name:           rec.Name,
+			Branch:         rec.Branch,
+			Path:           rec.Path,
+			OriginalBranch: rec.OriginalBranch,
+			BaseCommit:     rec.BaseCommit,
+		}
+		s.activeWorktreeTS = rec.TS
+	} else {
+		s.activeWorktree = nil
+		s.activeWorktreeTS = time.Time{}
+	}
+	prefix := s.beginAppend()
+	if s.file == nil {
+		return s.writeErr
+	}
+	line, err := encodeWorktree(rec)
+	if err != nil {
+		return s.stopWriting(fmt.Errorf("序列化 worktree 记录失败: %w", err))
+	}
+	if err := s.appendRecords(append(append(prefix, line...), '\n')); err != nil {
+		return err
+	}
+	s.updateIndexLocked()
+	return nil
+}
+
 // appendRecords is called with the session lock and the archive writer lock.
 // A failed append ends disk recording because later indices include memory-only messages.
 func (s *Session) appendRecords(data []byte) error {
@@ -744,4 +898,6 @@ func (s *Session) resetMemory() {
 	s.writeErr = nil
 	s.recoveryState = recoveryState{}
 	s.customTitle, s.recovered, s.recoveryMsg = "", false, ""
+	s.activeWorktree = nil
+	s.activeWorktreeTS = time.Time{}
 }

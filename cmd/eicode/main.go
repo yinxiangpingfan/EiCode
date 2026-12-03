@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -27,13 +28,20 @@ import (
 	"eicode/internal/store"
 	"eicode/internal/tool"
 	"eicode/internal/tui"
+	"eicode/internal/worktree"
 )
 
 func main() {
-	cfgPath := flag.String("config", "", "配置文件路径(默认 ~/.eicode/config.yaml)")
-	flag.Parse()
+	opts, err := parseCLIArgs(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		printCLIUsage(os.Stdout)
+		os.Exit(0)
+	}
+	if err != nil {
+		die(err)
+	}
 
-	path := *cfgPath
+	path := opts.configPath
 	if path == "" {
 		p, err := config.DefaultPath()
 		if err != nil {
@@ -76,6 +84,25 @@ func main() {
 	if engine != nil && tools.SpillDir() != "" {
 		engine.AddReadOnlyRoot(tools.SpillDir())
 	}
+
+	// 初始化 Git Worktree 管理器（非 Git 目录仅在显式传 --worktree 时报错退出，其余正常降级）。
+	wtMgr, wtErr := worktree.NewManager(
+		context.Background(),
+		cwd,
+		filepath.Join(root, "worktree.yaml"),
+		func() bool { return projectTrusted(engine) },
+	)
+	if wtErr != nil {
+		if opts.worktreeSet {
+			die(wtErr)
+		}
+		wtMgr = nil
+	}
+	mainRoot := projectKey
+	if wtMgr != nil {
+		mainRoot = wtMgr.MainRoot()
+	}
+
 	// MCP server 在后台异步连接;凭据存 ~/.eicode/mcp-auth.json。退出时先关子进程与会话。
 	// 项目级 <项目>/.eicode/mcp.yaml 只在项目已信任时参与(同名整项覆盖用户级);
 	// 未信任时留待 /trust 后再加载。
@@ -133,17 +160,55 @@ func main() {
 		Model: cfg.Model, ContextWindow: cfg.ContextWindow, MaxOutput: cfg.MaxOutputTokens,
 		SpillDir: tools.SpillDir(),
 	})
-	session, err := store.Open(cwd, provider.Name(), cfg.Model)
+
+	session, err := openInitialSession(cwd, provider.Name(), cfg.Model, opts)
 	if err != nil {
+		if opts.resumeSet && opts.resumeID != "" {
+			die(err)
+		}
 		fmt.Fprintf(os.Stderr, "警告: %v\n", err)
 	}
 	if session == nil {
 		die(err)
 	}
 	defer session.Close()
+
+	// --resume 与 --worktree 组合冲突检查；非 --resume 但显式 --worktree 与旧会话活跃 Worktree 不同时开启新草稿，保护原会话。
+	if opts.worktreeSet {
+		if aw := session.ActiveWorktree(); aw != nil && (opts.worktreeName == "" || opts.worktreeName != aw.Name) {
+			if opts.resumeSet {
+				die(fmt.Errorf("恢复的会话 %s 已处于活跃 Worktree %s，请先退出原 Worktree 或省略 --worktree", session.ID[:min(6, len(session.ID))], aw.Name))
+			}
+			if err := session.NewDraft(provider.Name(), cfg.Model); err != nil {
+				die(err)
+			}
+			_ = session.AppendWorktree(store.WorktreeRecord{Action: "exit", Name: aw.Name, Cleanup: "kept"})
+		}
+	}
+
+	wtCoord := newWorktreeCoord(wtMgr, mainRoot, cfg.Model, tools, engine, hooks, hookAdp, ctxSrc, ag, session)
+	if err := wtCoord.registerWorktreeTools(tools); err != nil {
+		die(err)
+	}
+
+	// 启动进入 / 恢复 Worktree（先于 env 补齐和 TUI 启动，确保运行时已就位）。
+	startupWTNotice, err := resolveStartupWorktree(context.Background(), opts, session, wtCoord)
+	if err != nil {
+		die(err)
+	}
+
+	// 启动非阻塞后台惰性清理（仅清理满足超时/无锁/干净/无新提交四条件的过期 Worktree）。
+	if wtMgr != nil {
+		go func() {
+			pctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			wtMgr.Prune(pctx)
+		}()
+	}
+
 	// 已有旧归档缺环境快照时仍按原来的方式补齐。草稿等首次发送再采集和落盘。
 	if session.Archive() != "" && (len(session.History) == 0 || session.History[0].Origin != llm.OriginEnv) {
-		snap := envsnap.Gather(cwd)
+		snap := envsnap.Gather(tools.Cwd())
 		if err := session.AppendEnv(snap.Message()); err != nil {
 			fmt.Fprintf(os.Stderr, "警告: 环境快照写入失败: %v\n", err)
 		}
@@ -154,6 +219,10 @@ func main() {
 	app.SetMCP(mcpAdapter{m: mcpMgr, project: projectMCPPath(projectKey), engine: engine})
 	// 未信任但工作树根有 AGENTS.md:启动时提示一次;项目级 MCP 声明的路径也按工作树根。
 	app.SetContext(ctxSrc)
+	if wtMgr != nil {
+		app.SetWorktree(wtCoord)
+		wtCoord.SetPromptExit(app.PromptWorktreeExit)
+	}
 	app.SetTrustHook(func(trusted bool) {
 		if ctxSrc.extractor != nil {
 			ctxSrc.extractor.SetTrusted(trusted)
@@ -166,7 +235,7 @@ func main() {
 	app.SetHooks(hookAdp)
 	app.SetSessionHook(func(sessionID, source string) { // hook:session_start(后台,首个请求前等它)
 		fireHook(hooks, context.Background(), hook.SessionStart, hook.Context{
-			"session_id": sessionID, "source": source, "cwd": cwd,
+			"session_id": sessionID, "source": source, "cwd": tools.Cwd(),
 			"mode": string(perm.ModeDefault), "model": cfg.Model, "provider": provider.Name(),
 			"project_trusted": projectTrusted(engine),
 		})
@@ -180,19 +249,37 @@ func main() {
 			ctxSrc.extractor.ObserveTurn(memory.Turn{ID: sessionID + "-" + strconv.Itoa(seq), UserText: user, AssistantText: assistant})
 		})
 	}
+
+	var exitHint string
+	app.SetExitHook(func() {
+		// hook:app_exit 同步跑,总预算 3 秒(动作缺省 1 秒);TUI 已退出,记录只进日志。
+		exctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		fireHook(hooks, exctx, hook.AppExit, hook.Context{
+			"cwd": tools.Cwd(), "model": cfg.Model, "provider": provider.Name(), "project_trusted": projectTrusted(engine),
+		})
+		cancel()
+		exitHint = wtCoord.Shutdown(context.Background())
+	})
+	defer func() {
+		// 兜底：若 app.Run 在进入 exitHook 前失败，确保释放或清理活跃 Worktree 锁。
+		if hint := wtCoord.Shutdown(context.Background()); hint != "" && exitHint == "" {
+			fmt.Fprintln(os.Stderr, hint)
+		}
+	}()
+
 	app.LoadHistory()
+	if startupWTNotice != "" {
+		app.AddNotice(startupWTNotice)
+	}
 	fireHook(hooks, context.Background(), hook.AppStart, hook.Context{ // hook:app_start(后台,首个请求前等它)
-		"cwd": cwd, "model": cfg.Model, "provider": provider.Name(), "project_trusted": projectTrusted(engine),
+		"cwd": tools.Cwd(), "model": cfg.Model, "provider": provider.Name(), "project_trusted": projectTrusted(engine),
 	})
 	if err := app.Run(); err != nil {
 		die(err)
 	}
-	// hook:app_exit 同步跑,总预算 3 秒(动作缺省 1 秒);TUI 已退出,记录只进日志。
-	exctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	fireHook(hooks, exctx, hook.AppExit, hook.Context{
-		"cwd": cwd, "model": cfg.Model, "provider": provider.Name(), "project_trusted": projectTrusted(engine),
-	})
-	cancel()
+	if exitHint != "" {
+		fmt.Fprintln(os.Stderr, exitHint)
+	}
 	logx.Usage().Info("退出")
 }
 

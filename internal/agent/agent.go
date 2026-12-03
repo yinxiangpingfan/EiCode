@@ -170,18 +170,19 @@ type Agent struct {
 	cwd      string       // 会话 cwd(hook 上下文)
 	model    string       // 模型名(hook 上下文)
 
-	mcpMu       sync.Mutex
-	mcpBuilt    bool              // 本次会话的系统提示词段已生成
-	mcpSection  string            // <mcp_servers> 段(会话内恒定)
-	mcpKnown    map[string]string // 已告知模型的 server → 简介
-	mu          sync.Mutex        // 保护 ctxSrc
-	ctxSrc      ContextSource     // 会话级上下文来源(nil = 无)
-	approvalsMu sync.Mutex
-	approvals   map[string]*approvalEnquiry
-	approvalSeq atomic.Int64
-	logsMu      sync.Mutex
-	logs        map[string]*nestedLog // 工具调用 ID → 嵌套调用记录
-	cmp         *compactState         // 上下文压缩状态(nil = 未启用)
+	mcpMu          sync.Mutex
+	mcpBuilt       bool              // 本次会话的系统提示词段已生成
+	mcpSection     string            // <mcp_servers> 段(会话内恒定)
+	mcpKnown       map[string]string // 已告知模型的 server → 简介
+	mu             sync.Mutex        // 保护 ctxSrc、cwd、model、pendingNotices
+	ctxSrc         ContextSource     // 会话级上下文来源(nil = 无)
+	pendingNotices []string          // 待注入的一次性运行时补充消息(如 Worktree 切换)
+	approvalsMu    sync.Mutex
+	approvals      map[string]*approvalEnquiry
+	approvalSeq    atomic.Int64
+	logsMu         sync.Mutex
+	logs           map[string]*nestedLog // 工具调用 ID → 嵌套调用记录
+	cmp            *compactState         // 上下文压缩状态(nil = 未启用)
 }
 
 // SetContextSource 注入会话级上下文来源(AGENTS.md 指令、记忆索引)。
@@ -189,6 +190,43 @@ func (a *Agent) SetContextSource(src ContextSource) {
 	a.mu.Lock()
 	a.ctxSrc = src
 	a.mu.Unlock()
+}
+
+// ResetGitWatch 重置 git 变更观测基线（Worktree 切换或会话切换后调用）。
+func (a *Agent) ResetGitWatch() {
+	if a.git != nil {
+		a.git.resetBaseline()
+	}
+}
+
+// EnqueueNotice 追加一条待在下次模型请求边界以 <system-reminder> 注入的补充消息。
+func (a *Agent) EnqueueNotice(text string) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	a.mu.Lock()
+	a.pendingNotices = append(a.pendingNotices, text)
+	a.mu.Unlock()
+}
+
+// ClearNotices 清空尚未投递的待注入补充消息队列（供会话切换提交边界防止旧操作提醒串写）。
+func (a *Agent) ClearNotices() {
+	a.mu.Lock()
+	a.pendingNotices = nil
+	a.mu.Unlock()
+}
+
+func (a *Agent) drainNotices() []string {
+	a.mu.Lock()
+	if len(a.pendingNotices) == 0 {
+		a.mu.Unlock()
+		return nil
+	}
+	out := a.pendingNotices
+	a.pendingNotices = nil
+	a.mu.Unlock()
+	return out
 }
 
 // contextPrefix 当前请求的会话级前缀;来源缺失时为空。
@@ -224,6 +262,9 @@ func (a *Agent) NewSession() {
 	a.mcpMu.Lock()
 	a.mcpBuilt, a.mcpSection, a.mcpKnown = false, "", nil
 	a.mcpMu.Unlock()
+	a.mu.Lock()
+	a.pendingNotices = nil
+	a.mu.Unlock()
 	a.git.resetBaseline()
 	if a.cmp != nil {
 		a.cmp.co.NewSession()

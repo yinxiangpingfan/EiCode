@@ -69,8 +69,19 @@ func NewRegistry(cwd string) *Registry {
 	return &Registry{cwd: cwd, tools: map[string]Tool{}}
 }
 
-// Cwd 返回项目目录。
-func (r *Registry) Cwd() string { return r.cwd }
+// Cwd 返回当前工具基准工作目录。
+func (r *Registry) Cwd() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.cwd
+}
+
+// SetCwd 原子切换工具基准工作目录（供 Worktree 切换使用，绝不调用 os.Chdir）。
+func (r *Registry) SetCwd(cwd string) {
+	r.mu.Lock()
+	r.cwd = cwd
+	r.mu.Unlock()
+}
 
 // SetSpillDir 设置超限结果的落盘目录(cmd 用 ~/.eicode/projects/<项目>/tool-results/,
 // 并登记为沙箱的只读根);传空关闭落盘。
@@ -199,7 +210,7 @@ func (r *Registry) resolvePath(p string) string {
 	if filepath.IsAbs(p) {
 		return filepath.Clean(p)
 	}
-	return filepath.Clean(filepath.Join(r.cwd, p))
+	return filepath.Clean(filepath.Join(r.Cwd(), p))
 }
 
 // isJSONObject 判断 args 是否为合法 JSON 对象。

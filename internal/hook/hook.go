@@ -5,6 +5,7 @@ package hook
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -50,17 +51,23 @@ const (
 // asyncLimit 每会话的异步并发上限,超出排队。
 const asyncLimit = 8
 
-// Engine 规则引擎。零值不可用,经 New 构造。
-type Engine struct {
-	cwd   string
-	paths Paths
-	opts  Options
-
-	mu      sync.RWMutex
+type engineSnapshot struct {
+	cwd     string
+	paths   Paths
 	user    *layer
 	project *layer
 	byEvent map[Event][]*rule // 用户级在前、项目级在后
-	runSink func(Run)
+}
+
+// Engine 规则引擎。零值不可用,经 New 构造。
+type Engine struct {
+	opts Options
+
+	loadMu                sync.Mutex // 串行化 Reload / Rebind，避免较慢的旧重载覆盖新工作区快照
+	mu                    sync.RWMutex
+	snap                  *engineSnapshot
+	runSink               func(Run)
+	onReloadBeforePublish func() // 仅用于单元测试模拟加载完成前触发 Fire 的并发窗口
 
 	qMu       sync.Mutex
 	queue     []Reminder
@@ -76,30 +83,80 @@ type Engine struct {
 // New 构造并加载两层文件;加载错误记在 Summaries 里,不阻止构造。
 func New(cwd string, paths Paths, opts Options) *Engine {
 	e := &Engine{
-		cwd: cwd, paths: paths, opts: opts,
-		byEvent: map[Event][]*rule{}, asyncSem: make(chan struct{}, asyncLimit),
+		opts: opts,
+		snap: &engineSnapshot{
+			cwd:     cwd,
+			paths:   paths,
+			user:    &layer{name: "user", path: paths.User},
+			project: &layer{name: "project", path: paths.Project},
+			byEvent: map[Event][]*rule{},
+		},
+		asyncSem: make(chan struct{}, asyncLimit),
 		onceDone: map[string]map[string]bool{},
 	}
 	e.Reload()
 	return e
 }
 
-// Reload 重新加载两层文件(启动与 /trust 时调用);投递队列与 once 计数保留。
-func (e *Engine) Reload() {
-	ids := map[string]string{}
-	user := loadLayer(e.paths.User, "user", ids)
-	var project *layer
-	if e.trusted() && e.paths.Project != "" {
-		project = loadLayer(e.paths.Project, "project", ids)
+// Cwd 返回当前 hook 命令执行工作目录。
+func (e *Engine) Cwd() string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.snap.cwd
+}
+
+// Rebind 动态切换 hook 命令执行目录与项目级 hooks.yaml 路径，加载完毕后将目录与规则索引作为单一快照原子发布；
+// 投递队列与 once 计数保留。
+func (e *Engine) Rebind(cwd, projectDir string) {
+	e.loadMu.Lock()
+	defer e.loadMu.Unlock()
+	e.mu.RLock()
+	paths := e.snap.paths
+	e.mu.RUnlock()
+	if projectDir != "" {
+		paths.Project = filepath.Join(projectDir, ".eicode", "hooks.yaml")
 	} else {
-		project = &layer{name: "project", path: e.paths.Project}
+		paths.Project = ""
+	}
+	e.loadAndPublishLocked(cwd, paths)
+}
+
+// Reload 重新加载两层文件(启动、/trust、Worktree 切换与 /hooks reload 时调用);投递队列与 once 计数保留。
+func (e *Engine) Reload() {
+	e.loadMu.Lock()
+	defer e.loadMu.Unlock()
+	e.mu.RLock()
+	cwd := e.snap.cwd
+	paths := e.snap.paths
+	e.mu.RUnlock()
+	e.loadAndPublishLocked(cwd, paths)
+}
+
+func (e *Engine) loadAndPublishLocked(cwd string, paths Paths) {
+	ids := map[string]string{}
+	user := loadLayer(paths.User, "user", ids)
+	var project *layer
+	if e.trusted() && paths.Project != "" {
+		project = loadLayer(paths.Project, "project", ids)
+	} else {
+		project = &layer{name: "project", path: paths.Project}
 	}
 	idx := map[Event][]*rule{}
 	for _, r := range append(append([]*rule{}, user.rules...), project.rules...) {
 		idx[r.Event] = append(idx[r.Event], r)
 	}
+	if e.onReloadBeforePublish != nil {
+		e.onReloadBeforePublish()
+	}
+	next := &engineSnapshot{
+		cwd:     cwd,
+		paths:   paths,
+		user:    user,
+		project: project,
+		byEvent: idx,
+	}
 	e.mu.Lock()
-	e.user, e.project, e.byEvent = user, project, idx
+	e.snap = next
 	e.mu.Unlock()
 }
 
@@ -108,8 +165,9 @@ func (e *Engine) trusted() bool { return e.opts.Trusted != nil && e.opts.Trusted
 // Summaries 两层的状态(user 在前),供 /hooks 与启动提示。
 func (e *Engine) Summaries() []LayerSummary {
 	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return []LayerSummary{e.summary(e.user), e.summary(e.project)}
+	snap := e.snap
+	e.mu.RUnlock()
+	return []LayerSummary{e.summary(snap.user), e.summary(snap.project)}
 }
 
 func (e *Engine) summary(l *layer) LayerSummary {
@@ -144,8 +202,9 @@ func (e *Engine) SetRunSink(fn func(Run)) {
 // RulesFor 事件上的规则数(测试与 /hooks 用)。
 func (e *Engine) RulesFor(ev Event) int {
 	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return len(e.byEvent[ev])
+	snap := e.snap
+	e.mu.RUnlock()
+	return len(snap.byEvent[ev])
 }
 
 // Fire 触发一个事件。app_start 与 session_start 在后台执行、立即返回零值;
@@ -163,21 +222,23 @@ func (e *Engine) Fire(ctx context.Context, ev Event, c Context) Outcome {
 		}
 	}
 	e.mu.RLock()
-	rules := e.byEvent[ev]
+	snap := e.snap
 	e.mu.RUnlock()
+	rules := snap.byEvent[ev]
+	cwd := snap.cwd
 	if len(rules) == 0 {
 		return Outcome{}
 	}
 	if ev == AppStart || ev == SessionStart {
-		e.fireBackground(ctx, ev, c, rules)
+		e.fireBackground(ctx, ev, c, rules, cwd)
 		return Outcome{}
 	}
-	return e.fireSync(ctx, ev, c, rules)
+	return e.fireSync(ctx, ev, c, rules, cwd)
 }
 
 // fireBackground 后台跑启动期事件:记在途数与等待上限(各规则同步动作的缺省/显式超时的最大值),
 // TakeReminders 在首次请求前等它们完成。运行记录经 sink 投递。
-func (e *Engine) fireBackground(ctx context.Context, ev Event, c Context, rules []*rule) {
+func (e *Engine) fireBackground(ctx context.Context, ev Event, c Context, rules []*rule, cwd string) {
 	bg := context.WithoutCancel(ctx)
 	wait := time.Duration(0)
 	for _, r := range rules {
@@ -201,14 +262,14 @@ func (e *Engine) fireBackground(ctx context.Context, ev Event, c Context, rules 
 	go func() {
 		defer close(ch)
 		defer e.startupWG.Done()
-		for _, run := range e.fireSync(bg, ev, c, rules).Runs { // 后台事件没有调用方接收 Outcome,记录经 sink 投递
+		for _, run := range e.fireSync(bg, ev, c, rules, cwd).Runs { // 后台事件没有调用方接收 Outcome,记录经 sink 投递
 			e.emit(run)
 		}
 	}()
 }
 
 // fireSync 顺序执行命中规则的动作,汇总拒绝与运行记录。
-func (e *Engine) fireSync(ctx context.Context, ev Event, c Context, rules []*rule) Outcome {
+func (e *Engine) fireSync(ctx context.Context, ev Event, c Context, rules []*rule, cwd string) Outcome {
 	var out Outcome
 	seen := map[string]bool{}
 	for _, r := range rules {
@@ -234,10 +295,10 @@ func (e *Engine) fireSync(ctx context.Context, ev Event, c Context, rules []*rul
 		}
 		for _, a := range r.Actions {
 			if a.Async {
-				e.runAsync(ctx, ev, c, r, a)
+				e.runAsync(ctx, ev, c, r, a, cwd)
 				continue
 			}
-			run := e.runAction(ctx, ev, c, r, a)
+			run := e.runAction(ctx, ev, c, r, a, cwd)
 			if r.Reject {
 				run.Status = statusDenied
 			}
@@ -256,12 +317,12 @@ func (e *Engine) fireSync(ctx context.Context, ev Event, c Context, rules []*rul
 }
 
 // runAsync 异步动作:并发上限 8,超出排队;运行记录经 sink 投递,注入正文进队列。
-func (e *Engine) runAsync(ctx context.Context, ev Event, c Context, r *rule, a *action) {
+func (e *Engine) runAsync(ctx context.Context, ev Event, c Context, r *rule, a *action, cwd string) {
 	bg := context.WithoutCancel(ctx)
 	e.asyncSem <- struct{}{}
 	go func() {
 		defer func() { <-e.asyncSem }()
-		e.emit(e.runAction(bg, ev, c, r, a))
+		e.emit(e.runAction(bg, ev, c, r, a, cwd))
 	}()
 }
 

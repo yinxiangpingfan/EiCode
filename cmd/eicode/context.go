@@ -24,18 +24,34 @@ type contextSource struct {
 	trusted    func() bool // overrides the engine in tests
 
 	mu                        sync.Mutex
+	instructionsRoot          string // AGENTS.md 读取根目录（进出 Worktree 时切换，memory 始终锚定 projectKey）
 	userRules, projectRules   *instructions.Bundle
 	userNotes, projectNotes   []memory.Note
 	userLoaded, projectLoaded bool
 }
 
 func newContextSource(projectKey string, engine *perm.Engine) *contextSource {
-	c := &contextSource{projectKey: projectKey, engine: engine}
+	c := &contextSource{projectKey: projectKey, instructionsRoot: projectKey, engine: engine}
 	if root, err := store.Root(); err == nil {
 		c.userDir = root
 		c.mem = memory.New(root, projectKey)
 	}
 	return c
+}
+
+// SetInstructionsRoot 切换项目级 AGENTS.md 读取根并清空 projectRules 缓存；
+// 保留用户级指令（userRules）与锚定主仓库的自动记忆（mem）。
+func (c *contextSource) SetInstructionsRoot(root string) {
+	if root == "" {
+		root = c.projectKey
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.instructionsRoot == root {
+		return
+	}
+	c.instructionsRoot = root
+	c.projectRules = nil
 }
 
 // NewSession refreshes both instruction sources and the enabled memory indexes.
@@ -55,9 +71,15 @@ func (c *contextSource) isTrusted() bool {
 	return c.engine != nil && c.engine.Trusted()
 }
 
-// HasProjectInstructions 报告工作树根存在 AGENTS.md(不论是否信任);供启动提示。
+// HasProjectInstructions 报告当前指令根目录存在 AGENTS.md(不论是否信任);供启动提示。
 func (c *contextSource) HasProjectInstructions() bool {
-	return instructions.HasProjectFile(c.projectKey)
+	c.mu.Lock()
+	root := c.instructionsRoot
+	c.mu.Unlock()
+	if root == "" {
+		root = c.projectKey
+	}
+	return instructions.HasProjectFile(root)
 }
 
 // MemoryEnabled 自动记忆开关。
@@ -176,7 +198,11 @@ func (c *contextSource) loadSnapshot(trusted, enabled bool) {
 		c.userRules = instructions.LoadDirs("", c.userDir, false)
 	}
 	if trusted && c.projectRules == nil {
-		c.projectRules = instructions.LoadDirs(c.projectKey, "", true)
+		root := c.instructionsRoot
+		if root == "" {
+			root = c.projectKey
+		}
+		c.projectRules = instructions.LoadDirs(root, "", true)
 	}
 	if !enabled {
 		return

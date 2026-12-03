@@ -22,6 +22,11 @@ type Actions struct {
 	MCPReport         func() string
 	MCPLogin          func(string)
 	MCPLogout         func(string)
+	WorktreeList      func() string
+	WorktreeEnter     func(string)
+	WorktreeExit      func()
+	WorktreeRemove    func(string)
+	WorktreePrune     func()
 	Exit              func()
 }
 
@@ -89,6 +94,36 @@ func Builtins(a Actions) *Registry {
 				env.Status("MCP 状态见上方 · /mcp login|logout <server>")
 			}
 		}})
+	r.MustRegister(Spec{Name: "worktree", Aliases: []string{"wt"}, Mode: UI,
+		Desc: "管理隔离的 Git Worktree 工作区（列出/进入/退出/删除/清理）",
+		Usage: "/worktree [list|enter [名称]|exit|remove <名称>|prune]",
+		Args:  "list | enter [名称] | exit | remove <名称> | prune",
+		Validate: parseWorktree, Run: func(env Env, v any) {
+			args := v.(worktreeArgs)
+			switch args.verb {
+			case "enter":
+				if a.WorktreeEnter != nil {
+					a.WorktreeEnter(args.name)
+				}
+			case "exit":
+				if a.WorktreeExit != nil {
+					a.WorktreeExit()
+				}
+			case "remove":
+				if a.WorktreeRemove != nil {
+					a.WorktreeRemove(args.name)
+				}
+			case "prune":
+				if a.WorktreePrune != nil {
+					a.WorktreePrune()
+				}
+			default:
+				if a.WorktreeList != nil {
+					env.Notice(a.WorktreeList())
+					env.Status("Worktree 列表见上方 · /wt enter [名称] · /wt exit · /wt remove <名称>")
+				}
+			}
+		}})
 	r.MustRegister(Spec{Name: "exit", Aliases: []string{"quit"}, Mode: UI,
 		Desc: "退出 EiCode", Validate: noArgs, Run: action(a.Exit)})
 	return r
@@ -132,6 +167,33 @@ func parseMCP(args string) (any, error) {
 	}
 	if len(fields) == 2 && (fields[0] == "login" || fields[0] == "logout") {
 		return mcpArgs{verb: fields[0], server: fields[1]}, nil
+	}
+	return nil, ErrInvalidArgs
+}
+
+type worktreeArgs struct{ verb, name string }
+
+func parseWorktree(args string) (any, error) {
+	fields := strings.Fields(args)
+	if len(fields) == 0 {
+		return worktreeArgs{verb: "list"}, nil
+	}
+	switch fields[0] {
+	case "list", "exit", "prune":
+		if len(fields) == 1 {
+			return worktreeArgs{verb: fields[0]}, nil
+		}
+	case "enter":
+		if len(fields) == 1 {
+			return worktreeArgs{verb: "enter"}, nil
+		}
+		if len(fields) == 2 {
+			return worktreeArgs{verb: "enter", name: fields[1]}, nil
+		}
+	case "remove":
+		if len(fields) == 2 {
+			return worktreeArgs{verb: "remove", name: fields[1]}, nil
+		}
 	}
 	return nil, ErrInvalidArgs
 }

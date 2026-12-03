@@ -27,4 +27,10 @@ const (
 	BashDescription = "Run a shell command with bash -c in the working directory (environment inherited, stdout and stderr merged, exit code appended). IMPORTANT: avoid this for reading or searching files — use read/glob/grep instead; fall back to bash only when no dedicated tool fits. Long-running commands are killed at the timeout. Non-zero exit codes are reported in the output so you can inspect build/test errors. In plan mode only whitelisted read-only queries pass (pwd, ls, head, tail, wc, git log; plain pipes); anything else is rejected."
 	BashCommand     = "Shell command to run with bash -c; pipes, redirection and globs work"
 	BashTimeout     = "Timeout in milliseconds (default 120000, max 600000)"
+
+	EnterWorktreeDescription = "Create and switch into an isolated Git worktree inside the current repository (.eicode/worktrees/<name> on branch eicode/<name>), or enter an existing idle managed worktree with that name. Use this when isolating risky refactors, parallel experiments, or multi-file edits from the main working tree. Cannot be nested inside an existing worktree and requires a Git repository."
+	EnterWorktreeName        = "Optional short name for the worktree (alphanumeric start, [a-zA-Z0-9._-], max 64 chars). Omit to auto-generate a unique name."
+
+	ExitWorktreeDescription = "Exit the currently active managed Git worktree and return to the main repository working tree. Use action=\"keep\" to keep the worktree directory and branch on disk, or action=\"remove\" to delete them (if uncommitted changes or new commits exist, the user will be prompted to confirm before any deletion)."
+	ExitWorktreeAction      = "Exit action: \"keep\" (preserve directory and branch) or \"remove\" (delete directory and branch, prompting user if dirty or ahead)"
 )

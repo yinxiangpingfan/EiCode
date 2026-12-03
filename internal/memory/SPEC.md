@@ -17,7 +17,7 @@ references: [eicode-instructions]
 ## 文件与作用域
 
 - `type` 四类且**独自决定存放范围**:`user`、`feedback` → 用户级 `~/.eicode/memory/`;
-  `project`、`reference` → 项目级 `<工作树根>/.eicode/memory/`(工作树根同 `eicode-instructions`;
+  `project`、`reference` → 项目级 `<主仓库工作树根>/.eicode/memory/`(普通目录与外部工作树下同 `eicode-instructions` 的工作树根;在主仓库会话内切入 EiCode 托管 Worktree 时,项目记忆仍锚定主仓库不变,避免随 Worktree 清理丢失;
   项目可自行 `.gitignore` 或提交给团队,EiCode 不改 `.gitignore`、不暂存/提交/推送)。
 - 每条笔记一个独立 `.md`:frontmatter `{name, description, type}` + 正文;`name` 小写字母数字与
   短横线、≤64。每个目录一份派生的 `MEMORY.md` 索引,每行一条(name、描述、相对路径),可随时重建。
