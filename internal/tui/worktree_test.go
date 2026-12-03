@@ -341,6 +341,7 @@ func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 		c.SetWorktree(wt)
 		c.beginWorktreePrompts()
 		defer c.endWorktreePrompts()
+		c.beginWorktreeTurn()
 		c.turn = make(chan agent.Event) // 模拟活跃回合
 
 		done := make(chan WorktreeExitAction, 1)
@@ -375,6 +376,120 @@ func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 		}
 	})
 
+	t.Run("stage 1 n cancels both slash and tool confirm cards", func(t *testing.T) {
+		c, _ := newTrustTestApp(t, true, false)
+		wt := &fakeWorktreeController{
+			mainRepo:     "/repo",
+			active:       &WorktreeActive{Name: "feat-n", Branch: "eicode/feat-n", Path: "/repo/.eicode/worktrees/feat-n"},
+			activeStatus: WorktreeStatus{Dirty: true, ModifiedFiles: 1},
+		}
+		c.SetWorktree(wt)
+
+		// 1) /wt exit 刚打开确认卡就按 n 应立即取消
+		c.worktreeExitCommand()
+		if c.pendingWT == nil {
+			t.Fatal("应已打开 /wt exit 确认卡")
+		}
+		if !c.handleWorktreeKey('n', false) {
+			t.Fatal("第一阶段按 n 应被消费")
+		}
+		if c.pendingWT != nil {
+			t.Fatal("第一阶段按 n 应关闭确认卡")
+		}
+		if len(wt.exitCalls) != 0 {
+			t.Fatalf("第一阶段按 n 不得执行退出，got %v", wt.exitCalls)
+		}
+
+		// 2) 工具确认卡刚打开就按 n 应立即取消并回复 cancel
+		c.beginWorktreePrompts()
+		defer c.endWorktreePrompts()
+		c.beginWorktreeTurn()
+		c.turn = make(chan agent.Event)
+		_, turnID, _ := c.worktreeTurnSnapshot()
+		reply := make(chan WorktreeExitAction, 1)
+		c.openToolWorktreePrompt(WorktreePromptRequest{
+			Ctx:    context.Background(),
+			TurnID: turnID,
+			Name:   "feat-n",
+			Branch: "eicode/feat-n",
+			Path:   "/repo/.eicode/worktrees/feat-n",
+			Status: WorktreeStatus{Dirty: true},
+			Reply:  reply,
+		})
+		if c.pendingWT == nil {
+			t.Fatal("应已打开工具确认卡")
+		}
+		if !c.handleWorktreeKey('n', false) {
+			t.Fatal("工具确认卡第一阶段按 n 应被消费")
+		}
+		if c.pendingWT != nil {
+			t.Fatal("工具确认卡第一阶段按 n 应关闭确认卡")
+		}
+		if act := <-reply; act != WorktreeActionCancel {
+			t.Fatalf("工具确认卡按 n 应回复 cancel，got %q", act)
+		}
+	})
+
+	t.Run("cross-turn independent context request is canceled and rejected", func(t *testing.T) {
+		c, _ := newTrustTestApp(t, true, false)
+		c.beginWorktreePrompts()
+		defer c.endWorktreePrompts()
+
+		// 无活跃回合时 PromptWorktreeExit 应立即返回 cancel
+		if act := c.PromptWorktreeExit(context.Background(), "no-turn", "eicode/no-turn", "/repo/.eicode/worktrees/no-turn", WorktreeStatus{Dirty: true}); act != WorktreeActionCancel {
+			t.Fatalf("无活跃回合调用应立即返回 cancel，got %q", act)
+		}
+
+		// 1) 回合 1 启动，使用独立 context.Background() 发起 PromptWorktreeExit 并在通道阻塞；回合 1 结束时必须立即解除阻塞返回 cancel
+		c.beginWorktreeTurn()
+		c.turn = make(chan agent.Event)
+		_, turn1ID, _ := c.worktreeTurnSnapshot()
+
+		// 占满缓冲槽使 PromptWorktreeExit 停在入队 select 上
+		blockerReply := make(chan WorktreeExitAction, 1)
+		c.wtPrompts <- WorktreePromptRequest{Ctx: context.Background(), TurnID: turn1ID, Name: "blocker", Reply: blockerReply}
+
+		done := make(chan WorktreeExitAction, 1)
+		go func() {
+			done <- c.PromptWorktreeExit(context.Background(), "turn1-bg", "eicode/turn1-bg", "/repo/.eicode/worktrees/turn1-bg", WorktreeStatus{Dirty: true})
+		}()
+		time.Sleep(20 * time.Millisecond)
+
+		c.finishStream()
+		select {
+		case act := <-done:
+			if act != WorktreeActionCancel {
+				t.Fatalf("回合 1 结束后独立 ctx 请求应返回 cancel，got %q", act)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("回合 1 结束后独立 ctx 的 PromptWorktreeExit 仍被阻塞")
+		}
+		if act := <-blockerReply; act != WorktreeActionCancel {
+			t.Fatalf("finishStream 应清空排队请求，got %q", act)
+		}
+
+		// 2) 回合 2 已开始（c.turn != nil），此时回合 1 的旧请求晚到入队并被消费：必须被拒绝，不能在新回合弹出确认卡
+		c.beginWorktreeTurn()
+		c.turn = make(chan agent.Event)
+		staleReply := make(chan WorktreeExitAction, 1)
+		c.openToolWorktreePrompt(WorktreePromptRequest{
+			Ctx:    context.Background(),
+			TurnID: turn1ID,
+			Name:   "stale-turn1",
+			Branch: "eicode/stale-turn1",
+			Path:   "/repo/.eicode/worktrees/stale-turn1",
+			Status: WorktreeStatus{Dirty: true},
+			Reply:  staleReply,
+		})
+		if c.pendingWT != nil {
+			t.Fatal("旧回合晚到请求绝不能在新回合弹出确认卡")
+		}
+		if act := <-staleReply; act != WorktreeActionCancel {
+			t.Fatalf("旧回合晚到请求应回复 cancel，got %q", act)
+		}
+		c.finishStream()
+	})
+
 	t.Run("stale request after TurnDone or ctx cancel is rejected and never steals input", func(t *testing.T) {
 		c, _ := newTrustTestApp(t, true, false)
 		c.beginWorktreePrompts()
@@ -384,6 +499,7 @@ func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 		reply := make(chan WorktreeExitAction, 1)
 		c.openToolWorktreePrompt(WorktreePromptRequest{
 			Ctx:    context.Background(),
+			TurnID: 1,
 			Name:   "stale-turn",
 			Branch: "eicode/stale-turn",
 			Path:   "/repo/.eicode/worktrees/stale-turn",
@@ -398,12 +514,15 @@ func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 		}
 
 		// 2) 回合活跃但请求 ctx 已取消：拒绝弹卡
+		c.beginWorktreeTurn()
 		c.turn = make(chan agent.Event)
+		_, activeTurnID, _ := c.worktreeTurnSnapshot()
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		reply2 := make(chan WorktreeExitAction, 1)
 		c.openToolWorktreePrompt(WorktreePromptRequest{
 			Ctx:    ctx,
+			TurnID: activeTurnID,
 			Name:   "canceled-req",
 			Branch: "eicode/canceled-req",
 			Path:   "/repo/.eicode/worktrees/canceled-req",
@@ -422,6 +541,7 @@ func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 		reply3 := make(chan WorktreeExitAction, 1)
 		c.openToolWorktreePrompt(WorktreePromptRequest{
 			Ctx:    ctx3,
+			TurnID: activeTurnID,
 			Name:   "live-then-cancel",
 			Branch: "eicode/live-then-cancel",
 			Path:   "/repo/.eicode/worktrees/live-then-cancel",
@@ -446,7 +566,7 @@ func TestToolWorktreePromptLifecycleAndCancellation(t *testing.T) {
 
 		// 4) finishStream 应同时清空通道里尚未消费的排队请求
 		queuedReply := make(chan WorktreeExitAction, 1)
-		c.wtPrompts <- WorktreePromptRequest{Ctx: context.Background(), Name: "queued", Reply: queuedReply}
+		c.wtPrompts <- WorktreePromptRequest{Ctx: context.Background(), TurnID: activeTurnID, Name: "queued", Reply: queuedReply}
 		c.finishStream()
 		if act := <-queuedReply; act != WorktreeActionCancel {
 			t.Fatalf("finishStream 应清空排队请求并回复 cancel，got %q", act)

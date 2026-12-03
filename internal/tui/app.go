@@ -133,7 +133,9 @@ type ChatApp struct {
 	wtPrompts     chan WorktreePromptRequest                                  // 后台工具(exit_worktree)向 TUI 主循环请求的退出确认通道
 	wtRunMu       sync.Mutex
 	wtRunDone     chan struct{}
-	exitHook      func() // Run 退出时在关闭终端后、关闭 session 前执行
+	wtTurnID      uint64        // 当前模型回合递增代次，用于拒绝跨轮晚到确认请求
+	wtTurnDone    chan struct{} // 当前模型回合结束时关闭，立即唤醒仍阻塞中的 PromptWorktreeExit
+	exitHook      func()        // Run 退出时在关闭终端后、关闭 session 前执行
 }
 
 type preparedTurn struct {
@@ -535,6 +537,7 @@ func (c *ChatApp) onTurnPrepared(prep preparedTurn) {
 	if prep.draft && c.sessionHook != nil { // hook:session_start(new),与首轮准备并行,首个请求前等它
 		c.sessionHook(c.session.ID, "new")
 	}
+	c.beginWorktreeTurn()
 	c.turn = c.agent.Run(prep.ctx, prep.history, prep.opts)
 }
 
@@ -916,6 +919,7 @@ func (c *ChatApp) sealReply() {
 }
 
 func (c *ChatApp) finishStream() {
+	c.endWorktreeTurn()
 	if c.pendingWT != nil && c.pendingWT.kind == "tool_exit" {
 		c.dismissWorktreePrompt()
 	}

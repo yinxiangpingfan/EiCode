@@ -62,6 +62,7 @@ const (
 // WorktreePromptRequest 由后台工具（如 LLM exit_worktree(action="remove")）向 TUI 主循环发起的退出确认请求。
 type WorktreePromptRequest struct {
 	Ctx    context.Context
+	TurnID uint64
 	Name   string
 	Branch string
 	Path   string
@@ -115,36 +116,64 @@ func (c *ChatApp) beginWorktreePrompts() {
 
 func (c *ChatApp) endWorktreePrompts() {
 	c.wtRunMu.Lock()
-	ch := c.wtRunDone
+	runCh := c.wtRunDone
 	c.wtRunDone = nil
+	turnCh := c.wtTurnDone
+	c.wtTurnDone = nil
 	c.wtRunMu.Unlock()
-	if ch != nil {
-		close(ch)
+	if runCh != nil {
+		close(runCh)
+	}
+	if turnCh != nil {
+		close(turnCh)
 	}
 	c.dismissWorktreePrompt()
 	c.drainWorktreePrompts()
 }
 
-func (c *ChatApp) worktreeRunDone() <-chan struct{} {
+func (c *ChatApp) beginWorktreeTurn() {
 	c.wtRunMu.Lock()
-	ch := c.wtRunDone
+	if c.wtTurnDone != nil {
+		close(c.wtTurnDone)
+	}
+	c.wtTurnID++
+	c.wtTurnDone = make(chan struct{})
 	c.wtRunMu.Unlock()
-	return ch
+}
+
+func (c *ChatApp) endWorktreeTurn() {
+	c.wtRunMu.Lock()
+	turnCh := c.wtTurnDone
+	c.wtTurnDone = nil
+	c.wtRunMu.Unlock()
+	if turnCh != nil {
+		close(turnCh)
+	}
+}
+
+func (c *ChatApp) worktreeTurnSnapshot() (runDone <-chan struct{}, turnID uint64, turnDone <-chan struct{}) {
+	c.wtRunMu.Lock()
+	runDone = c.wtRunDone
+	turnID = c.wtTurnID
+	turnDone = c.wtTurnDone
+	c.wtRunMu.Unlock()
+	return runDone, turnID, turnDone
 }
 
 // PromptWorktreeExit 供后台工具 goroutine 请求 TUI 主循环弹出退出保护确认卡并阻塞等待结果。
-// 若 TUI 未处于运行期或 ctx 已取消，立即返回 WorktreeActionCancel，绝不永久阻塞。
+// 请求绑定当前运行期与发起回合：若 TUI 未运行、无活跃回合、发起回合结束或 ctx 已取消，立即返回 WorktreeActionCancel，绝不跨轮弹出或永久阻塞。
 func (c *ChatApp) PromptWorktreeExit(ctx context.Context, name, branch, path string, st WorktreeStatus) WorktreeExitAction {
 	if c.wtPrompts == nil || ctx == nil || ctx.Err() != nil {
 		return WorktreeActionCancel
 	}
-	runDone := c.worktreeRunDone()
-	if runDone == nil {
+	runDone, turnID, turnDone := c.worktreeTurnSnapshot()
+	if runDone == nil || turnDone == nil || turnID == 0 {
 		return WorktreeActionCancel
 	}
 	reply := make(chan WorktreeExitAction, 1)
 	req := WorktreePromptRequest{
 		Ctx:    ctx,
+		TurnID: turnID,
 		Name:   name,
 		Branch: branch,
 		Path:   path,
@@ -155,6 +184,8 @@ func (c *ChatApp) PromptWorktreeExit(ctx context.Context, name, branch, path str
 	case c.wtPrompts <- req:
 	case <-ctx.Done():
 		return WorktreeActionCancel
+	case <-turnDone:
+		return WorktreeActionCancel
 	case <-runDone:
 		return WorktreeActionCancel
 	}
@@ -163,14 +194,17 @@ func (c *ChatApp) PromptWorktreeExit(ctx context.Context, name, branch, path str
 		return act
 	case <-ctx.Done():
 		return WorktreeActionCancel
+	case <-turnDone:
+		return WorktreeActionCancel
 	case <-runDone:
 		return WorktreeActionCancel
 	}
 }
 
 func (c *ChatApp) openToolWorktreePrompt(req WorktreePromptRequest) {
-	// 拒绝已取消的调用、已结束的回合或已退出运行的过期请求，避免晚到请求弹出僵尸确认卡。
-	if (req.Ctx != nil && req.Ctx.Err() != nil) || c.turn == nil || c.worktreeRunDone() == nil {
+	// 拒绝已取消的调用、已结束的回合、旧回合晚到请求或已退出运行的过期请求，避免跨轮弹出僵尸确认卡。
+	runDone, curTurnID, turnDone := c.worktreeTurnSnapshot()
+	if (req.Ctx != nil && req.Ctx.Err() != nil) || c.turn == nil || runDone == nil || turnDone == nil || req.TurnID == 0 || req.TurnID != curTurnID {
 		sendWorktreeReply(req.Reply, WorktreeActionCancel)
 		return
 	}
@@ -185,7 +219,7 @@ func (c *ChatApp) openToolWorktreePrompt(req WorktreePromptRequest) {
 		reply:  req.Reply,
 	}
 	c.notice(formatWorktreeConfirmCard("退出 Worktree（工具请求）", req.Name, req.Branch, req.Path, req.Status))
-	c.setStatus("Worktree 退出确认: k 保留 / b 删目录留分支 / d 强制删除 / Esc 取消")
+	c.setStatus("Worktree 退出确认: k 保留 / b 删目录留分支 / d 强制删除 / n 或 Esc 取消")
 	c.redraw()
 }
 
@@ -297,7 +331,7 @@ func formatWorktreeConfirmCard(title, name, branch, path string, st WorktreeStat
 		b.WriteString("  [b] 仅删目录保留分支（提交保留在分支中）\n")
 	}
 	b.WriteString("  [d] 强制彻底删除目录与分支（不可恢复，按 d 后再按 y 确认）\n")
-	b.WriteString("  [Esc] 取消操作")
+	b.WriteString("  [Esc]/[n] 取消操作")
 	return b.String()
 }
 
@@ -351,7 +385,7 @@ func (c *ChatApp) worktreeExitCommand() {
 		status: st,
 	}
 	c.notice(formatWorktreeConfirmCard("退出 Worktree 保护确认", act.Name, act.Branch, act.Path, st))
-	c.setStatus("Worktree 退出确认: k 保留 / b 删目录留分支 / d 强制删除 / Esc 取消")
+	c.setStatus("Worktree 退出确认: k 保留 / b 删目录留分支 / d 强制删除 / n 或 Esc 取消")
 	c.redraw()
 }
 
@@ -390,7 +424,7 @@ func (c *ChatApp) worktreeRemoveCommand(name string) {
 		status: st,
 	}
 	c.notice(formatWorktreeConfirmCard("删除 Worktree 保护确认", name, branch, path, st))
-	c.setStatus("Worktree 删除确认: k 保留取消 / b 删目录留分支 / d 强制删除 / Esc 取消")
+	c.setStatus("Worktree 删除确认: k 保留取消 / b 删目录留分支 / d 强制删除 / n 或 Esc 取消")
 	c.redraw()
 }
 
@@ -469,11 +503,16 @@ func (c *ChatApp) handleWorktreeKey(r rune, isEsc bool) bool {
 			}
 		}
 		p.confirmKey = 0
-		c.setStatus("已退出二次确认，请重新选择: k 保留 / b 删目录留分支 / d 强制删除 / Esc 取消")
+		c.setStatus("已退出二次确认，请重新选择: k 保留 / b 删目录留分支 / d 强制删除 / n 或 Esc 取消")
 		return true
 	}
 
 	switch r {
+	case 'n', 'N':
+		c.dismissWorktreePrompt()
+		c.setStatus("已取消 Worktree 操作")
+		return true
+
 	case 'k', 'K':
 		c.pendingWT = nil
 		if p.kind == "tool_exit" {
@@ -512,7 +551,7 @@ func (c *ChatApp) handleWorktreeKey(r rune, isEsc bool) bool {
 		if p.kind == "tool_exit" {
 			return true // 等待工具退出确认期间不让杂键流入输入框
 		}
-		c.setStatus("请按 k 保留 / b 删目录留分支 / d 强制删除 / Esc 取消")
+		c.setStatus("请按 k 保留 / b 删目录留分支 / d 强制删除 / n 或 Esc 取消")
 		return true
 	}
 }
