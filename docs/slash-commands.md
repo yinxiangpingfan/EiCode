@@ -61,7 +61,7 @@
 | `/mcp` | 查看 MCP server 状态（连接状态、exposure、工具数、失败原因与下一步）。 | `/mcp` |
 | `/mcp login` | 对一个 http server 发起 OAuth 登录：授权链接显示在转录区并尝试打开浏览器，后台等待完成。同一时间只会有一个登录。 | `/mcp login grafana` |
 | `/mcp logout` | 清除已保存的登录凭据并断开该 server。 | `/mcp logout grafana` |
-| `/hooks` | 查看 hook 规则的状态：用户级与项目级 `hooks.yaml` 的路径、各自生效的规则数、存在但因未信任而被忽略的项目级文件，以及最近一次加载错误的位置与原因。项目级规则要在 `/trust` 之后才参与；修改文件后重启或 `/trust` 才会重载。 | `/hooks` |
+| `/hooks` | 查看 hook 规则的状态：用户级与项目级 `hooks.yaml` 的路径、各自生效的规则数、存在但因未信任而被忽略的项目级文件，以及最近一次加载错误的位置与原因。项目级规则要在 `/trust` 之后才参与；修改文件后重启、`/trust` 或进出 Worktree 时重载。 | `/hooks` |
 
 ### Worktree 隔离
 

@@ -34,7 +34,7 @@ tags: [worktree, isolation, git]
       <name>/                    # Git Worktree 目录（分支 eicode/<name>）
 ```
 
-- **元数据外置**：`.meta/` 位于 Worktree 目录外，确保新建 Worktree 的 `git status --porcelain` 天然干净。
+- **元数据外置与生命周期**：`.meta/` 位于 Worktree 目录外，确保新建 Worktree 的 `git status --porcelain` 天然干净。进入、`--resume`/`/resume` 恢复以及每次用户轮完成（`TurnDone`）时原子刷新 `.meta/<name>.json` 中的 `last_active_at`；切入或恢复 Worktree 后对 `.meta/<name>.lock` 持有非阻塞独占锁贯穿整个使用期间，仅在显式离开该 Worktree、切到另一会话或进程退出时释放。
 - **名称白名单**：省略名称时自动生成唯一短名 `wt-<yymmdd>-<4位随机十六进制>`。显式名称须匹配 `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`，显式拒绝 `.`、`..`、任意包含 `..`、以 `.` 或 `-` 开头、含 `/` `\` 或控制字符以及保留名 `.meta`；拼接后用 `filepath.Rel` 与 `EvalSymlinks` 二次确认未逃出 `<main_repo>/.eicode/worktrees/`。
 - **分支与嵌套**：分支名固定 `eicode/<name>`，创建前经 `git check-ref-format --branch` 校验；已在托管或外部 Worktree 中时拒绝再建子 Worktree。
 
@@ -43,6 +43,7 @@ tags: [worktree, isolation, git]
 - 用户级 `~/.eicode/worktree.yaml`，项目级 `<main_repo>/.eicode/worktree.yaml`。
 - 结构：`copy: []string`、`symlink: []string`、`post_create: [{cmd, timeout}]`（缺省 60s，上限 600s）、`cleanup: {stale_days}`（缺省 7，0 关闭自动清理）。
 - 合并：`copy`/`symlink` 两层并集去重（用户级在前）；`cleanup.stale_days` 项目级显式设置覆盖用户级；用户级 `post_create` 始终执行，**项目级 `post_create` 仅在主仓库已 `/trust` 时执行**，未信任时跳过并返回提示。
+- **配置错误处理**：任一层 `worktree.yaml` 解析或校验失败时，整份跳过该出错文件（绝不采用其部分已解析配置）、保留另一有效层，并向界面或 stderr 报告具体错误原因后继续执行基础 Worktree 创建。
 - 路径安全：`copy`/`symlink` 仅允许相对路径且 `filepath.Clean` 后不以 `..` 开头；源不存在静默跳过；目标已被 Git 追踪（已存在）时跳过并告警；`copy` 拒绝指向仓库外的符号链接。
 - `post_create` 在 `cmd.Dir = wtPath` 下经 `bash -c` 执行，注入 `EICODE_WORKTREE_NAME`、`EICODE_WORKTREE_PATH`、`EICODE_MAIN_REPO`；单条失败记告警但不销毁 Worktree。
 - Git Hooks 兼容：若主仓库 `core.hooksPath` 为相对路径且在新 Worktree 中不存在，开启 `extensions.worktreeConfig` 并在该 Worktree 写入 `git config --worktree core.hooksPath <主仓库绝对路径>`（旧 Git 降级告警）。
