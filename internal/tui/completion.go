@@ -28,6 +28,7 @@ func (c *ChatApp) openCompletion(draft string) bool {
 	if c.editor.CursorPos() != tui.ClusterCount(draft) {
 		return false
 	}
+	c.refreshSkillCommands(false)
 	items, ok := command.Complete(c.cmds, draft)
 	if !ok {
 		return false

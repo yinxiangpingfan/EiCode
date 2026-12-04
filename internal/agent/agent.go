@@ -22,6 +22,7 @@ import (
 	"eicode/internal/logx"
 	"eicode/internal/perm"
 	"eicode/internal/prompts"
+	"eicode/internal/skill"
 	"eicode/internal/tool"
 )
 
@@ -123,6 +124,7 @@ type RunOpts struct {
 	PlanTurns                  int       // plan 档内(含本轮)的第几个用户轮,1 起;<=0 按 1 处理
 	CacheKey                   string    // 会话 id:anthropic 顶层 cache_control 自动缓存;OpenAI 系 prompt_cache_key
 	GitWatch                   bool      // 开启 git 变更探测与补发
+	Skill                      string    // Explicit skill to reload and scope this turn to.
 	RawOffset, SyntheticPrefix int       // 模型下标到原始历史的偏移，以及替换前缀长度
 }
 
@@ -174,9 +176,12 @@ type Agent struct {
 	mcpBuilt       bool              // 本次会话的系统提示词段已生成
 	mcpSection     string            // <mcp_servers> 段(会话内恒定)
 	mcpKnown       map[string]string // 已告知模型的 server → 简介
-	mu             sync.Mutex        // 保护 ctxSrc、cwd、model、pendingNotices
+	mu             sync.Mutex        // 保护 ctxSrc、cwd、model、pendingNotices、skills
 	ctxSrc         ContextSource     // 会话级上下文来源(nil = 无)
 	pendingNotices []string          // 待注入的一次性运行时补充消息(如 Worktree 切换)
+	skills         *skill.Catalog
+	activeSkills   map[string]*skill.Definition
+	skillEpoch     uint64
 	approvalsMu    sync.Mutex
 	approvals      map[string]*approvalEnquiry
 	approvalSeq    atomic.Int64
@@ -264,6 +269,7 @@ func (a *Agent) NewSession() {
 	a.mcpMu.Unlock()
 	a.mu.Lock()
 	a.pendingNotices = nil
+	a.clearSkillsLocked()
 	a.mu.Unlock()
 	a.git.resetBaseline()
 	if a.cmp != nil {
@@ -394,7 +400,11 @@ func (a *Agent) Run(ctx context.Context, history []llm.Message, opts RunOpts) <-
 	a.git.setEnabled(opts.GitWatch)
 	ch := make(chan Event, 64)
 	r := &runner{a: a, ch: ch, mode: opts.Mode, budget: opts.MaxModelCalls,
-		planTurns: opts.PlanTurns, cacheKey: opts.CacheKey, sys: a.systemPrompt(), rawOffset: opts.RawOffset, prefixLen: opts.SyntheticPrefix}
+		planTurns: opts.PlanTurns, cacheKey: opts.CacheKey, sys: a.systemPrompt(), rawOffset: opts.RawOffset, prefixLen: opts.SyntheticPrefix,
+		initialSkill: opts.Skill}
+	a.mu.Lock()
+	r.skillEpoch = a.skillEpoch
+	a.mu.Unlock()
 	go func() {
 		defer close(ch)
 		r.loop(ctx, append([]llm.Message(nil), history...))
@@ -411,6 +421,10 @@ type runner struct {
 	planTurns int    // plan 档内用户轮次(1 起)
 	cacheKey  string // 会话 id,随每个请求发送
 	sys       string // 稳定系统提示词(与档位无关)
+
+	initialSkill string
+	skillEpoch   uint64
+	skillScopes  []skillScope // Mutated only between batches or by the isolated loader.
 
 	total                llm.Usage
 	rawOffset, prefixLen int
@@ -437,6 +451,16 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 	base := len(hist) - 1 // 本轮首条(用户输入)在历史中的下标
 	if base >= 0 {
 		r.send(Event{Kind: EventUser, Message: &hist[base], Text: hist[base].Text()})
+	}
+	if r.initialSkill != "" && ctx.Err() == nil {
+		if err := r.activateSkill(ctx, r.initialSkill); err != nil {
+			if reason, canceled := endReasonForContext(ctx, err); canceled {
+				r.finish(reason, nil, hist, base)
+			} else {
+				r.finish(EndRequestError, err, hist, base)
+			}
+			return
+		}
 	}
 	// 轮首注入:补充消息(Plan 节奏/git 变更)紧随用户输入,持久入历史。
 	hist = r.injectTurnNotices(ctx, hist)
@@ -475,11 +499,7 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 				}
 			}
 		}
-		req := llm.Request{History: view, System: r.sys, CacheKey: r.cacheKey}
-		if !final {
-			req.Tools = r.a.tools.Specs()
-		}
-		req.Prefix = r.a.contextPrefix() // 每个(重)请求前现取:/trust 或关闭记忆后下一请求即生效
+		req := r.modelRequest(view, final)
 
 		r.requests++
 		done, streamErr, err := r.streamOnce(ctx, req)
@@ -494,8 +514,7 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 				if res := r.a.cmp.co.Compact(ctx, hist, compact.TriggerOverflow, r.prefixLen); res.OK {
 					hist = r.applyCompact(hist, &base, res)
 					hist = r.requestHook(ctx, hist, "retry") // hook:pre_model_request(retry)
-					req.History = r.a.cmp.co.ApplyL1At(hist, r.rawOffset)
-					req.Prefix = r.a.contextPrefix()
+					req = r.modelRequest(r.a.cmp.co.ApplyL1At(hist, r.rawOffset), final)
 					r.requests++
 					done, streamErr, err = r.streamOnce(ctx, req)
 				}
@@ -654,11 +673,10 @@ func (r *runner) runBatches(ctx context.Context, uses []llm.ToolUse) ([]llm.Bloc
 func (r *runner) batches(uses []llm.ToolUse) [][]int {
 	var out [][]int
 	for i := 0; i < len(uses); {
-		if t, ok := r.a.tools.Get(uses[i].Name); ok && t.CanParallel {
+		if r.canParallel(uses[i].Name) {
 			j := i
 			for j < len(uses) {
-				t, ok := r.a.tools.Get(uses[j].Name)
-				if !ok || !t.CanParallel {
+				if !r.canParallel(uses[j].Name) {
 					break
 				}
 				j++
@@ -734,11 +752,14 @@ func summarizeToolArgs(name string, input json.RawMessage) (summary, script stri
 // executeWithPerm 权限判定与执行:deny→错误回灌;ask→挂起等审批;
 // allow→执行(含 plan 档受限 bash)。返回结果与决策证据。
 func (r *runner) executeWithPerm(ctx context.Context, u llm.ToolUse) (tool.Result, string, string, bool) {
+	if err := r.checkSkillTool(u.Name, ""); err != nil {
+		return skillError(err), "skill.scope", err.Error(), false
+	}
 	// 复合工具(codemode)内部的嵌套调用经 ctx 拿到调用器:与直接调用走同一条判定与审批路径。
 	ctx = tool.WithNestedCaller(ctx, nestedCaller{r: r, log: r.callLog(u.ID), parent: u.Name})
 	var dec perm.Decision
 	if r.a.perm != nil {
-		dec = r.a.perm.Evaluate(r.mode, u.Name, u.Input)
+		dec = r.toolDecision(u)
 		if dec.Kind == perm.KindDeny { // 硬拒绝:不触发 hook
 			return tool.Result{Output: tool.Output{Content: dec.Reason}, IsError: true}, dec.RuleID, dec.Reason, false
 		}
@@ -749,7 +770,7 @@ func (r *runner) executeWithPerm(ctx context.Context, u llm.ToolUse) (tool.Resul
 		return res, rule, reason, true
 	}
 	if r.a.perm == nil { // 引擎缺失(测试装配):直接执行
-		res := r.a.tools.Execute(ctx, u.Name, u.Input)
+		res := r.runApproved(ctx, u, false)
 		return res, "", "", true
 	}
 	switch dec.Kind {
@@ -799,15 +820,32 @@ func (r *runner) executeAfterApproval(ctx context.Context, u llm.ToolUse, dec pe
 
 // runApproved 执行已批准的调用(plan 档受限 bash 走专用入口)。
 func (r *runner) runApproved(ctx context.Context, u llm.ToolUse, planBash bool) tool.Result {
+	if err := r.checkSkillTool(u.Name, ""); err != nil {
+		return skillError(err)
+	}
+	if res, handled := r.runSkillTool(ctx, u); handled {
+		return res
+	}
 	if planBash {
 		return r.a.tools.ExecutePlanBash(ctx, u.Input)
 	}
-	return r.a.tools.Execute(ctx, u.Name, u.Input)
+	if t, ok := r.a.tools.Get(u.Name); ok {
+		return r.a.tools.ExecuteTool(ctx, t, u.Input)
+	}
+	return r.unknownDirectTool(u.Name)
 }
 
 // askUser 挂起等待审批应答:发 ApprovalAsk,select 应答/取消;
 // 取消按「用户取消」拒绝。级联拒绝由 Agent.ReplyApproval 统一处理。
 func (r *runner) askUser(ctx context.Context, name string, input json.RawMessage, dec perm.Decision) (string, approvalReply) {
+	summary, _ := perm.SubjectOf(name, input)
+	if summary == "" {
+		summary = summarizeArgs(input)
+	}
+	return r.askWithSummary(ctx, name, summary, dec)
+}
+
+func (r *runner) askWithSummary(ctx context.Context, name, summary string, dec perm.Decision) (string, approvalReply) {
 	id := fmt.Sprintf("ap%04d", r.a.approvalSeq.Add(1))
 	options := dec.Options
 	if dec.Always == nil {
@@ -816,10 +854,6 @@ func (r *runner) askUser(ctx context.Context, name string, input json.RawMessage
 	ch := r.a.registerApproval(id, options)
 	defer r.a.unregisterApproval(id)
 
-	summary, _ := perm.SubjectOf(name, input)
-	if summary == "" {
-		summary = summarizeArgs(input)
-	}
 	r.send(Event{
 		Kind: EventApprovalAsk, ApprovalID: id, ToolName: name,
 		ApprovalSummary: summary, ApprovalOptions: options,

@@ -20,6 +20,9 @@ func (a *Agent) SetHooks(h *hook.Engine) { a.hooks = h }
 // SetRuntime 记录运行时信息(会话 cwd、模型名),供 hook 上下文的公共字段使用。
 func (a *Agent) SetRuntime(cwd, model string) {
 	a.mu.Lock()
+	if a.cwd != cwd {
+		a.clearSkillsLocked()
+	}
 	a.cwd, a.model = cwd, model
 	a.mu.Unlock()
 }
@@ -34,6 +37,9 @@ func (a *Agent) runtimeInfo() (cwd, model string) {
 // hookContext 公共字段的底稿;事件专有字段由各触发点补上。
 func (r *runner) hookContext() hook.Context {
 	cwd, model := r.a.runtimeInfo()
+	if m := r.skillModel(); m != "" {
+		model = m
+	}
 	return hook.Context{
 		"session_id": r.cacheKey, "cwd": cwd, "mode": string(r.mode), "model": model,
 		"provider": r.a.provider.Name(), "project_trusted": r.a.perm != nil && r.a.perm.Trusted(),

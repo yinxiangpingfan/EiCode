@@ -13,15 +13,16 @@ status: draft
 ## 模块图
 
 ```
-cmd/eicode ──> internal/config, internal/logx, internal/llm/<adapters>, internal/tool, internal/perm, internal/hook, internal/compact, internal/agent, internal/mcp, internal/codemode, internal/store, internal/tui, internal/instructions, internal/memory, internal/worktree
+cmd/eicode ──> internal/config, internal/logx, internal/llm/<adapters>, internal/tool, internal/perm, internal/hook, internal/compact, internal/agent, internal/mcp, internal/codemode, internal/store, internal/tui, internal/instructions, internal/memory, internal/worktree, internal/skill
 internal/command ──> 标准库(仅经 Env 控制接口触达外部能力)
-internal/tui ──> internal/command(斜杠命令解析与分发)、internal/agent(事件与会话入口)、internal/compact(仅 token 估算)、internal/perm(档位/信任/规则来源快照)、internal/store、internal/llm(仅类型)
-internal/agent ──> internal/llm、internal/tool、internal/perm、internal/hook、internal/compact、internal/logx、internal/prompts
+internal/tui ──> internal/command(斜杠命令解析与分发)、internal/agent(事件与会话入口)、internal/compact(仅 token 估算)、internal/perm(档位/信任/规则来源快照)、internal/store、internal/llm(仅类型)、internal/skill(发现与详情)
+internal/agent ──> internal/llm、internal/tool、internal/perm、internal/hook、internal/compact、internal/logx、internal/prompts、internal/skill(加载快照)
+internal/skill ──> 标准库、YAML 与 JSON Schema 校验库
 internal/store ──> internal/llm、internal/logx、internal/compact(仅决策记录类型)
 internal/compact ──> internal/llm、internal/prompts、internal/logx
 internal/perm ──> internal/tool(仅受限校验导出)、internal/prompts
 internal/hook ──> internal/perm(仅导出的 glob 匹配)、internal/prompts、internal/logx
-internal/tool ──> internal/llm(仅 ToolDef 类型)、internal/prompts
+internal/tool ──> internal/llm(仅类型)、internal/prompts、goja（目录型 Skill 脚本）
 internal/instructions ──> 标准库(工作树根与信任由 cmd 传入)
 internal/memory ──> internal/llm(Provider/Request)、internal/tool(Tool 类型,按需读取工具)、internal/prompts、internal/logx
 internal/mcp ──> go-sdk/mcp、internal/config(类型)、internal/tool(Tool 类型与参数预检)、internal/logx
@@ -30,11 +31,13 @@ internal/worktree ──> 标准库、gopkg.in/yaml.v3、internal/filelock、int
 internal/llm/<adapters> ──> internal/llm(接口与 SSE 解析)、internal/config(类型)、internal/logx
 ```
 
-斜杠命令的方向铁律:`internal/command` 只依赖标准库,所有 `/` 输入的解析、分发与发现(帮助/Tab/状态栏提示)都在这里且只有这一份注册表;命令的定义与校验由 `internal/command` 持有，由 TUI 通过 `Actions` 连接既有控制器。
+斜杠命令的方向铁律:`internal/command` 只依赖标准库,所有 `/` 输入的解析、分发与发现(帮助/Tab/状态栏提示)都在这里且只有这一份注册表;静态命令定义与校验由 `internal/command` 持有。TUI 通过 `Actions` 连接既有控制器，并将 Skill 目录注册进同一注册表。
 
 MCP 与 codemode 的方向铁律:agent/tui/perm/store 不 import mcp/codemode。cmd 是唯一同时认识它们的地方——工具目录、server 摘要、嵌套调用执行入口、权限元信息都由 cmd 用适配器注入;TUI 只认 `MCPController` 接口,agent 只认 `MCPSource`/`ToolExecutor`,codemode 只认 `Catalog` 与 ctx 里的 `tool.NestedCaller`。
 
 指令与记忆的方向铁律:agent/tui 不 import instructions/memory——TUI 只认 `ContextController`/`SessionController`/`TurnObserver`,agent 只认 `ContextSource`(每请求前现取 `[]llm.Message`),全部由 cmd 的 `contextSource` 适配;记忆的 `memory` 工具经 `Registry.Register` 挂进工具表,tool 包不认识 memory。
+
+Skill 的边界：cmd 把当前工作树与信任状态映射到 `eicode-skill` 的目录；Agent 装配当前会话的激活状态、单轮白名单与审批。Skill 内容通过请求前缀投递，不改写历史，也不进入稳定系统提示词。脚本运行时通过 Agent 的嵌套入口调用工具，不直接接触宿主环境。
 
 Hook 的方向铁律:hook 不 import agent/tui/mcp/codemode。agent 直接持有引擎(与 perm 相同)并触发循环内的事件;cmd 构造引擎、触发进程起止事件、经 TUI 的 `SetSessionHook` 回调接收会话开始,并以 `HookController`(运行记录推送与 `/hooks` 快照)把状态交给 TUI;TUI 不 import hook。
 

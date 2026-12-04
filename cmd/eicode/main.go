@@ -25,6 +25,7 @@ import (
 	"eicode/internal/mcp"
 	"eicode/internal/memory"
 	"eicode/internal/perm"
+	"eicode/internal/skill"
 	"eicode/internal/store"
 	"eicode/internal/tool"
 	"eicode/internal/tui"
@@ -197,6 +198,27 @@ func main() {
 		die(err)
 	}
 
+	if err := tools.Register(tool.SkillCommitTool(tools)); err != nil {
+		die(err)
+	}
+	skills := skill.New(filepath.Join(root, "skills"), func(name string) bool {
+		_, ok := tools.Get(name)
+		return ok
+	}, func(err error) {
+		logx.Dev().Info("Skill 未加载", "err", err.Error())
+	})
+	reloadSkills := func() error {
+		var projectDir string
+		if projectTrusted(engine) {
+			projectDir = filepath.Join(store.ProjectKey(tools.Cwd()), ".eicode", "skills")
+		}
+		return skills.Scan(projectDir)
+	}
+	if err := reloadSkills(); err != nil {
+		die(err)
+	}
+	ag.SetSkills(skills)
+
 	// 启动非阻塞后台惰性清理（仅清理满足超时/无锁/干净/无新提交四条件的过期 Worktree）。
 	if wtMgr != nil {
 		go func() {
@@ -219,6 +241,13 @@ func main() {
 	app.SetMCP(mcpAdapter{m: mcpMgr, project: projectMCPPath(projectKey), engine: engine})
 	// 未信任但工作树根有 AGENTS.md:启动时提示一次;项目级 MCP 声明的路径也按工作树根。
 	app.SetContext(ctxSrc)
+	app.SetSkills(skills, reloadSkills)
+	wtCoord.onWorkspace = func() {
+		if err := reloadSkills(); err != nil {
+			logx.Dev().Info("切换 Worktree 后重扫 Skill 失败", "err", err.Error())
+			app.AddNotice("Skill 重扫失败: " + err.Error())
+		}
+	}
 	if wtMgr != nil {
 		app.SetWorktree(wtCoord)
 		wtCoord.SetPromptExit(app.PromptWorktreeExit)

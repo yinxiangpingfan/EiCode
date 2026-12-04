@@ -1,7 +1,6 @@
 package skill
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -34,7 +33,7 @@ type frontmatter struct {
 	Description  text        `yaml:"description"`
 	Mode         text        `yaml:"mode"`
 	Model        text        `yaml:"model"`
-	AllowedTools []text      `yaml:"allowed-tools"`
+	AllowedTools yaml.Node   `yaml:"allowed-tools"`
 	Tools        []*toolSpec `yaml:"tools"`
 }
 
@@ -78,11 +77,15 @@ func parseDefinition(info Info, data []byte, pkg *os.Root) (*Definition, error) 
 	}
 	info.Name, info.Description = string(fm.Name), string(fm.Description)
 	d := &Definition{Info: info, Body: body, Model: string(fm.Model)}
-	if fm.AllowedTools != nil {
-		d.AllowedTools = make([]string, 0, len(fm.AllowedTools))
-		for _, name := range fm.AllowedTools {
-			if name == "" {
-				return nil, errors.New("allowed-tools contains an empty name")
+	if fm.AllowedTools.Kind != 0 {
+		if fm.AllowedTools.Kind != yaml.SequenceNode {
+			return nil, errors.New("allowed-tools must be a list of tool names")
+		}
+		d.AllowedTools = make([]string, 0, len(fm.AllowedTools.Content))
+		for _, node := range fm.AllowedTools.Content {
+			var name text
+			if err := name.UnmarshalYAML(node); err != nil || name == "" {
+				return nil, fmt.Errorf("line %d: allowed-tools entries must be non-empty strings", node.Line)
 			}
 			d.AllowedTools = append(d.AllowedTools, string(name))
 		}
@@ -140,8 +143,4 @@ func splitFrontmatter(data string) (header, body string, err error) {
 
 func frontmatterDelimiter(line string) bool {
 	return strings.TrimRight(line, " \t\r") == "---"
-}
-
-func validScript(data []byte) bool {
-	return utf8.Valid(data) && len(bytes.TrimSpace(data)) != 0 && bytes.IndexByte(data, 0) == -1
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/jsonschema-go/jsonschema"
 )
@@ -84,7 +85,7 @@ func readTool(pkg *os.Root, name string, spec toolSpec) (Tool, error) {
 	if err != nil {
 		return Tool{}, fmt.Errorf("script: %w", err)
 	}
-	if !validScript(script) {
+	if !utf8.Valid(script) || len(bytes.TrimSpace(script)) == 0 || bytes.IndexByte(script, 0) >= 0 {
 		return Tool{}, errors.New("script must be non-empty UTF-8 text without NUL bytes")
 	}
 	description := string(spec.Description)

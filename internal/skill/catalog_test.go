@@ -181,6 +181,8 @@ func TestLoadRereadsAndRejectsDrift(t *testing.T) {
 	for _, tc := range []struct{ data, want string }{
 		{doc("renamed", "different name", "", ""), "changed name"},
 		{doc("review", "tool error", "allowed-tools: [vanished]\n", ""), "unknown tools"},
+		{doc("review", "null list", "allowed-tools: null\n", ""), "must be a list"},
+		{doc("review", "null entry", "allowed-tools: [null]\n", ""), "non-empty strings"},
 		{doc("review", "fork", "mode: fork\n", ""), "fork skills"},
 		{"broken", "missing YAML frontmatter"},
 	} {

@@ -4,7 +4,7 @@ parent: eicode-arch
 type: module-design
 title: Agent 循环
 status: active
-depends-on: [eicode-prompts]
+depends-on: [eicode-prompts, eicode-skill]
 ---
 
 # Agent 循环(internal/agent)
@@ -34,6 +34,12 @@ ReAct 循环与工具执行调度;对 TUI 只暴露事件 channel,不暴露 Prov
   - 触顶收尾:预算内末次请求且曾用工具时,历史末尾注入收尾补充消息且不带工具(不再拼入 System;从未用工具或预算为 1 的首次请求不附)。
   - Git 以模型历史中最后出现的 Git 状态补充或环境快照为比较基线，包括追加在旧轮次之后的快照；恢复会话不重排历史。探测失败不补发也不更新基线。状态未知、补充无法解析或基线可能已被压缩替换时，下次有效探测补报当前状态；已有可用基线且状态相同则不重复。没有环境历史的独立调用沿用内存基线。`Origin=env` 消息由 `eicode-envsnap` 采集，Agent 不改写。
 - cmd 的 `ContextSource` 在普通请求与超限重试前提供 `Request.Prefix`，适配器将其放在 `<env>` 之后。内容为 `eicode-instructions`、`eicode-memory` 管理的会话快照，独立于 `Turn`、L1、L2 和持久化。打开或切换会话时刷新快照，信任与记忆开关控制后续请求可见的内容。
+
+## Skill 执行范围
+
+- Agent 从注入的 `skill.Catalog` 构建发现列表；激活时重新读取，成功后固定正文与私有工具快照。每个主模型请求及其紧急重试以 `Request.Prefix` 携带发现与激活内容；正文不写入工具结果、历史或压缩摘要输入。停用、清空、会话切换与 cwd 变更清除对应的激活状态。
+- `RunOpts.Skill` 在首次请求前建立根范围；直接模型工具 `load_skill` 独占批次，可建立根或嵌套范围。`finish` 只弹出最内层嵌套范围，不停用固定的指令；根到轮次终止才结束。顶部范围选择 `Request.Model`；未声明模型时使用 Provider 的默认模型。省略白名单则继承，显式列表决定本范围可用的名字；嵌套显式扩权逐次确认列出的新增名字，不写入权限配置。
+- 声明与执行共同应用范围验证，包括嵌套的 MCP 调用；普通轮维持原有工具集合与权限规则，另提供已激活的私有工具与加载工具。仅当前内置 `commit` 范围可直接使用 `skill_commit`，具体提交经工具内一次性确认。包脚本首次执行前确认路径、源码与 schema 的进程内摘要，运行已批准的快照；脚本中的本地与远程调用仍经过范围、权限及 hook，不能嵌套调用脚本、加载器、提交或通道工具。
 
 ## Hook 接入
 

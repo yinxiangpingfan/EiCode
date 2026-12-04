@@ -14,7 +14,7 @@ depends-on: [eicode-prompts]
 ## 边界
 
 - 拥有:Tool 接口、Registry、六个内置工具、受限 Bash 白名单与受控执行、.gitignore 轻量匹配器、结果截断、远端工具的参数预检与签名渲染、嵌套调用契约。
-- 依赖:llm(仅 `ToolDef` 类型，Specs 转换)、`eicode-prompts`(内置工具文案)。不依赖 agent/tui/store。
+- 依赖:llm(类型)、`eicode-prompts`(内置工具文案)、Goja(目录型 Skill 的脚本运行时)。不依赖 agent/tui/store。
 - 不做:循环编排(在 agent)、权限判定与审批(在 perm 引擎,判定已前移至 agent 派发前)、操作系统级沙箱(受限 Bash 是命令白名单,不是沙箱)、.gitignore 全量语法(子集,见下)。
 
 ## 契约
@@ -34,6 +34,8 @@ depends-on: [eicode-prompts]
 - **远端工具的参数预检**:MCP 工具没有 Go 结构体可解码,`CheckArgs` 按服务端 `inputSchema` 做顶层结构检查(对象、required 齐全、已声明属性的基本类型、enum、`additionalProperties: false` 下的多余字段);错误列出全部问题并附 `RenderSignature` 渲染的 TypeScript 签名与工具说明,模型一次即可自纠。仍不引入 JSON Schema 校验库;预检通过后以服务端的判定为准。直连远端工具与 codemode 脚本内调用共用。
 - **嵌套调用**:复合工具(如 `eicode-codemode`)在 Execute 期间经 ctx 里的 `tool.NestedCaller` 调用不在 Registry 里的工具,拿回 `NestedResult`(结果 + 权限证据 + 是否被拒)。调用器由 `eicode-agent` 实现,与模型直接调用走同一条判定与审批路径。
 - **图片**:`Output.Images`(`llm.Image`:类型、解码后字节、临时副本路径)随 `Result` 透传,不参与文本的截断/落盘;文本里对每张图有一行带路径的占位说明。
+- **Skill 脚本**：每次执行使用独立 Goja 实例，没有宿主模块加载器、文件、进程或网络 API。脚本通过 `callTool(name, args)` 请求嵌套工具，实参须为有界 JSON 对象。执行可取消，并设有时限、调用深度与调用次数限制。能够执行哪些实际操作由 `eicode-agent` 的白名单与审批判定。
+- **内置提交工具**：只由内置 `/commit` 的当前执行范围暴露。它会显示拟提交的消息和准确的路径；得到本次确认后才暂存必要的新文件并提交选定路径，不推送。审批期间选定文件或分支变化时要求重新确认，不把无关已暂存文件加入当前提交。
 - **运行期注册**:`exposure: direct` 的远端工具由 cmd 在目录就绪/变化时注册、消失时 `Unregister`;重名报错,追加在注册顺序末尾。
 
 ## 不变式

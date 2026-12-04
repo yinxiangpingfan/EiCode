@@ -187,7 +187,8 @@ type worktreeCoord struct {
 	session  *store.Session
 	epoch    uint64
 
-	promptExit func(ctx context.Context, name, branch, head, path string, st tui.WorktreeStatus) tui.WorktreeExitAction
+	promptExit  func(ctx context.Context, name, branch, head, path string, st tui.WorktreeStatus) tui.WorktreeExitAction
+	onWorkspace func()
 }
 
 func newWorktreeCoord(
@@ -852,6 +853,9 @@ func (w *worktreeCoord) applyWorkspace(targetRoot string) {
 	if w.ag != nil {
 		w.ag.SetRuntime(targetRoot, w.model)
 		w.ag.ResetGitWatch()
+	}
+	if w.onWorkspace != nil {
+		w.onWorkspace()
 	}
 }
 

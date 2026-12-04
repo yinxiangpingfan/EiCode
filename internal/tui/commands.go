@@ -97,6 +97,12 @@ func (c *ChatApp) trustProject() {
 		return
 	}
 	c.pendingTrust = false
+	if c.reloadSkills != nil {
+		if err := c.reloadSkills(); err != nil {
+			c.notice("Skill 重扫失败: " + err.Error())
+		}
+		c.refreshSkillCommands(false)
+	}
 	c.trustProjectMCP()
 	if c.trustHook != nil {
 		c.trustHook(true)

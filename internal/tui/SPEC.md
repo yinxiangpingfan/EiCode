@@ -4,6 +4,7 @@ parent: eicode-arch
 type: module-design
 title: 聊天 TUI
 status: draft
+depends-on: [eicode-skill]
 ---
 
 # 聊天 TUI(internal/tui)
@@ -33,6 +34,8 @@ go-tui(GSX) 实现的全屏聊天界面，使用中文文案。
 - **`/resume`**:无参列出历史会话(序号、短 ID、标题、消息数、最后活跃时间、语义摘要),当前会话标 `*`;带序号或 ID(前缀)时切换时关闭旧句柄、刷新会话上下文快照、重建压缩状态和 L1 决策、按会话末条 Worktree 状态同步恢复或回退主仓库并重载历史,并提示容错恢复原因与时间跨度(距上次活跃超 24 小时只提示一次)。切换不发送模型请求。打开或列出会话不触发摘要请求。
 - **后台摘要节奏**：当前会话从本次打开后开始累计正常结束且已保存的轮次。第 2 轮首次、此后每 10 轮最多触发一次。进程内同一归档的在途请求去重，跨进程结果按归档轮次排序（见 `eicode-store`）。`session_summary.enabled` 独立于自动记忆开关。
 - Origin 非空的消息(环境快照、system-reminder 补充)不渲染为对话气泡;发送时传 RunOpts{PlanTurns, CacheKey=会话 id, GitWatch}。状态行用量口径:输入总量已含缓存命中,另列缓存读/写(`↑N(缓存读 X/写 Y)`),不重复累加。
+
+**Skill 命令**：帮助、Tab 补全和分发使用同一份注册表。`/trust` 或 `/skill reload` 更新目录；工作树切换后，下一次命令查询使用新目录。执行请求将 Skill 名称交给 Agent，不把 SOP 拼进用户输入。`/skill off <name>` 只停用该 Skill，保留历史。脚本授权、白名单临时扩权、提交确认复用只支持本次允许的审批卡。
 
 ## 渲染与不变式
 

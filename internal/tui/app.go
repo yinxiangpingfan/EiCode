@@ -18,6 +18,7 @@ import (
 	"eicode/internal/llm"
 	"eicode/internal/logx"
 	"eicode/internal/perm"
+	"eicode/internal/skill"
 	"eicode/internal/store"
 )
 
@@ -111,28 +112,33 @@ type ChatApp struct {
 	compactOffset   int
 	turnCompactions []store.Compact // live checkpoints, saved after the raw turn
 
-	ctx           ContextController // 可为 nil:未装配(AGENTS.md 指令与记忆索引的来源)
-	cmds          *command.Registry
-	completing    *completion                                                 // 打开中的 Tab 候选(nil = 无)
-	pendingTrust  bool                                                        // 启动时发现项目级 AGENTS.md 但未信任:等待本次运行的 信任/跳过
-	trustSkipped  bool                                                        // 本次运行已跳过(不再重弹)
-	pendingMemory bool                                                        // /memory 报告后等待单键操作(on/off/clear/取消)
-	confirmClear  string                                                      // 清空的二次确认作用域(空 = 未在确认)
-	turnObserver  func(sessionID string, turnSeq int, user, assistant string) // 自动记忆观察者
-	turnSeq       int                                                         // 轮次序号在进程内递增，切换会话不会重用
-	trustHook     func(trusted bool)                                          // /trust 后的通知
-	hooks         HookController                                              // 可为 nil:未装配
-	sessionHook   func(sessionID, source string)                              // 会话开始(new/resume)通知 cmd 触发 hook
-	sessions      SessionController                                           // 可为 nil:未装配
-	summaryHook   func(archive string, turns int, firstUser, recent string)   // 后台摘要触发器(可为 nil)
-	timeGapNoted  bool                                                        // 本次打开已提示过时间跨度
-	summaryTurns  int                                                         // 本会话已完成轮次数(摘要节奏用)
-	firstUser     string                                                      // 首条用户文本(摘要用)
-	wt            WorktreeController                                          // 可为 nil:非 Git 或未装配
-	pendingWT     *worktreeConfirm                                            // Worktree 退出/删除单键保护确认卡
-	wtPrompts     chan WorktreePromptRequest                                  // 后台工具(exit_worktree)向 TUI 主循环请求的退出确认通道
-	wtRunMu       sync.Mutex
-	wtRunDone     chan struct{}
+	skills        *skill.Catalog
+	reloadSkills  func() error
+	skillCommands []skill.Info
+	skillAliases  map[string]string
+
+	ctx                 ContextController // 可为 nil:未装配(AGENTS.md 指令与记忆索引的来源)
+	cmds                *command.Registry
+	completing          *completion                                                 // 打开中的 Tab 候选(nil = 无)
+	pendingTrust        bool                                                        // 启动时发现项目级 AGENTS.md 但未信任:等待本次运行的 信任/跳过
+	trustSkipped        bool                                                        // 本次运行已跳过(不再重弹)
+	pendingMemory       bool                                                        // /memory 报告后等待单键操作(on/off/clear/取消)
+	confirmClear        string                                                      // 清空的二次确认作用域(空 = 未在确认)
+	turnObserver        func(sessionID string, turnSeq int, user, assistant string) // 自动记忆观察者
+	turnSeq             int                                                         // 轮次序号在进程内递增，切换会话不会重用
+	trustHook           func(trusted bool)                                          // /trust 后的通知
+	hooks               HookController                                              // 可为 nil:未装配
+	sessionHook         func(sessionID, source string)                              // 会话开始(new/resume)通知 cmd 触发 hook
+	sessions            SessionController                                           // 可为 nil:未装配
+	summaryHook         func(archive string, turns int, firstUser, recent string)   // 后台摘要触发器(可为 nil)
+	timeGapNoted        bool                                                        // 本次打开已提示过时间跨度
+	summaryTurns        int                                                         // 本会话已完成轮次数(摘要节奏用)
+	firstUser           string                                                      // 首条用户文本(摘要用)
+	wt                  WorktreeController                                          // 可为 nil:非 Git 或未装配
+	pendingWT           *worktreeConfirm                                            // Worktree 退出/删除单键保护确认卡
+	wtPrompts           chan WorktreePromptRequest                                  // 后台工具(exit_worktree)向 TUI 主循环请求的退出确认通道
+	wtRunMu             sync.Mutex
+	wtRunDone           chan struct{}
 	wtTurnID            uint64        // 当前模型回合递增代次，用于拒绝跨轮晚到确认请求
 	wtTurnDone          chan struct{} // 当前模型回合结束时关闭，立即唤醒仍阻塞中的 PromptWorktreeExit
 	wtOnBeforeEnqueue   func()        // 仅测试使用：PromptWorktreeExit 进入入队 select 前的同步点
@@ -451,7 +457,9 @@ func (c *ChatApp) handleSubmit(text string) {
 }
 
 // sendUser 把一段文本作为本轮用户消息发送(手输、// 转义、未知命令与提示词展开共用)。
-func (c *ChatApp) sendUser(text string) {
+func (c *ChatApp) sendUser(text string) { c.sendUserWithSkill(text, "") }
+
+func (c *ChatApp) sendUserWithSkill(text, name string) {
 	if c.busy() || strings.TrimSpace(text) == "" {
 		return
 	}
@@ -469,7 +477,7 @@ func (c *ChatApp) sendUser(text string) {
 		c.firstUser = text
 	}
 	c.startTurn(ctx, user, agent.RunOpts{
-		Mode: c.mode, MaxModelCalls: c.maxCalls, CacheKey: c.session.ID, GitWatch: true,
+		Mode: c.mode, MaxModelCalls: c.maxCalls, CacheKey: c.session.ID, GitWatch: true, Skill: name,
 	})
 }
 
@@ -546,6 +554,7 @@ func (c *ChatApp) onTurnPrepared(prep preparedTurn) {
 // command is shared by submitted drafts and the trust shortcuts.
 func (c *ChatApp) command(text string) {
 	if !c.busy() {
+		c.refreshSkillCommands(false)
 		command.Dispatch(c.cmds, cmdEnv{c}, text)
 	}
 }

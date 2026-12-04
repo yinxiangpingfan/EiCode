@@ -78,38 +78,52 @@ func (n nestedCaller) CallNested(ctx context.Context, name string, args json.Raw
 // executeNested 与直接调用同一条判定链:deny 回灌、ask 挂起等审批、allow 执行;
 // 最后交给注入的执行入口(cmd 用 MCP 客户端实现)。
 func (r *runner) executeNested(ctx context.Context, name string, args json.RawMessage, parent string) (tool.Result, string, string, bool, bool) {
-	res := tool.Result{}
-	var ruleID string
+	if err := r.checkSkillTool(name, parent); err != nil {
+		return skillError(err), "skill.scope", err.Error(), true, false
+	}
+	var dec perm.Decision
 	if r.a.perm != nil {
-		dec := r.a.perm.Evaluate(r.mode, name, args)
-		ruleID = dec.RuleID
-		switch dec.Kind {
-		case perm.KindDeny: // 硬拒绝:不触发 hook
+		dec = r.a.perm.Evaluate(r.mode, name, args)
+		if dec.Kind == perm.KindDeny { // 硬拒绝:不触发 hook
 			return tool.Result{Output: tool.Output{Content: dec.Reason}, IsError: true}, dec.RuleID, dec.Reason, true, false
 		}
 	}
+	ruleID := dec.RuleID
 	// hook:pre_tool_use 与直接调用同路径(nested=true,parent_tool=外层工具)
 	if out, _ := r.preToolHook(ctx, name, args, true, parent, ruleID); out.Deny {
 		dres, rule, reason := hookDenyResult(out)
 		return dres, rule, reason, true, true
 	}
-	if r.a.perm != nil {
-		dec := r.a.perm.Evaluate(r.mode, name, args)
-		switch dec.Kind {
-		case perm.KindAsk:
-			id, rep := r.askUser(ctx, name, args, dec)
-			switch {
-			case rep.canceled || ctx.Err() != nil:
-				r.resolveApproval(id, name, "cancel")
-				return tool.Result{Output: tool.Output{Content: prompts.PermCanceledT}, IsError: true}, "rejection.cancel", prompts.PermCanceledT, true, true
-			case !rep.allow:
-				r.resolveApproval(id, name, "reject")
-				reason := prompts.PermRejected(rep.feedback)
-				return tool.Result{Output: tool.Output{Content: reason}, IsError: true}, "rejection.user", reason, true, true
-			default:
-				r.resolveApproval(id, name, "once")
-				ruleID = "approval.once"
+	if r.a.perm != nil && dec.Kind == perm.KindAsk {
+		dec.Options, dec.Always = perm.OptionsOnceOnly, nil
+		id, rep := r.askUser(ctx, name, args, dec)
+		switch {
+		case rep.canceled || ctx.Err() != nil:
+			r.resolveApproval(id, name, "cancel")
+			return tool.Result{Output: tool.Output{Content: prompts.PermCanceledT}, IsError: true}, "rejection.cancel", prompts.PermCanceledT, true, true
+		case !rep.allow:
+			r.resolveApproval(id, name, "reject")
+			reason := prompts.PermRejected(rep.feedback)
+			return tool.Result{Output: tool.Output{Content: reason}, IsError: true}, "rejection.user", reason, true, true
+		default:
+			r.resolveApproval(id, name, "once")
+			ruleID = "approval.once"
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return skillError(err), "rejection.cancel", err.Error(), true, true
+	}
+	if err := r.checkSkillTool(name, parent); err != nil {
+		return skillError(err), "skill.scope", err.Error(), true, true
+	}
+	// Codemode keeps its established executor. Approved packaged scripts may
+	// additionally call local tools, including the restricted Plan bash entry.
+	if isPackToolName(parent) {
+		if t, ok := r.a.tools.Get(name); ok {
+			if dec.PlanBash {
+				return r.a.tools.ExecutePlanBash(ctx, args), ruleID, "", false, true
 			}
+			return r.a.tools.ExecuteTool(ctx, t, args), ruleID, "", false, true
 		}
 	}
 	if r.a.exec == nil {
