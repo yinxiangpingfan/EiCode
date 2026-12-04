@@ -181,8 +181,17 @@ func objectSchema(properties map[string]parameterSpec, required ...string) json.
 func (r *Registry) Execute(ctx context.Context, name string, args json.RawMessage) Result {
 	t, ok := r.Get(name)
 	if !ok {
-		return errorResult(fmt.Sprintf(prompts.ToolUnknown, name, strings.Join(r.order, ", ")))
+		r.mu.RLock()
+		names := strings.Join(r.order, ", ")
+		r.mu.RUnlock()
+		return errorResult(fmt.Sprintf(prompts.ToolUnknown, name, names))
 	}
+	return r.ExecuteTool(ctx, t, args)
+}
+
+// ExecuteTool runs an already authorized tool definition, including definitions scoped to one session.
+func (r *Registry) ExecuteTool(ctx context.Context, t Tool, args json.RawMessage) Result {
+	name := t.Name
 	if !isJSONObject(args) {
 		return errorResult(fmt.Sprintf(prompts.ToolRequireObject, name, truncateTail(string(args), 200)))
 	}
