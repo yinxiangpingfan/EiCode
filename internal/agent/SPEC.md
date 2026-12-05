@@ -4,7 +4,7 @@ parent: eicode-arch
 type: module-design
 title: Agent 循环
 status: active
-depends-on: [eicode-prompts, eicode-skill]
+depends-on: [eicode-prompts, eicode-skill, eicode-subagent, eicode-worktree]
 ---
 
 # Agent 循环(internal/agent)
@@ -15,7 +15,7 @@ ReAct 循环与工具执行调度;对 TUI 只暴露事件 channel,不暴露 Prov
 
 - 拥有：Run 循环（档位、轮数预算、终止语义）、工具分批调度与权限判定接入（`eicode-perm` 引擎:拒绝回灌/询问挂起/放行执行）、审批询问与应答路由、复合工具内部嵌套调用的判定/审批/执行与记录、对 TUI 的事件契约、系统提示词（稳定模块 + 会话级 MCP server 段）与运行时补充消息的注入（Plan 节奏、git 变更探测与补发、MCP server 变化、触顶收尾）、会话级上下文来源（`ContextSource`,每请求前现取 → `Request.Prefix`）、每次请求前调用 `eicode-compact` 执行两层压缩流水线（**L1 只生成请求视图；L2 只压缩模型上下文，完整会话保留原始消息**）、API 上下文超限时的响应式紧急压缩重试、手动压缩入口（`Agent.Compact(ctx, history, focus, prefix…)`，`focus` 为 `/compact` 后的可选压缩说明，空则走默认摘要；说明只透传给本次摘要请求，不创建用户轮、不写入历史）、`eicode-hook` 的接入（引擎由 agent 持有：pre_tool_use 在权限硬拒绝之后、审批之前运行并可拒绝；post_tool_use、用户轮起止、每次请求前后、压缩完成的触发；注入投递队列在请求边界排空）。
 - 依赖：llm(Provider/消息类型/结束信号)、tool(Registry 与 NestedCaller)、compact(两层压缩与熔断)、hook(规则引擎)、logx、`eicode-prompts`(内置模型文案)、`eicode-envsnap`(环境采集与 git 探测)。不依赖 mcp/codemode:MCP server 摘要经 `MCPSource`、嵌套调用的执行入口经 `ToolExecutor` 由 cmd 注入。
-- 不做：权限判定语义(在 perm 引擎)、hook 规则的解析/求值/执行(在 `eicode-hook`)、子 agent 委派、压缩算法与摘要策略细节(在 `eicode-compact`)、MCP 连接与脚本执行(在 mcp/codemode)。
+- 不做：权限判定语义(在 perm 引擎)、hook 规则的解析/求值/执行(在 `eicode-hook`)、任务调度与归档（在 `eicode-subagent`）、压缩算法与摘要策略细节(在 `eicode-compact`)、MCP 连接与脚本执行(在 mcp/codemode)。
 
 ## 上下文压缩接入
 
@@ -40,6 +40,12 @@ ReAct 循环与工具执行调度;对 TUI 只暴露事件 channel,不暴露 Prov
 - Agent 从注入的 `skill.Catalog` 构建发现列表；激活时重新读取，成功后固定正文与私有工具快照。每个主模型请求及其紧急重试以 `Request.Prefix` 携带发现与激活内容；正文不写入工具结果、历史或压缩摘要输入。停用、清空、会话切换与 cwd 变更清除对应的激活状态。
 - `RunOpts.Skill` 在首次请求前建立根范围；直接模型工具 `load_skill` 独占批次，可建立根或嵌套范围。`finish` 只弹出最内层嵌套范围，不停用固定的指令；根到轮次终止才结束。顶部范围选择 `Request.Model`；未声明模型时使用 Provider 的默认模型。省略白名单则继承，显式列表决定本范围可用的名字；嵌套显式扩权逐次确认列出的新增名字，不写入权限配置。
 - 声明与执行共同应用范围验证，包括嵌套的 MCP 调用；普通轮维持原有工具集合与权限规则，另提供已激活的私有工具与加载工具。仅当前内置 `commit` 范围可直接使用 `skill_commit`，具体提交经工具内一次性确认。包脚本首次执行前确认路径、源码与 schema 的进程内摘要，运行已批准的快照；脚本中的本地与远程调用仍经过范围、权限及 hook，不能嵌套调用脚本、加载器、提交或通道工具。
+
+## 子 Agent 执行
+
+- 主 Agent 用单一 `subagent` 工具按角色运行，或省略角色以父模型请求为基线启动后台 Fork。子任务不能再委派，也不能切换主会话的 Worktree。自动接收完成通知的续跑不能再委派。Fork 尽量复用父模型请求的前缀与模型；工具过滤、审批与工作树边界优先，不保证命中缓存。
+- 子实例有自己的工具库、历史、权限沙箱及 Hook 运行状态。角色只可按清单并经用户确认临时扩大前台子任务的工具集。后台遇到单次审批要求直接拒绝。目录工具与嵌套请求适用相同的限制。
+- `mode: fork` Skill 用该 Skill 的正文和任务创建子实例。默认不继承父历史；摘要或最近消息由定义显式选择。内置 `/review` 只开放读、搜索和有界的 Git 差异工具。前台结果回原调用，后台结果通过任务管理器通知；完整记录独立归档。
 
 ## Hook 接入
 

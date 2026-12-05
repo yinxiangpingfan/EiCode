@@ -1,4 +1,4 @@
-// Package skill discovers and loads shared Skill definitions without executing them.
+// Package skill discovers and loads Skill definitions without executing them.
 package skill
 
 import (
@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	LoadToolName   = "load_skill"
-	CommitToolName = "skill_commit"
+	LoadToolName       = "load_skill"
+	CommitToolName     = "skill_commit"
+	ReviewDiffToolName = "review_diff"
 )
 
 const (
@@ -38,9 +39,11 @@ type Info struct {
 // Definition contains a freshly validated Skill and its asset contents.
 type Definition struct {
 	Info
-	Body, Model  string
-	AllowedTools []string
-	Tools        []Tool
+	Body, Model   string
+	Mode, Context string
+	Recent        int
+	AllowedTools  []string
+	Tools         []Tool
 }
 
 // Tool holds a directory Skill's tool declaration and script snapshot.
@@ -211,7 +214,7 @@ func (c *Catalog) scanEntries(entries []entry, root *os.Root) (map[string]*entry
 	for _, e := range entries {
 		d, err := e.read(root)
 		if err != nil {
-			if !errors.Is(err, errFork) && !errors.Is(err, errNoPackageEntry) {
+			if !errors.Is(err, errNoPackageEntry) {
 				c.problem(fmt.Errorf("skip %s skill at %s: %w", e.Source, e.Path, err))
 			}
 			continue
@@ -239,7 +242,7 @@ func (c *Catalog) scanEntries(entries []entry, root *os.Root) (map[string]*entry
 func (c *Catalog) checkTools(d *Definition) error {
 	var unknown []string
 	for _, name := range d.AllowedTools {
-		if name == LoadToolName || name == CommitToolName ||
+		if name == LoadToolName || name == CommitToolName || name == ReviewDiffToolName ||
 			slices.ContainsFunc(d.Tools, func(t Tool) bool { return t.Name == name }) ||
 			(c.known != nil && c.known(name)) {
 			continue

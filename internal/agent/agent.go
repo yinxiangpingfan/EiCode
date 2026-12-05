@@ -125,6 +125,7 @@ type RunOpts struct {
 	CacheKey                   string    // 会话 id:anthropic 顶层 cache_control 自动缓存;OpenAI 系 prompt_cache_key
 	GitWatch                   bool      // 开启 git 变更探测与补发
 	Skill                      string    // Explicit skill to reload and scope this turn to.
+	Automatic                  bool      // Task completion turn; cannot delegate further.
 	RawOffset, SyntheticPrefix int       // 模型下标到原始历史的偏移，以及替换前缀长度
 }
 
@@ -188,6 +189,8 @@ type Agent struct {
 	logsMu         sync.Mutex
 	logs           map[string]*nestedLog // 工具调用 ID → 嵌套调用记录
 	cmp            *compactState         // 上下文压缩状态(nil = 未启用)
+	delegation     *delegation
+	child          *childPolicy
 }
 
 // SetContextSource 注入会话级上下文来源(AGENTS.md 指令、记忆索引)。
@@ -401,7 +404,7 @@ func (a *Agent) Run(ctx context.Context, history []llm.Message, opts RunOpts) <-
 	ch := make(chan Event, 64)
 	r := &runner{a: a, ch: ch, mode: opts.Mode, budget: opts.MaxModelCalls,
 		planTurns: opts.PlanTurns, cacheKey: opts.CacheKey, sys: a.systemPrompt(), rawOffset: opts.RawOffset, prefixLen: opts.SyntheticPrefix,
-		initialSkill: opts.Skill}
+		initialSkill: opts.Skill, automatic: opts.Automatic}
 	a.mu.Lock()
 	r.skillEpoch = a.skillEpoch
 	a.mu.Unlock()
@@ -423,6 +426,8 @@ type runner struct {
 	sys       string // 稳定系统提示词(与档位无关)
 
 	initialSkill string
+	automatic    bool
+	dispatch     llm.Request // snapshot of the request that produced the next tool batch
 	skillEpoch   uint64
 	skillScopes  []skillScope // Mutated only between batches or by the isolated loader.
 
@@ -453,6 +458,9 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 		r.send(Event{Kind: EventUser, Message: &hist[base], Text: hist[base].Text()})
 	}
 	if r.initialSkill != "" && ctx.Err() == nil {
+		if r.runExplicitForkSkill(ctx, hist, base) {
+			return
+		}
 		if err := r.activateSkill(ctx, r.initialSkill); err != nil {
 			if reason, canceled := endReasonForContext(ctx, err); canceled {
 				r.finish(reason, nil, hist, base)
@@ -465,7 +473,7 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 	// 轮首注入:补充消息(Plan 节奏/git 变更)紧随用户输入,持久入历史。
 	hist = r.injectTurnNotices(ctx, hist)
 	// hook:user_prompt_submit;在途的启动期 hook 与本轮注入在首次请求边界排空。
-	if base >= 0 {
+	if base >= 0 && !r.automatic {
 		r.turnStartHook(ctx, hist[base].Text())
 	}
 	hist = r.drainReminders(ctx, hist)
@@ -590,6 +598,7 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 		}
 
 		sawTools = true
+		r.dispatch = req
 		results, stopped := r.runBatches(ctx, uses)
 		hist = append(hist, llm.Message{Role: llm.RoleUser, Blocks: results})
 		if stopped {
@@ -759,7 +768,7 @@ func (r *runner) executeWithPerm(ctx context.Context, u llm.ToolUse) (tool.Resul
 	ctx = tool.WithNestedCaller(ctx, nestedCaller{r: r, log: r.callLog(u.ID), parent: u.Name})
 	var dec perm.Decision
 	if r.a.perm != nil {
-		dec = r.toolDecision(u)
+		dec = r.effectiveDecision(u)
 		if dec.Kind == perm.KindDeny { // 硬拒绝:不触发 hook
 			return tool.Result{Output: tool.Output{Content: dec.Reason}, IsError: true}, dec.RuleID, dec.Reason, false
 		}
@@ -823,6 +832,9 @@ func (r *runner) runApproved(ctx context.Context, u llm.ToolUse, planBash bool) 
 	if err := r.checkSkillTool(u.Name, ""); err != nil {
 		return skillError(err)
 	}
+	if u.Name == delegateToolName {
+		return r.runDelegateTool(ctx, u.Input)
+	}
 	if res, handled := r.runSkillTool(ctx, u); handled {
 		return res
 	}
@@ -846,6 +858,9 @@ func (r *runner) askUser(ctx context.Context, name string, input json.RawMessage
 }
 
 func (r *runner) askWithSummary(ctx context.Context, name, summary string, dec perm.Decision) (string, approvalReply) {
+	if r.a.child != nil {
+		return "", r.a.child.approve(ctx, name, summary, dec)
+	}
 	id := fmt.Sprintf("ap%04d", r.a.approvalSeq.Add(1))
 	options := dec.Options
 	if dec.Always == nil {
@@ -868,6 +883,9 @@ func (r *runner) askWithSummary(ctx context.Context, name, summary string, dec p
 }
 
 func (r *runner) resolveApproval(id, toolName, choice string) {
+	if id == "" {
+		return
+	}
 	r.send(Event{Kind: EventApprovalDone, ApprovalID: id, ToolName: toolName, ApprovalChoice: choice})
 }
 

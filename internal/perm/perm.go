@@ -82,7 +82,7 @@ var fileTools = map[string]bool{
 
 // readOnlyTools 只读内置工具(不改变任何状态);MCP 工具的只读性来自服务端标注,见 ToolMeta。
 var readOnlyTools = map[string]bool{
-	"read": true, "glob": true, "grep": true, "memory": true,
+	"read": true, "glob": true, "grep": true, "memory": true, "review_diff": true,
 }
 
 // channelTools 通道工具:自身不产生副作用,实际动作在其内部调用处逐次判定;
@@ -133,6 +133,18 @@ func (e *Engine) applyLayers(l *Layers) {
 	e.layers = l
 	e.sb = NewSandbox(e.cwd, extra)
 	e.sb.AddReadOnlyRoots(e.readOnlyRoots...)
+}
+
+// Fork keeps the same permission rules and metadata but binds an independent sandbox to cwd.
+func (e *Engine) Fork(cwd string) *Engine {
+	if e == nil {
+		return nil
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	fork := &Engine{cwd: cwd, toolMeta: e.toolMeta, readOnlyRoots: append([]string(nil), e.readOnlyRoots...)}
+	fork.applyLayers(e.layers)
+	return fork
 }
 
 // AddReadOnlyRoot 给只读工具(read/glob/grep)增加一个可访问的目录(写工具仍受沙箱约束);

@@ -36,6 +36,15 @@ func (c *ChatApp) commandActions() command.Actions {
 	}
 }
 
+func (c *ChatApp) builtinCommands() *command.Registry {
+	reg := command.Builtins(c.commandActions())
+	reg.MustRegister(command.Spec{Name: "tasks", Mode: command.UI,
+		Desc: "列出、查看或停止子任务", Usage: tasksUsage,
+		Run: func(_ command.Env, args any) { c.tasksCommand(args.(string)) },
+	})
+	return reg
+}
+
 func (c *ChatApp) enterPlan() {
 	c.setMode(perm.ModePlan, "已进入 Plan(只读探索;/build 退出)")
 }
@@ -71,6 +80,7 @@ func (c *ChatApp) setMode(m perm.Mode, msg string) {
 // newSession starts a draft without creating an archive or sending to the model.
 func (c *ChatApp) newSession() {
 	c.dismissWorktreePrompt()
+	c.leaveTaskSession()
 	reset := func() {
 		if err := c.session.NewDraft(c.provider, c.model); err != nil {
 			logx.Dev().Info("关闭旧会话文件失败", "err", err.Error())

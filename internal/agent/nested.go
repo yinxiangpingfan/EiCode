@@ -83,7 +83,7 @@ func (r *runner) executeNested(ctx context.Context, name string, args json.RawMe
 	}
 	var dec perm.Decision
 	if r.a.perm != nil {
-		dec = r.a.perm.Evaluate(r.mode, name, args)
+		dec = r.effectiveDecision(llm.ToolUse{Name: name, Input: args})
 		if dec.Kind == perm.KindDeny { // 硬拒绝:不触发 hook
 			return tool.Result{Output: tool.Output{Content: dec.Reason}, IsError: true}, dec.RuleID, dec.Reason, true, false
 		}

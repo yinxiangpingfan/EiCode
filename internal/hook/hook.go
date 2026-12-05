@@ -98,6 +98,18 @@ func New(cwd string, paths Paths, opts Options) *Engine {
 	return e
 }
 
+// Fork shares the immutable rule snapshot, but isolates reminders, startup state and once counts.
+func (e *Engine) Fork(cwd string) *Engine {
+	if e == nil {
+		return nil
+	}
+	e.mu.RLock()
+	snap := *e.snap
+	e.mu.RUnlock()
+	snap.cwd = cwd
+	return &Engine{opts: e.opts, snap: &snap, asyncSem: e.asyncSem, onceDone: map[string]map[string]bool{}}
+}
+
 // Cwd 返回当前 hook 命令执行工作目录。
 func (e *Engine) Cwd() string {
 	e.mu.RLock()

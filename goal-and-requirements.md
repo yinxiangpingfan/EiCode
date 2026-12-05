@@ -40,12 +40,14 @@ EiCode 是一个类 Claude Code 的终端 AI 编程助手,用 Go 开发。在多
 
 14. **Skill**：用 Markdown 和 YAML 封装可复用的工作流程。模型按需加载完整指令，用户也可以通过斜杠命令执行、查看、停用和重扫。项目 Skill 须先获得项目级信任；目录型工具脚本须另行确认。共享 Skill 可让指令跨轮保留，同时只对触发轮次限制工具。
 
+15. **子 Agent**：用统一工具按预置角色启动独立任务，也可用通用 Fork 继承父对话。支持前后台切换、可选 Worktree 文件隔离和按任务 ID 回看。主对话收取结果与状态，不导入子任务完整记录。独立 Skill 共用此能力，内置 `/review` 在独立上下文中只读审查。
+
 ## Non-Goals
 
 - 不做操作系统级沙箱(Seatbelt/landlock)。
 - 不做 MCP 的 resources/prompts,也不响应服务端的反向请求(sampling、roots、elicitation):eicode 只消费 tools,依赖反向请求的工具以错误结果回灌。
 - 不向模型临时编写的 codemode 脚本开放本地内置工具。已授权的目录型 Skill 脚本可通过 Agent 的统一入口调用工具。
-- 不做子 agent 委派、Skill 独立会话、Skill 市场与分发或版本管理。
+- 不做多层子 Agent 委派、Skill 市场与分发或版本管理。
 - 不做非流式(整体生成完再返回)的请求方式。
 
 ## Tech Notes

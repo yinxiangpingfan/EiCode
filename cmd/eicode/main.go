@@ -27,6 +27,7 @@ import (
 	"eicode/internal/perm"
 	"eicode/internal/skill"
 	"eicode/internal/store"
+	"eicode/internal/subagent"
 	"eicode/internal/tool"
 	"eicode/internal/tui"
 	"eicode/internal/worktree"
@@ -201,7 +202,30 @@ func main() {
 	if err := tools.Register(tool.SkillCommitTool(tools)); err != nil {
 		die(err)
 	}
+	if err := tools.Register(tool.ReviewDiffTool(tools)); err != nil {
+		die(err)
+	}
+	projDir, err := store.ProjectDir(projectKey)
+	if err != nil {
+		die(err)
+	}
+	tasks := subagent.New(filepath.Join(projDir, "tasks"), cfg.Subagents.ForegroundTimeoutOr())
+	defer tasks.Close()
+	ag.SetSubagents(tasks, func(cwd string) map[string]subagent.Role {
+		var projectRoles string
+		if projectTrusted(engine) {
+			projectRoles = filepath.Join(store.ProjectKey(cwd), ".eicode", "agents")
+		}
+		roles, problems := subagent.LoadRoles(projectRoles, filepath.Join(root, "agents"), cfg.Subagents.PluginRolesDir, cfg.Subagents.EnableVerification)
+		for _, problem := range problems {
+			logx.Dev().Info("子 Agent 角色未加载", "err", problem.Error())
+		}
+		return roles
+	})
 	skills := skill.New(filepath.Join(root, "skills"), func(name string) bool {
+		if name == "subagent" {
+			return true
+		}
 		_, ok := tools.Get(name)
 		return ok
 	}, func(err error) {
@@ -242,6 +266,11 @@ func main() {
 	// 未信任但工作树根有 AGENTS.md:启动时提示一次;项目级 MCP 声明的路径也按工作树根。
 	app.SetContext(ctxSrc)
 	app.SetSkills(skills, reloadSkills)
+	wtCoord.beforeWorkspace = func() {
+		if active := wtCoord.currentSession(); active != nil {
+			tasks.CancelSession(active.ID)
+		}
+	}
 	wtCoord.onWorkspace = func() {
 		if err := reloadSkills(); err != nil {
 			logx.Dev().Info("切换 Worktree 后重扫 Skill 失败", "err", err.Error())
@@ -281,6 +310,7 @@ func main() {
 
 	var exitHint string
 	app.SetExitHook(func() {
+		tasks.Close()
 		// hook:app_exit 同步跑,总预算 3 秒(动作缺省 1 秒);TUI 已退出,记录只进日志。
 		exctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		fireHook(hooks, exctx, hook.AppExit, hook.Context{

@@ -38,6 +38,10 @@ tags: [worktree, isolation, git]
 - **名称白名单**：省略名称时自动生成唯一短名 `wt-<yymmdd>-<4位随机十六进制>`。显式名称须匹配 `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`，显式拒绝 `.`、`..`、任意包含 `..`、以 `.` 或 `-` 开头、含 `/` `\` 或控制字符以及保留名 `.meta`；拼接后用 `filepath.Rel` 与 `EvalSymlinks` 二次确认未逃出 `<main_repo>/.eicode/worktrees/`。
 - **分支与嵌套**：分支名固定 `eicode/<name>`，创建前经 `git check-ref-format --branch` 校验；已在托管或外部 Worktree 中时拒绝再建子 Worktree。
 
+## 子任务隔离
+
+子任务可从派发时父 Worktree 的 HEAD 创建独立 detached Worktree，并复制有界的已暂存、未暂存跟踪变更，不带未跟踪文件。创建或复制失败时不在父目录代跑。结束时只清理能核实未产生改动及新提交的 Worktree；其他结果报告保留路径。隔离任务不会切换主会话目录，也不会自动合入父工作树。
+
 ## 两层配置与环境初始化（`worktree.yaml`）
 
 - 用户级 `~/.eicode/worktree.yaml`，项目级 `<main_repo>/.eicode/worktree.yaml`。

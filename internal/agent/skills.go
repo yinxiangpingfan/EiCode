@@ -25,7 +25,7 @@ var approvedSkillScripts sync.Map // SHA-256(path, script, schema), kept only in
 var loadSkillDef = llm.ToolDef{
 	Name:        skill.LoadToolName,
 	Description: "Load a discovered skill's instructions and enter its tool scope. Use action=finish to leave the innermost nested scope; the root scope lasts through the turn.",
-	Schema:      json.RawMessage(`{"type":"object","properties":{"name":{"type":"string","description":"Discovered skill name; required when loading."},"action":{"type":"string","enum":["load","finish"],"default":"load"}},"additionalProperties":false}`),
+	Schema:      json.RawMessage(`{"type":"object","properties":{"name":{"type":"string","description":"Discovered skill name; required when loading."},"action":{"type":"string","enum":["load","finish"],"default":"load"},"task":{"type":"string","description":"Explicit scope for a fork skill; parent history is not included by default."}},"additionalProperties":false}`),
 }
 
 type skillScope struct {
@@ -88,6 +88,9 @@ func (r *runner) skillModel() string {
 func (r *runner) modelRequest(view []llm.Message, final bool) llm.Request {
 	req := llm.Request{History: view, System: r.sys, CacheKey: r.cacheKey}
 	r.skillRequest(&req, final)
+	if !final {
+		r.addDelegation(&req)
+	}
 	return req
 }
 
@@ -185,6 +188,9 @@ func packTool(active map[string]*skill.Definition, name string) (skill.Tool, boo
 func isPackToolName(name string) bool { return strings.HasPrefix(name, skillToolPrefix) }
 
 func (r *runner) checkSkillTool(name, parent string) error {
+	if err := r.checkDelegation(name, parent); err != nil {
+		return err
+	}
 	if isPackToolName(parent) {
 		switch name {
 		case prompts.CodemodeName, "enter_worktree", "exit_worktree":
@@ -240,6 +246,9 @@ func (r *runner) activateSkill(ctx context.Context, name string) error {
 	}
 	next := skillScope{def: d}
 	outer := r.topSkill()
+	if d.Mode == "fork" {
+		return errors.New("fork skills must be executed, not activated in the current session")
+	}
 	if d.AllowedTools != nil {
 		next.allowed = make(map[string]bool, len(d.AllowedTools))
 		var added []string
@@ -290,7 +299,7 @@ func (r *runner) loadSkill(ctx context.Context, input json.RawMessage) (tool.Out
 	if err := tool.CheckArgs(loadSkillDef.Name, loadSkillDef.Description, loadSkillDef.Schema, input); err != nil {
 		return tool.Output{}, err
 	}
-	var args *struct{ Name, Action string }
+	var args *struct{ Name, Action, Task string }
 	if err := json.Unmarshal(input, &args); err != nil || args == nil {
 		return tool.Output{}, errors.New("load_skill requires a JSON object")
 	}
@@ -298,6 +307,17 @@ func (r *runner) loadSkill(ctx context.Context, input json.RawMessage) (tool.Out
 	case "", "load":
 		if args.Name == "" {
 			return tool.Output{}, errors.New("name is required to load a skill")
+		}
+		def, err := r.findSkill(args.Name)
+		if err != nil {
+			return tool.Output{}, err
+		}
+		if def.Mode == "fork" {
+			res := r.startForkSkill(ctx, def, args.Task)
+			if res.IsError {
+				return tool.Output{}, errors.New(res.Content)
+			}
+			return res.Output, nil
 		}
 		if err := r.activateSkill(ctx, args.Name); err != nil {
 			return tool.Output{}, err

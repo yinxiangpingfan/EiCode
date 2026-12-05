@@ -60,11 +60,16 @@ func TestBuiltins(t *testing.T) {
 	}
 	for name, want := range map[string][]string{
 		"commit": {"read", "glob", "grep", CommitToolName},
-		"review": {"read", "glob", "grep"},
+		"review": {"read", "glob", "grep", ReviewDiffToolName},
 		"test":   {"read", "glob", "grep", "bash"},
 	} {
 		d := load(t, c, name)
-		if d.Source != "builtin" || d.Path != "builtin/"+name+".md" || d.Description == "" || d.Body == "" || !slices.Equal(d.AllowedTools, want) {
+		mode := "shared"
+		if name == "review" {
+			mode = "fork"
+		}
+		if d.Source != "builtin" || d.Path != "builtin/"+name+".md" || d.Description == "" || d.Body == "" ||
+			d.Mode != mode || d.Context != "none" || d.Recent != 0 || !slices.Equal(d.AllowedTools, want) {
 			t.Errorf("unexpected builtin: %+v", d)
 		}
 	}
@@ -98,11 +103,14 @@ func TestPriorityTrustAndInvalidFallback(t *testing.T) {
 		t.Fatalf("unexpected reports: %v", problems)
 	}
 	writeFile(t, project, "package/SKILL.md", "not frontmatter")
-	writeFile(t, project, "review.md", doc("review", "fork", "mode: fork\n", ""))
+	projectReview := writeFile(t, project, "review.md", doc("review", "fork", "mode: fork\ncontext: summary\n", "project review"))
 	writeFile(t, project, "test.md", doc("test", "invalid mode", "mode: other\n", ""))
 	scan(t, c, project)
-	if load(t, c, "commit").Path != userCommit || load(t, c, "review").Source != "builtin" || load(t, c, "test").Source != "builtin" {
-		t.Fatal("invalid or unsupported project skills masked a lower source")
+	if d := load(t, c, "review"); d.Path != projectReview || d.Mode != "fork" || d.Context != "summary" || d.Body != "project review" {
+		t.Fatalf("valid fork did not override the builtin: %+v", d)
+	}
+	if load(t, c, "commit").Path != userCommit || load(t, c, "test").Source != "builtin" {
+		t.Fatal("invalid project skills masked a lower source")
 	}
 	if len(problems) != 2 || !strings.Contains(problems[0], projectCommit) || !strings.Contains(problems[1], "invalid skill mode") {
 		t.Fatalf("invalid files should be reported, not fork skills: %v", problems)
@@ -165,6 +173,48 @@ func TestUnknownToolsScanRetentionAndProjectPurge(t *testing.T) {
 	}
 }
 
+func TestExecutionFrontmatter(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields, mode, context string
+		recent                      int
+		wantErr                     string
+	}{
+		{"defaults", "", "shared", "none", 0, ""},
+		{"shared none", "mode: shared\ncontext: none\n", "shared", "none", 0, ""},
+		{"fork defaults", "mode: fork\n", "fork", "none", 0, ""},
+		{"fork none", "mode: fork\ncontext: none\n", "fork", "none", 0, ""},
+		{"fork summary", "mode: fork\ncontext: summary\n", "fork", "summary", 0, ""},
+		{"fork recent min", "mode: fork\ncontext: recent\nrecent: 1\n", "fork", "recent", 1, ""},
+		{"fork recent max", "mode: fork\ncontext: recent\nrecent: 100\n", "fork", "recent", 100, ""},
+		{name: "shared summary", fields: "context: summary\n", wantErr: "requires mode: fork"},
+		{name: "shared recent", fields: "mode: shared\ncontext: recent\nrecent: 2\n", wantErr: "requires mode: fork"},
+		{name: "unknown context", fields: "mode: fork\ncontext: all\n", wantErr: "invalid skill context"},
+		{name: "null context", fields: "mode: fork\ncontext: null\n", wantErr: "expected a string"},
+		{name: "empty context", fields: "mode: fork\ncontext: ''\n", wantErr: "invalid skill context"},
+		{name: "recent without context", fields: "mode: fork\nrecent: 2\n", wantErr: "only allowed"},
+		{name: "recent with summary", fields: "mode: fork\ncontext: summary\nrecent: 2\n", wantErr: "only allowed"},
+		{name: "null recent without context", fields: "mode: fork\nrecent: null\n", wantErr: "only allowed"},
+		{name: "missing recent", fields: "mode: fork\ncontext: recent\n", wantErr: "integer from 1 to 100"},
+		{name: "recent too low", fields: "mode: fork\ncontext: recent\nrecent: 0\n", wantErr: "integer from 1 to 100"},
+		{name: "recent too high", fields: "mode: fork\ncontext: recent\nrecent: 101\n", wantErr: "integer from 1 to 100"},
+		{name: "recent string", fields: "mode: fork\ncontext: recent\nrecent: '2'\n", wantErr: "integer from 1 to 100"},
+		{name: "recent float", fields: "mode: fork\ncontext: recent\nrecent: 2.0\n", wantErr: "integer from 1 to 100"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := parseDefinition(Info{}, []byte(doc("example", "test execution fields", tc.fields, "")), nil)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("want %q, got %+v, %v", tc.wantErr, d, err)
+				}
+				return
+			}
+			if err != nil || d.Mode != tc.mode || d.Context != tc.context || d.Recent != tc.recent {
+				t.Fatalf("unexpected definition: %+v, %v", d, err)
+			}
+		})
+	}
+}
+
 func TestLoadRereadsAndRejectsDrift(t *testing.T) {
 	user := t.TempDir()
 	writeFile(t, user, "review.md", doc("review", "original", "", "original body"))
@@ -183,7 +233,7 @@ func TestLoadRereadsAndRejectsDrift(t *testing.T) {
 		{doc("review", "tool error", "allowed-tools: [vanished]\n", ""), "unknown tools"},
 		{doc("review", "null list", "allowed-tools: null\n", ""), "must be a list"},
 		{doc("review", "null entry", "allowed-tools: [null]\n", ""), "non-empty strings"},
-		{doc("review", "fork", "mode: fork\n", ""), "fork skills"},
+		{doc("review", "invalid fork", "mode: fork\ncontext: recent\n", ""), "requires recent"},
 		{"broken", "missing YAML frontmatter"},
 	} {
 		writeFile(t, user, "review.md", tc.data)

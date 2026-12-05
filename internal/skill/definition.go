@@ -15,7 +15,6 @@ import (
 var (
 	skillName = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 	localName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]*$`)
-	errFork   = errors.New("fork skills are not supported")
 )
 
 type text string
@@ -32,6 +31,8 @@ type frontmatter struct {
 	Name         text        `yaml:"name"`
 	Description  text        `yaml:"description"`
 	Mode         text        `yaml:"mode"`
+	Context      yaml.Node   `yaml:"context"`
+	Recent       yaml.Node   `yaml:"recent"`
 	Model        text        `yaml:"model"`
 	AllowedTools yaml.Node   `yaml:"allowed-tools"`
 	Tools        []*toolSpec `yaml:"tools"`
@@ -62,13 +63,6 @@ func parseDefinition(info Info, data []byte, pkg *os.Root) (*Definition, error) 
 	if err := dec.Decode(&extra); err != io.EOF {
 		return nil, errors.New("frontmatter must contain a single YAML mapping")
 	}
-	switch fm.Mode {
-	case "fork":
-		return nil, errFork
-	case "", "shared":
-	default:
-		return nil, fmt.Errorf("invalid skill mode %q", fm.Mode)
-	}
 	if !skillName.MatchString(string(fm.Name)) {
 		return nil, fmt.Errorf("invalid skill name %q: use lowercase letters, digits, and single hyphens between words", fm.Name)
 	}
@@ -77,6 +71,9 @@ func parseDefinition(info Info, data []byte, pkg *os.Root) (*Definition, error) 
 	}
 	info.Name, info.Description = string(fm.Name), string(fm.Description)
 	d := &Definition{Info: info, Body: body, Model: string(fm.Model)}
+	if err := parseExecution(d, fm); err != nil {
+		return nil, err
+	}
 	if fm.AllowedTools.Kind != 0 {
 		if fm.AllowedTools.Kind != yaml.SequenceNode {
 			return nil, errors.New("allowed-tools must be a list of tool names")
@@ -120,6 +117,44 @@ func parseDefinition(info Info, data []byte, pkg *os.Root) (*Definition, error) 
 		d.Tools = append(d.Tools, t)
 	}
 	return d, nil
+}
+
+func parseExecution(d *Definition, fm frontmatter) error {
+	switch fm.Mode {
+	case "", "shared":
+		d.Mode = "shared"
+	case "fork":
+		d.Mode = "fork"
+	default:
+		return fmt.Errorf("invalid skill mode %q", fm.Mode)
+	}
+
+	d.Context = "none"
+	if fm.Context.Kind != 0 {
+		var value text
+		if err := value.UnmarshalYAML(&fm.Context); err != nil {
+			return fmt.Errorf("context: %w", err)
+		}
+		d.Context = string(value)
+	}
+	switch d.Context {
+	case "none":
+	case "summary", "recent":
+		if d.Mode != "fork" {
+			return fmt.Errorf("context: %s requires mode: fork", d.Context)
+		}
+	default:
+		return fmt.Errorf("invalid skill context %q: expected none, summary, or recent", d.Context)
+	}
+	if d.Context == "recent" {
+		if fm.Recent.Kind != yaml.ScalarNode || fm.Recent.Tag != "!!int" ||
+			fm.Recent.Decode(&d.Recent) != nil || d.Recent < 1 || d.Recent > 100 {
+			return errors.New("context: recent requires recent to be an integer from 1 to 100")
+		}
+	} else if fm.Recent.Kind != 0 {
+		return errors.New("recent is only allowed with context: recent")
+	}
+	return nil
 }
 
 func splitFrontmatter(data string) (header, body string, err error) {

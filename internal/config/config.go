@@ -121,6 +121,16 @@ func (d Duration) Or(def time.Duration) time.Duration {
 	return v
 }
 
+type Subagents struct {
+	ForegroundTimeout  Duration `yaml:"foreground_timeout"`
+	EnableVerification bool     `yaml:"enable_verification"`
+	PluginRolesDir     string   `yaml:"plugin_roles_dir"`
+}
+
+func (s Subagents) ForegroundTimeoutOr() time.Duration {
+	return s.ForegroundTimeout.Or(120 * time.Second)
+}
+
 type Config struct {
 	Provider string   `yaml:"provider"`
 	Model    string   `yaml:"model"`
@@ -131,6 +141,7 @@ type Config struct {
 
 	// SessionSummary 后台会话摘要(默认开启;关闭后列表只用本地标题与摘录)。
 	SessionSummary SessionSummary `yaml:"session_summary"`
+	Subagents      Subagents      `yaml:"subagents"`
 
 	// MaxModelCalls 每次用户请求的模型调用上限(正整数;缺省 100)。
 	MaxModelCalls int `yaml:"max_model_calls"`
@@ -211,6 +222,9 @@ func (c *Config) validate() error {
 	}
 	if c.MaxOutputTokens < 0 {
 		return fmt.Errorf("max_output_tokens 必须是正整数(0 = 自动),当前为 %d", c.MaxOutputTokens)
+	}
+	if d := c.Subagents.ForegroundTimeout; d != "" && d.Or(0) <= 0 {
+		return fmt.Errorf("subagents.foreground_timeout 必须是正时长,当前为 %q", d)
 	}
 	for _, name := range c.MCP.ServerNames() {
 		if err := c.MCP.Servers[name].validate(name); err != nil {

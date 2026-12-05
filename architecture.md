@@ -138,7 +138,7 @@ GSX 描述全屏布局，go-tui 主线程处理键鼠、Agent 增量及视口渲
 ## 工具与循环拓扑
 
 - `internal/tool` 统一 Tool 接口与注册层:Registry.Execute 三步链(参数 JSON 对象 → Validate 无副作用预检 → Execute),错误文案即工具结果回灌;edit 唯一匹配语义;结果 50KB 截断;详见其 SPEC。
-- `internal/agent` ReAct 循环:流式 → 归一化结束信号判定 → 见 ToolUse 分批执行(连续 CanParallel 并发、不可并行独占,结果按原 tool_use 顺序回灌)→ 回灌再请求,直到无工具调用/触顶/取消/截止/请求或协议错误;对 TUI 只暴露事件 channel。每次用户请求有模型调用上限(默认 100,`max_model_calls` 可调),触顶最后一轮无工具文字收尾。派发前每工具先过 `internal/perm` 权限引擎,再过 `internal/hook`:perm 拒绝回灌、询问挂起(ApprovalAsk/Done 事件 + ReplyApproval)、放行执行(plan 档受限 bash走专用入口);hook 的 pre_tool_use 规则在 perm 硬拒绝之后、审批之前运行,只能拒绝(`hook.<id>` 作为 ruleId 回灌);判定 ruleId+原因随工具记录落 JSONL。子 agent 委派为后续日程。
+- `internal/agent` ReAct 循环:流式 → 归一化结束信号判定 → 见 ToolUse 分批执行(连续 CanParallel 并发、不可并行独占,结果按原 tool_use 顺序回灌)→ 回灌再请求,直到无工具调用/触顶/取消/截止/请求或协议错误;对 TUI 只暴露事件 channel。每次用户请求有模型调用上限(默认 100,`max_model_calls` 可调),触顶最后一轮无工具文字收尾。派发前每工具先过 `internal/perm` 权限引擎,再过 `internal/hook`:perm 拒绝回灌、询问挂起(ApprovalAsk/Done 事件 + ReplyApproval)、放行执行(plan 档受限 bash走专用入口);hook 的 pre_tool_use 规则在 perm 硬拒绝之后、审批之前运行,只能拒绝(`hook.<id>` 作为 ruleId 回灌);判定 ruleId+原因随工具记录落 JSONL。子 Agent 使用独立 Agent 实例。`eicode-subagent` 负责执行生命周期、任务留档与通知；Provider 复用，工具工作目录、审批路由和 Hook 消息队列按任务隔离。一般 Fork 可复用父请求的稳定前缀；更严格的工具规则优先于缓存复用。
 - `internal/perm` 权限引擎:档位(plan/default/strict/yolo)、三层规则(含目录信任门槛)、危险命令两级集、工作区硬沙箱、审批判定链——契约见其 SPEC。
 - **Hook 规则引擎**(`internal/hook`):YAML 规则「事件 + 条件 + 动作」,嵌入会话开始、用户轮起止、每次模型请求前后、工具执行前后、压缩完成与进程起止;拒绝只收紧、fail-open;注入经补充消息通道在请求边界投递;详见其 SPEC。
 - **MCP 与 codemode**:`internal/mcp` 为每个 server 持一个长生命周期客户端对象(配置、工具目录、凭据、会话句柄;stdio 是子进程,新版 HTTP 没有会话只是句柄),启动后台连接、断开惰性重连;`internal/codemode` 在 goja 里跑模型写的 JavaScript,`tools.<name>(args)` 经 ctx 里的 `tool.NestedCaller` 回到 agent 的判定与审批路径(与直接调用同一条),工具调用在脚本与宿主之间往返、不经过模型,只有脚本输出回灌。远端工具的参数按服务端 `inputSchema` 在发送前预检,错误附完整签名。

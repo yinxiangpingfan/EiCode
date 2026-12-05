@@ -24,7 +24,7 @@ func (c *ChatApp) refreshSkillCommands(force bool) {
 	if !force && slices.Equal(infos, c.skillCommands) {
 		return
 	}
-	reg := command.Builtins(c.commandActions())
+	reg := c.builtinCommands()
 	reg.MustRegister(command.Spec{Name: "skill", Mode: command.UI,
 		Desc: "查看、停用、重扫或执行 Skill", Usage: "/skill [list|show <name>|off <name>|reload|run <name> [任务]]",
 		Run: func(_ command.Env, args any) { c.manageSkill(args.(string)) },

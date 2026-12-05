@@ -111,6 +111,7 @@ type ChatApp struct {
 	compacting      bool // c.turn 当前承载的是手动压缩流(非模型轮)
 	compactOffset   int
 	turnCompactions []store.Compact // live checkpoints, saved after the raw turn
+	tasks           taskDelivery
 
 	skills        *skill.Catalog
 	reloadSkills  func() error
@@ -211,7 +212,7 @@ func New(a *agent.Agent, session *store.Session, engine *perm.Engine, maxModelCa
 			a.Compactor().RestoreL1Decisions(session.L1Decisions())
 		}
 	}
-	c.cmds = command.Builtins(c.commandActions())
+	c.cmds = c.builtinCommands()
 	c.editor = &composer{
 		TextArea: tui.NewTextArea(
 			tui.WithTextAreaMaxHeight(8),
@@ -277,6 +278,9 @@ func (c *ChatApp) LoadHistory() {
 	for i, m := range c.session.History {
 		for _, d := range splits[i] {
 			c.chat.append(msgView{Compact: d})
+		}
+		if m.Origin == taskNoticeOrigin {
+			c.chat.append(msgView{Notice: taskTurnLabel})
 		}
 		if m.Origin != "" {
 			continue // 环境快照与运行时补充消息:不渲染为对话气泡
@@ -484,7 +488,7 @@ func (c *ChatApp) sendUserWithSkill(text, name string) {
 func (c *ChatApp) startTurn(ctx context.Context, user llm.Message, opts agent.RunOpts) {
 	session, draft := c.session, c.firstPrompt
 	var ready func(context.Context) error
-	if c.mcp != nil && c.firstTurn {
+	if c.mcp != nil && c.firstTurn && !opts.Automatic {
 		ready = c.mcp.Ready()
 	}
 	prep := preparedTurn{ctx: ctx, user: user, opts: opts, draft: draft}
@@ -537,11 +541,13 @@ func (c *ChatApp) onTurnPrepared(prep preparedTurn) {
 		c.onEvent(agent.Event{Kind: agent.EventTurnDone, End: agent.EndCanceled, Turn: []llm.Message{prep.user}})
 		return
 	}
-	c.firstTurn = false
-	if prep.opts.Mode == perm.ModePlan {
-		c.planTurns++
-		prep.opts.PlanTurns = c.planTurns
+	if !prep.opts.Automatic {
+		c.firstTurn = false
+		if prep.opts.Mode == perm.ModePlan {
+			c.planTurns++
+		}
 	}
+	prep.opts.PlanTurns = c.planTurns
 	c.reply()
 	c.setStatus("请求中…")
 	if prep.draft && c.sessionHook != nil { // hook:session_start(new),与首轮准备并行,首个请求前等它
@@ -673,6 +679,7 @@ func (c *ChatApp) resumeCommand(arg string) {
 // switchSession 切到另一个会话对象:重载历史、重建压缩状态与估算基线。
 func (c *ChatApp) switchSession(s *store.Session, msg string) {
 	c.dismissWorktreePrompt()
+	c.leaveTaskSession()
 	old := c.session
 	c.session = s
 	c.resetSessionState()
@@ -697,6 +704,7 @@ func (c *ChatApp) switchSession(s *store.Session, msg string) {
 }
 
 func (c *ChatApp) resetSessionState() {
+	c.tasks = taskDelivery{sessionOpened: time.Now()}
 	c.totals = llm.Usage{}
 	c.planTurns, c.summaryTurns, c.firstUser = 0, 0, ""
 	c.mode = c.defaultMode()
@@ -939,6 +947,7 @@ func (c *ChatApp) finishStream() {
 	c.turnCompactions = nil
 	c.turn, c.preparing = nil, nil
 	c.firstPrompt = false
+	c.tasks.prompt = llm.Message{}
 	c.canceling = false
 	if c.cancel != nil {
 		c.cancel()
@@ -950,6 +959,14 @@ func (c *ChatApp) finishStream() {
 		c.chat.invalidate(i)
 		delete(c.pending, id)
 	}
+	for id, i := range c.approval {
+		if a := c.chat.entries[i].Approval; a != nil {
+			a.Resolved = true
+			c.chat.invalidate(i)
+		}
+		delete(c.approval, id)
+	}
+	c.approvalQ = nil
 	c.redraw()
 }
 
@@ -969,7 +986,9 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 		t := newToolView(ev.ToolName, ev.ArgsSummary, ev.ToolArgs)
 		t.Script = codemodeScript(ev.ToolName, ev.ToolArgs) // 执行中即可展开看脚本
 		c.pending[ev.ToolID] = c.chat.append(msgView{Tool: t})
-		c.setStatus(fmt.Sprintf("执行 %s…", ev.ToolName))
+		if len(c.approvalQ) == 0 {
+			c.setStatus(fmt.Sprintf("执行 %s…", ev.ToolName))
+		}
 	case agent.EventToolEnd:
 		if i, ok := c.pending[ev.ToolID]; ok {
 			t := c.chat.entries[i].Tool
@@ -985,7 +1004,7 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 			c.chat.invalidate(i)
 			delete(c.pending, ev.ToolID)
 		}
-		if len(c.pending) == 0 {
+		if len(c.pending) == 0 && len(c.approvalQ) == 0 {
 			c.setStatus("请求中…")
 		}
 		c.redraw()
@@ -1031,14 +1050,18 @@ func (c *ChatApp) onEvent(ev agent.Event) {
 		c.chat.invalidate(len(c.chat.entries) - 1)
 		c.redraw()
 	case agent.EventTurnDone:
+		automatic := c.tasks.prompt.Origin == taskNoticeOrigin
 		saveErr := c.saveTurn(ev)
 		c.finishStream()
+		c.completeTaskDelivery(ev.Turn)
 		if c.wt != nil {
 			c.wt.OnTurnDone()
 		}
-		c.observeMemory(ev)
-		if saveErr == nil {
-			c.maybeSummarize(ev)
+		if !automatic {
+			c.observeMemory(ev)
+			if saveErr == nil {
+				c.maybeSummarize(ev)
+			}
 		}
 		c.totals.InputTokens += ev.Usage.InputTokens
 		c.totals.OutputTokens += ev.Usage.OutputTokens
@@ -1131,7 +1154,11 @@ func (c *ChatApp) saveTurn(ev agent.Event) error {
 	if ev.Err != nil {
 		errMsg = ev.Err.Error()
 	}
-	turn := store.Turn{TS: time.Now(), User: c.user, Messages: ev.Turn,
+	messages := ev.Turn
+	if len(messages) == 0 && c.tasks.prompt.Origin == taskNoticeOrigin {
+		messages = []llm.Message{c.tasks.prompt} // preserve the trigger if the event stream closes unexpectedly
+	}
+	turn := store.Turn{TS: time.Now(), User: c.user, Messages: messages,
 		Usage: ev.Usage, Err: errMsg, End: ev.End.String(), Compactions: c.turnCompactions,
 		CompletesFirstPrompt: c.firstPrompt}
 	if c.agent != nil && c.agent.Compactor() != nil {
@@ -1165,6 +1192,7 @@ func (c *ChatApp) Run() error {
 	}
 	defer func() {
 		prepared := c.preparing
+		c.leaveTaskSession()
 		c.finishStream()
 		_ = app.Close()
 		if prepared != nil {
@@ -1203,6 +1231,10 @@ func (c *ChatApp) Run() error {
 	if c.mcp != nil {
 		mcpUpdates = c.mcp.Updates()
 	}
+	var taskUpdates <-chan struct{}
+	if manager := c.taskManager(); manager != nil {
+		taskUpdates = manager.Notifications()
+	}
 	var hookUpdates <-chan HookRun
 	if c.hooks != nil {
 		hookUpdates = c.hooks.Updates()
@@ -1213,9 +1245,13 @@ func (c *ChatApp) Run() error {
 	c.beginWorktreePrompts()
 	defer c.endWorktreePrompts()
 	for {
+		c.deliverTaskNotices()
 		select {
 		case <-app.StopCh():
 			return nil
+		case <-taskUpdates:
+			flushInput()
+			c.tasks.ready = true
 		case <-mcpUpdates:
 			c.onMcpUpdate()
 			c.drainNotices()
@@ -1250,15 +1286,16 @@ func (c *ChatApp) Run() error {
 				continue
 			case tui.KeyEvent:
 				r, insert := inputRune(e)
+				isEsc := e.Is(tui.KeyEscape, tui.ModNone)
 				if c.pendingWT != nil && typed.Len() == 0 {
-					isEsc := e.Is(tui.KeyEscape, tui.ModNone)
 					if (isEsc && c.handleWorktreeKey(27, true)) || (insert && c.handleWorktreeKey(r, false)) {
 						flushDelta()
 						app.Render()
 						continue
 					}
 				}
-				if c.turn != nil && len(c.approvalQ) > 0 && strings.TrimSpace(c.editor.Text()) == "" &&
+				if c.turn != nil && len(c.approvalQ) > 0 &&
+					(c.tasks.prompt.Origin == taskNoticeOrigin || strings.TrimSpace(c.editor.Text()) == "") &&
 					insert && (r == 'y' || r == 'a' || r == 'n') {
 					flushDelta()
 					c.answerApproval(r)
@@ -1286,6 +1323,10 @@ func (c *ChatApp) Run() error {
 							continue
 						}
 					}
+				}
+				if isEsc && c.detachTask() {
+					app.Render()
+					continue
 				}
 				if focused && insert {
 					if !c.busy() {

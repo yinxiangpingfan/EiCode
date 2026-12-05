@@ -187,8 +187,8 @@ type worktreeCoord struct {
 	session  *store.Session
 	epoch    uint64
 
-	promptExit  func(ctx context.Context, name, branch, head, path string, st tui.WorktreeStatus) tui.WorktreeExitAction
-	onWorkspace func()
+	promptExit                   func(ctx context.Context, name, branch, head, path string, st tui.WorktreeStatus) tui.WorktreeExitAction
+	beforeWorkspace, onWorkspace func()
 }
 
 func newWorktreeCoord(
@@ -831,6 +831,9 @@ func (w *worktreeCoord) Shutdown(ctx context.Context) string {
 // applyWorkspace 统一无 Chdir 切换全部目录绑定运行时组件。
 // 托管 Worktree 与主仓库共享锚定主仓库的信任标记，因此 keepTrust 始终传 true。
 func (w *worktreeCoord) applyWorkspace(targetRoot string) {
+	if w.beforeWorkspace != nil && w.tools != nil && w.tools.Cwd() != targetRoot {
+		w.beforeWorkspace()
+	}
 	if w.tools != nil {
 		w.tools.SetCwd(targetRoot)
 	}
