@@ -1,100 +1,93 @@
 # EiCode
 
-终端里的 AI 编程助手(类 Claude Code),Go 开发。当前阶段:纯对话 TUI——多轮会话、SSE 流式输出、思考过程展示,支持三种大模型协议,配置文件切换。
+EiCode 是用 Go 编写的终端 AI 编程助手。它可以在当前项目中搜索代码、修改文件和运行命令，并在终端里实时展示模型回复和工具执行结果。你可以先用 Plan 模式浏览代码和拟定方案，确认后再发消息让模型实施。
+
+## 主要功能
+
+- **流式对话与工具调用**：支持 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses。模型可在一次任务中多次调用工具，并根据结果继续执行。
+- **会话与记忆**：对话按项目保存在本地，可以恢复历史会话。长会话会将大段工具输出单独存盘，并在接近模型上下文上限时压缩较早的对话。自动记忆可把用户偏好和项目知识留给后续会话使用。
+- **MCP 工具扩展**：支持 stdio 和 Streamable HTTP。默认使用 Code Mode，模型可以在一段 JavaScript 中按需发现工具、发起多次调用并筛选结果。每次调用都经过权限检查。
+- **Skill 与子任务**：可以用 Markdown 定义可复用的工作流程。主 Agent 可以把代码探索或审查委派给子 Agent，子任务使用独立上下文，可以在后台并行运行，也可以用 Git Worktree 隔离文件改动。
 
 ## 快速开始
 
+需要 **Go 1.26.3 或更新版本**和 Git。从源码构建：
+
 ```bash
-go generate ./...   # 生成 GSX 模板代码(首次/模板变更后)
+git clone https://github.com/yinxiangpingfan/EiCode.git
+cd EiCode
 go build -o eicode ./cmd/eicode
+```
 
-mkdir -p ~/.eicode
-cat > ~/.eicode/config.yaml <<'EOF'
-provider: anthropic            # anthropic | openai | openai-responses
-model: claude-sonnet-4-20250514
-base_url: https://api.anthropic.com
-api_key: sk-ant-...            # 也可用环境变量 EICODE_API_KEY
-thinking:
-  enabled: true
-  budget_tokens: 4096
-log:
-  dev: info                    # off | info | debug
-EOF
+创建 `~/.eicode` 目录，在 `~/.eicode/config.yaml` 中填入模型设置。下面以 OpenAI Responses 为例，请使用 API 账号可调用的模型：
 
+```yaml
+provider: openai-responses
+model: gpt-4.1-mini
+base_url: https://api.openai.com
+```
+
+在 Bash 或 Zsh 中输入模型 API Key 并启动。终端不会回显输入的 Key。
+
+```bash
+printf 'Model API key: '
+read -rs EICODE_API_KEY
+printf '\n'
+export EICODE_API_KEY
 ./eicode
 ```
 
-### 配置说明
+EiCode 使用启动时所在的目录确定工作区。要在另一个项目里使用，请先进入该项目目录，然后通过绝对路径运行 `eicode`。可以先输入 `/plan`，再问「这个项目的入口在哪里？该怎么运行？」
 
-| 字段 | 说明 |
-|---|---|
-| `provider` | `anthropic`(Messages API)/ `openai`(旧版 Chat Completions)/ `openai-responses`(新版 Responses API) |
-| `model` / `base_url` / `api_key` | 模型名、API 地址(可指向兼容网关)、密钥 |
-| `thinking.enabled` | 思考模式;anthropic 用 `budget_tokens`,openai-responses 折算 effort,openai 兼容生态按 `reasoning_content` 展示 |
-| `log.dev` | 开发日志级别(`~/.eicode/logs/dev.log`);使用日志固定 info(`eicode.log`) |
+### 模型配置
 
-### MCP server
+| `provider` | API 协议 | 官方 `base_url` |
+| --- | --- | --- |
+| `anthropic` | Anthropic Messages | `https://api.anthropic.com` |
+| `openai` | OpenAI Chat Completions | `https://api.openai.com` |
+| `openai-responses` | OpenAI Responses | `https://api.openai.com` |
 
-`mcp.servers` 按名称声明外部 MCP server,启动后在后台连接(stdio 拉起子进程,http 走 Streamable HTTP,新旧两版协议都支持):
+使用兼容网关时，请填写网关提供的 API 基址。EiCode 会拼接请求路径，例如 `/v1/responses`。也可以在本地配置填写 `api_key`，但不要把含密钥的配置提交到 Git。`EICODE_API_KEY` 优先于配置文件中的值；启动参数 `--config <路径>` 可指定其他配置文件。
+
+### 常用操作
+
+| 操作 | 用途 |
+| --- | --- |
+| `Enter` / `Ctrl+J` / `Ctrl+C` | 发送、换行、中断或退出 |
+| `/plan` / `/build` | 进入只读规划模式、返回普通模式 |
+| `/new` / `/resume` | 创建新会话、查看或恢复历史会话 |
+| `/compact` / `/memory` | 手动压缩上下文、管理跨会话记忆 |
+| `/mcp` / `/skill` / `/tasks` | 查看 MCP 连接、管理 Skill、查看子任务 |
+| `/wt enter <名称>` | 创建或进入隔离的 Git Worktree |
+
+输入 `/help` 可查看全部命令，输入 `/help <命令>` 可查看单项用法。更多示例见[斜杠命令文档](docs/slash-commands.md)。
+
+### 接入 MCP
+
+在 `~/.eicode/config.yaml` 中加入 `mcp.servers`。下面演示 HTTP 服务的写法：
 
 ```yaml
 mcp:
   servers:
-    grafana:                      # 名称即工具名前缀:mcp__grafana__<tool>
-      type: stdio                 # stdio | http
-      command: npx
-      args: ["-y", "mcp-grafana"]
-      env: { GRAFANA_TOKEN: "${GRAFANA_TOKEN}" }   # 继承当前环境后覆盖;${VAR} 从环境展开,未定义则启动报错
-      description: "查指标和仪表盘"                  # 可选:一句话简介(未填时取 server 自报说明的首行)
     context7:
       type: http
       url: https://mcp.context7.com/mcp
-      headers: { Authorization: "Bearer ${CTX7_TOKEN}" }   # 未写 Authorization 的 http server 遇 401 走 OAuth
-      exposure: direct            # 可选:工具直接声明给模型(像内置工具一样调用);缺省 codemode
-      auto_approve: true          # 可选:default 档免审批(deny 规则仍生效,strict 仍询问)
-    slow:
-      type: stdio
-      command: java
-      args: ["-jar", "slow-mcp.jar"]
-      startup_timeout: 60s        # 可选:连接 + 列工具,缺省 30s
-      timeout: 300s               # 可选:单次工具调用,缺省 120s
-    off:
-      type: stdio
-      command: some-mcp
-      enabled: false
 ```
 
-- OAuth 登录的 token 存 `~/.eicode/mcp-auth.json`(0600),自动刷新;启动过程不会弹浏览器,`/mcp login <server>` 才开始登录。
-- 缺省(`exposure: codemode`)MCP 工具**不进入模型的工具列表**:模型通过 `codemode` 工具写一段 JavaScript 调用它们——`await tools.mcp__<server>__<tool>({ ...args })` 恒返回 `{ text, images }`,工具名与参数在脚本里用 `describeNamespace("mcp__<server>")`、`describeTool`、`searchTools` 现查;MCP 工具返回的截图、图表用 `image(img)` 交给模型(每张另存临时副本,结果里给路径;每张 ≤5 MB、每次结果 ≤20 张且 ≤16 MB),`exposure: direct` 的工具应答里的图片直接给模型;每次调用都过权限引擎(default 档询问,`auto_approve` 的 server 免问)。转录区里一次 `codemode` 调用显示为一行,展开可看脚本与每次内部调用。系统提示词末尾的 `<mcp_servers>` 段列出可用的 server,之后新增的会以提醒消息告知。
-- `exposure: direct` 的 server 把工具直接声明给模型(带完整参数 schema),适合只有一两个工具的 server。
-- 项目级声明:`<项目>/.eicode/mcp.yaml`(同样的 `mcp.servers`),与用户级合并、同名时项目级整项覆盖;只在 `/trust` 信任项目后生效(防止恶意仓库借 `command` 执行任意命令)。未信任时启动提示,`/trust` 后立即在后台连接。
+启动后可用 `/mcp` 查看连接状态。stdio 服务使用 `type: stdio`，并填写启动命令 `command` 和所需的 `args`。如果 HTTP 服务要求 OAuth 登录，可以用 `/mcp login <名称>` 发起授权。具体字段和项目级配置见 [MCP 模块文档](internal/mcp/SPEC.md)。
 
-### 界面操作
+项目级 MCP 配置、Hook 与 Skill 需要信任后才能加载。只有在确认项目配置来源可信时才用 `/trust`，因为配置可以启动本地进程。审批 Shell 命令前请检查命令内容，EiCode 的工具权限不提供操作系统级沙箱。
 
-- `Enter` 发送 · `Ctrl+J` 换行 · `Ctrl+C` 中断流式/退出
-- 点击工具行查看参数和结果；点击思考行或按 `Ctrl+T` 展开/折叠思考
-- 滚轮或 `Page Up` / `Page Down` 翻阅聊天；滚回底部继续跟随生成
-- 斜杠命令统一由命令注册中心管理:输入 `/help` 列出全部命令,`/help <命令>` 看单项用法;命令名不区分大小写、支持别名,输入时按 `Tab` 补全(多个候选时 `↑`/`↓` 选择、`Enter` 填入、`Esc` 关闭)。未注册的命令和参数错误会先在界面提示,再原样发给模型;以 `//` 开头可把 `/Users/...` 这类路径或与命令同名的正文原样发送
-- `/new`(或 `/clear`)新会话 · `/resume [序号|ID]` 恢复 · `/rename <标题>` · `/exit` 退出
-- `/plan` 进入 Plan · `/build` 退出 · `/mode <plan|default|strict|yolo>` 切档 · `/permissions` 查看权限 · `/trust` 信任项目
-- `/compact [说明]` 手动压缩上下文(说明用于引导本次摘要重点) · `/memory` 自动记忆 · `/mcp [login|logout <server>]`
-- 完整命令清单见 [docs/slash-commands.md](docs/slash-commands.md)
+## 本地数据
 
-## 数据落盘(均在 `~/.eicode/`)
+会话与工具输出默认保存在 `~/.eicode/projects/`，运行日志保存在 `~/.eicode/logs/`。已信任项目的自动记忆可保存在仓库的 `.eicode/memory/` 下。分享这些文件前，请先检查其中是否含有模型交互记录和项目数据。
 
-- `projects/<项目路径编码>/session-*.jsonl` — 会话记录,按项目分组,每轮含 usage(model、tokens、耗时);会话文件即使用记录
-- `projects/<项目路径编码>/tool-results/` — 超过 50 KB 的工具结果把完整输出存在这里,回灌保留头尾并给出路径(模型可用 read 分页续读,TUI 展开工具行可看完整内容);只读工具可访问该目录,写工具不可
-- `logs/eicode.log` — 使用日志;`logs/dev.log` — 开发日志(HTTP/SSE 细节,级别可调)
-
-## 开发
+## 开发与设计
 
 ```bash
-go generate ./...   # go-tui GSX 代码生成
 go test ./...
 ```
 
-内置提示词统一维护在 [`internal/prompts`](internal/prompts)：`system.go` 管理 Build、Plan 和收尾指令，`tools.go` 管理工具与参数说明，`feedback.go` 管理回传给模型的错误、状态及续读提示。修改后重新构建即可生效，不需要额外配置文件。
+终端界面由 [go-tui](https://github.com/grindlemire/go-tui) 渲染。修改 `internal/tui/chat.gsx` 后，请运行 `go generate ./...` 更新已提交的生成代码。MCP Code Mode 使用 [Goja](https://github.com/dop251/goja) 执行脚本。
 
-MCP 客户端在 [`internal/mcp`](internal/mcp):每个 server 一个长生命周期客户端,断开后在下一次调用时惰性重连;脚本运行时在 [`internal/codemode`](internal/codemode)(goja 解释器,模型写的 JS 只能通过 `tools.*` 调用 MCP 工具)。
-
-架构与各模块契约见 `architecture.md` 与 `internal/*/SPEC.md`。
+[架构设计](architecture.md)说明模型适配、Agent 循环与终端界面如何配合。上下文管理、工具权限与子任务执行的细节见[上下文压缩](internal/compact/SPEC.md)、[权限引擎](internal/perm/SPEC.md)和[子 Agent](internal/subagent/SPEC.md)文档。项目的设计也参考了 MewCode Coding Agent 的课程资料。
