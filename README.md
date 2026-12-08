@@ -2,6 +2,8 @@
 
 EiCode 是用 Go 编写的终端 AI 编程助手。它可以在当前项目中搜索代码、修改文件和运行命令，并在终端里实时展示模型回复和工具执行结果。你可以先用 Plan 模式浏览代码和拟定方案，确认后再发消息让模型实施。
 
+![EiCode 终端界面：会话标题、模型回复与底部状态栏](docs/assets/tui.png)
+
 ## 主要功能
 
 - **流式对话与工具调用**：支持 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses。模型可在一次任务中多次调用工具，并根据结果继续执行。
