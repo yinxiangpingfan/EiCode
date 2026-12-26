@@ -171,13 +171,14 @@ type ToolDef struct {
 
 // Request 一次流式请求。
 type Request struct {
-	Model    string    // 空则用 Provider 构造时的默认模型
-	Prefix   []Message // 会话级上下文(指令、记忆索引):排在 History 之前,不占原始历史下标、不参与压缩与持久化
-	History  []Message // 完整多轮历史,末条通常为本轮用户输入
-	Thinking *ThinkingOpts
-	Tools    []ToolDef // 空 = 不启用工具(纯对话)
-	System   string    // 系统指令,经各家原生接口传递;不进持久化历史
-	CacheKey string    // 会话 id:anthropic 顶层 cache_control 自动缓存;OpenAI 系 prompt_cache_key,提高缓存路由命中
+	Model     string    // 空则用 Provider 构造时的默认模型
+	Prefix    []Message // 会话级上下文(指令、记忆索引):排在 History 之前,不占原始历史下标、不参与压缩与持久化
+	History   []Message // 完整多轮历史,末条通常为本轮用户输入
+	Thinking  *ThinkingOpts
+	Tools     []ToolDef // 空 = 不启用工具(纯对话)
+	System    string    // 系统指令,经各家原生接口传递;不进持久化历史
+	CacheKey  string    // 会话 id:anthropic 顶层 cache_control 自动缓存;OpenAI 系 prompt_cache_key,提高缓存路由命中
+	MaxTokens int       // 单次输出 token 上限(0 = 由适配器/配置决定)
 }
 
 // Usage 用量与耗时。口径统一:InputTokens = 计费输入总量——
@@ -214,13 +215,14 @@ const (
 
 // Event 归一化事件:适配器把各家 SSE 映射到这四种。
 type Event struct {
-	Kind    EventKind
-	Text    string   // delta 文本
-	Usage   Usage    // Done
-	Message *Message // Done:聚合出的本轮助手消息(含思考块,供存储展示)
-	Stop    StopKind // Done:结束信号
-	Partial bool     // Done:取消时尽力交付的部分消息(工具参数可能不完整)
-	Err     error    // Error
+	Kind       EventKind
+	Text       string   // delta 文本
+	Usage      Usage    // Done
+	Message    *Message // Done:聚合出的本轮助手消息(含思考块,供存储展示)
+	Stop       StopKind // Done:结束信号
+	StopReason string   // Done:原始结束/截断原因(如 length/max_tokens/max_output_tokens/content_filter/eof)
+	Partial    bool     // Done:取消时尽力交付的部分消息(工具参数可能不完整)
+	Err        error    // Error
 }
 
 // Provider 统一大模型后端接口;新增协议 = 实现此接口。

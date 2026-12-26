@@ -479,6 +479,8 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 	hist = r.drainReminders(ctx, hist)
 
 	sawTools := false
+	truncRecoveries := 0
+	const maxTruncationRecoveries = 3
 	for calls := 0; calls < r.budget; calls++ {
 		if reason, canceled := endReasonForContext(ctx, nil); canceled {
 			r.finish(reason, nil, hist, base)
@@ -576,7 +578,17 @@ func (r *runner) loop(ctx context.Context, hist []llm.Message) {
 
 		switch {
 		case done.Stop == llm.StopTruncated:
-			r.finish(EndProtocolError, fmt.Errorf("模型响应被截断"), hist, base)
+			if isLengthTruncation(done.StopReason) && !final && truncRecoveries < maxTruncationRecoveries {
+				truncRecoveries++
+				hist = appendAssistantText(hist, m)
+				notice := prompts.NoticeTruncatedText
+				if len(uses) > 0 {
+					notice = prompts.NoticeTruncatedTool
+				}
+				hist = append(hist, reminderMessage(prompts.Reminder(notice)))
+				continue
+			}
+			r.finish(EndProtocolError, truncationError(done.StopReason), hist, base)
 			return
 		case done.Stop == llm.StopEndTurn && len(uses) > 0:
 			r.finish(EndProtocolError, fmt.Errorf("模型同时给出结束信号与工具调用"), hist, base)
@@ -938,6 +950,30 @@ func appendAssistantText(hist []llm.Message, m *llm.Message) []llm.Message {
 		hist = append(hist, llm.Message{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText, Text: text}}})
 	}
 	return hist
+}
+
+func isLengthTruncation(reason string) bool {
+	switch reason {
+	case "length", "max_tokens", "max_output_tokens":
+		return true
+	}
+	return false
+}
+
+func truncationError(reason string) error {
+	switch reason {
+	case "length", "max_tokens", "max_output_tokens":
+		return fmt.Errorf("模型响应被截断（达到最大输出长度 %s，可调大 max_output_tokens 或拆分任务）", reason)
+	case "content_filter":
+		return fmt.Errorf("模型响应被截断（触发内容过滤）")
+	case "eof":
+		return fmt.Errorf("模型响应被截断（流提前断开，未收到结束信号）")
+	default:
+		if reason != "" {
+			return fmt.Errorf("模型响应被截断（%s）", reason)
+		}
+		return fmt.Errorf("模型响应被截断")
+	}
 }
 
 // summarizeArgs 参数摘要(压缩空白,截断)。

@@ -14,17 +14,19 @@ import (
 )
 
 type Provider struct {
-	baseURL string
-	apiKey  string
-	model   string
-	think   *llm.ThinkingOpts
+	baseURL   string
+	apiKey    string
+	model     string
+	maxTokens int
+	think     *llm.ThinkingOpts
 }
 
 func New(cfg *config.Config) *Provider {
 	p := &Provider{
-		baseURL: cfg.BaseURL,
-		apiKey:  cfg.APIKey,
-		model:   cfg.Model,
+		baseURL:   cfg.BaseURL,
+		apiKey:    cfg.APIKey,
+		model:     cfg.Model,
+		maxTokens: cfg.MaxOutputTokens,
 	}
 	if cfg.Thinking.Enabled && cfg.Thinking.BudgetTokens > 0 {
 		p.think = &llm.ThinkingOpts{BudgetTokens: cfg.Thinking.BudgetTokens}
@@ -67,15 +69,16 @@ type reasoningCfg struct {
 	Summary string `json:"summary"`
 }
 type request struct {
-	Model          string            `json:"model"`
-	Instructions   string            `json:"instructions,omitempty"`
-	Input          []json.RawMessage `json:"input"`
-	Stream         bool              `json:"stream"`
-	Store          bool              `json:"store"`
-	Reasoning      *reasoningCfg     `json:"reasoning,omitempty"`
-	Include        []string          `json:"include,omitempty"`
-	Tools          []wireTool        `json:"tools,omitempty"`
-	PromptCacheKey string            `json:"prompt_cache_key,omitempty"` // 会话 id,提高自动前缀缓存的命中路由
+	Model           string            `json:"model"`
+	Instructions    string            `json:"instructions,omitempty"`
+	Input           []json.RawMessage `json:"input"`
+	MaxOutputTokens int               `json:"max_output_tokens,omitempty"`
+	Stream          bool              `json:"stream"`
+	Store           bool              `json:"store"`
+	Reasoning       *reasoningCfg     `json:"reasoning,omitempty"`
+	Include         []string          `json:"include,omitempty"`
+	Tools           []wireTool        `json:"tools,omitempty"`
+	PromptCacheKey  string            `json:"prompt_cache_key,omitempty"` // 会话 id,提高自动前缀缓存的命中路由
 }
 
 // effort 折算:budget<4096→low、<16384→medium、其余 high(见 SPEC)。
@@ -228,8 +231,11 @@ type sseEvent struct {
 				CachedTokens uint64 `json:"cached_tokens"`
 			} `json:"input_tokens_details"`
 		} `json:"usage"`
-		Error  *respError        `json:"error"`
-		Output []json.RawMessage `json:"output"`
+		Error             *respError        `json:"error"`
+		Output            []json.RawMessage `json:"output"`
+		IncompleteDetails *struct {
+			Reason string `json:"reason"`
+		} `json:"incomplete_details"`
 	} `json:"response"`
 	// 顶层 error 事件
 	Err *respError `json:"error"`
@@ -258,13 +264,19 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		return nil, fmt.Errorf("历史为空")
 	}
 
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = p.maxTokens
+	}
+
 	body := request{
-		Model:          model,
-		Instructions:   req.System,
-		Input:          items,
-		Stream:         true,
-		Store:          false,
-		PromptCacheKey: req.CacheKey,
+		Model:           model,
+		Instructions:    req.System,
+		Input:           items,
+		MaxOutputTokens: maxTokens,
+		Stream:          true,
+		Store:           false,
+		PromptCacheKey:  req.CacheKey,
 	}
 	var tools []wireTool
 	for _, td := range req.Tools {
@@ -292,6 +304,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		streamErr := false                // 流内错误后不再发 Done(契约:Error 后仅关 channel)
 		itemToCall := map[string]string{} // item_id → call_id
 		var completed, truncated bool
+		var incompleteReason string
 
 		err := llm.HTTP{
 			URL:     p.baseURL + "/v1/responses",
@@ -360,6 +373,9 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 				// response.completed 不是显式结束(可携带工具调用);
 				// incomplete 才是服务商报告的截断,以 StopTruncated 归一化。
 				truncated = true
+				if ev.Response.IncompleteDetails != nil && ev.Response.IncompleteDetails.Reason != "" {
+					incompleteReason = ev.Response.IncompleteDetails.Reason
+				}
 			case "response.failed":
 				streamErr = true
 				e := ev.Response.Error
@@ -391,12 +407,20 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 			return
 		}
 		stop := llm.StopUnspecified
-		if truncated || !completed {
+		stopReason := ""
+		if truncated {
 			stop = llm.StopTruncated
+			stopReason = incompleteReason
+			if stopReason == "" {
+				stopReason = "incomplete"
+			}
+		} else if !completed {
+			stop = llm.StopTruncated
+			stopReason = "eof"
 		}
 		msg := agg.Message()
 		usage.ElapsedMS = time.Since(start).Milliseconds()
-		send(ch, llm.Event{Kind: llm.EventDone, Usage: usage, Message: &msg, Stop: stop})
+		send(ch, llm.Event{Kind: llm.EventDone, Usage: usage, Message: &msg, Stop: stop, StopReason: stopReason})
 	}()
 	return ch, nil
 }

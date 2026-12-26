@@ -523,3 +523,105 @@ func writeAskRule(t *testing.T, e *perm.Engine) {
 		t.Fatal(err)
 	}
 }
+
+func TestLengthTruncationAutoContinuesText(t *testing.T) {
+	tools := tool.NewRegistry(t.TempDir())
+	part1 := llm.Message{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "前半段"}}}
+	part2 := llm.Message{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "后半段"}}}
+	fp := &fakeProvider{rounds: [][]llm.Event{
+		{{Kind: llm.EventDone, Message: &part1, Stop: llm.StopTruncated, StopReason: "length"}},
+		{{Kind: llm.EventDone, Message: &part2, Stop: llm.StopEndTurn, StopReason: "stop"}},
+	}}
+	done := lastEvent(t, New(fp, tools, nil).Run(context.Background(), userMsg("写长文"), RunOpts{}))
+	if done.End != EndDone || done.Err != nil {
+		t.Fatalf("长度截断应自动续写并完成: %+v", done)
+	}
+	if fp.idx != 2 {
+		t.Fatalf("应发出 2 次请求: %d", fp.idx)
+	}
+	lastMsg := fp.lastReq.History[len(fp.lastReq.History)-1]
+	if lastMsg.Role != llm.RoleUser || !strings.Contains(lastMsg.Text(), "truncated") {
+		t.Fatalf("续写请求末条应包含截断续写提示: %+v", lastMsg)
+	}
+}
+
+func TestLengthTruncationRetriesToolWithoutDispatch(t *testing.T) {
+	cwd := t.TempDir()
+	tools, err := tool.Builtin(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	truncMsg := llm.Message{Role: llm.RoleAssistant, Blocks: []llm.Block{
+		{Kind: llm.BlockText, Text: "准备写文件"},
+		useBlock("w1", "write", `{"path":"bad.txt","content":"truncated`),
+	}}
+	okMsg := llm.Message{Role: llm.RoleAssistant, Blocks: []llm.Block{
+		useBlock("w2", "write", `{"path":"good.txt","content":"ok"}`),
+	}}
+	finalMsg := llm.Message{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "完成"}}}
+	fp := &fakeProvider{rounds: [][]llm.Event{
+		{{Kind: llm.EventDone, Message: &truncMsg, Stop: llm.StopTruncated, StopReason: "length"}},
+		{{Kind: llm.EventDone, Message: &okMsg, Stop: llm.StopToolUse, StopReason: "tool_calls"}},
+		{{Kind: llm.EventDone, Message: &finalMsg, Stop: llm.StopEndTurn, StopReason: "stop"}},
+	}}
+	done := lastEvent(t, New(fp, tools, nil).Run(context.Background(), userMsg("写文件"), RunOpts{Mode: perm.ModeYolo}))
+	if done.End != EndDone || done.Err != nil {
+		t.Fatalf("工具截断后拆分重试应完成: %+v", done)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "bad.txt")); err == nil {
+		t.Fatal("被截断的 tool_use 不应执行")
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "good.txt")); err != nil {
+		t.Fatalf("重试后的工具应正常写入 good.txt: %v", err)
+	}
+}
+
+func TestLengthTruncationStopsAfterLimit(t *testing.T) {
+	tools := tool.NewRegistry(t.TempDir())
+	part := llm.Message{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "半"}}}
+	fp := &fakeProvider{rounds: [][]llm.Event{
+		{{Kind: llm.EventDone, Message: &part, Stop: llm.StopTruncated, StopReason: "length"}},
+		{{Kind: llm.EventDone, Message: &part, Stop: llm.StopTruncated, StopReason: "length"}},
+		{{Kind: llm.EventDone, Message: &part, Stop: llm.StopTruncated, StopReason: "length"}},
+		{{Kind: llm.EventDone, Message: &part, Stop: llm.StopTruncated, StopReason: "length"}},
+	}}
+	done := lastEvent(t, New(fp, tools, nil).Run(context.Background(), userMsg("一直截断"), RunOpts{}))
+	if done.End != EndProtocolError || done.Err == nil || !strings.Contains(done.Err.Error(), "length") {
+		t.Fatalf("超过最大续写次数应返回带 length 的协议错误: %+v", done)
+	}
+	if fp.idx != 4 {
+		t.Fatalf("应共请求 4 次(首轮+3次续写): %d", fp.idx)
+	}
+}
+
+func TestEOFTruncationNeverRetries(t *testing.T) {
+	tools := tool.NewRegistry(t.TempDir())
+	part := llm.Message{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "半"}}}
+	fp := &fakeProvider{rounds: [][]llm.Event{
+		{{Kind: llm.EventDone, Message: &part, Stop: llm.StopTruncated, StopReason: "eof"}},
+	}}
+	done := lastEvent(t, New(fp, tools, nil).Run(context.Background(), userMsg("断流"), RunOpts{}))
+	if done.End != EndProtocolError || done.Err == nil || !strings.Contains(done.Err.Error(), "流提前断开") {
+		t.Fatalf("eof 断流应直接报协议错误且提示断流: %+v", done)
+	}
+	if fp.idx != 1 {
+		t.Fatalf("eof 不应自动续写: %d", fp.idx)
+	}
+}
+
+func TestModelRequestPopulatesMaxTokens(t *testing.T) {
+	tools := tool.NewRegistry(t.TempDir())
+	okMsg := llm.Message{Role: llm.RoleAssistant, Blocks: []llm.Block{{Kind: llm.BlockText, Text: "好"}}}
+	fp := &fakeProvider{rounds: [][]llm.Event{
+		{{Kind: llm.EventDone, Message: &okMsg, Stop: llm.StopEndTurn}},
+	}}
+	a := New(fp, tools, nil)
+	a.EnableCompaction(CompactConfig{Model: "deepseek-flash"})
+	done := lastEvent(t, a.Run(context.Background(), userMsg("你好"), RunOpts{}))
+	if done.End != EndDone {
+		t.Fatalf("应正常完成: %+v", done)
+	}
+	if fp.idx != 1 || fp.lastReq.MaxTokens != 32_000 {
+		t.Fatalf("deepseek-flash 应自动填充默认 MaxTokens=32000: idx=%d max=%d", fp.idx, fp.lastReq.MaxTokens)
+	}
+}

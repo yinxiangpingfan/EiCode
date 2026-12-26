@@ -15,18 +15,20 @@ import (
 )
 
 type Provider struct {
-	baseURL  string
-	apiKey   string
-	model    string
-	deepseek bool // base_url 指向 DeepSeek:工具轮 assistant 消息需 reasoning_content 字段
+	baseURL   string
+	apiKey    string
+	model     string
+	maxTokens int
+	deepseek  bool // base_url 指向 DeepSeek:工具轮 assistant 消息需 reasoning_content 字段
 }
 
 func New(cfg *config.Config) *Provider {
 	return &Provider{
-		baseURL:  cfg.BaseURL,
-		apiKey:   cfg.APIKey,
-		model:    cfg.Model,
-		deepseek: strings.Contains(strings.ToLower(cfg.BaseURL), "deepseek"),
+		baseURL:   cfg.BaseURL,
+		apiKey:    cfg.APIKey,
+		model:     cfg.Model,
+		maxTokens: cfg.MaxOutputTokens,
+		deepseek:  strings.Contains(strings.ToLower(cfg.BaseURL), "deepseek"),
 	}
 }
 
@@ -67,6 +69,7 @@ type streamOpts struct {
 type request struct {
 	Model          string      `json:"model"`
 	Messages       []wireMsg   `json:"messages"`
+	MaxTokens      int         `json:"max_tokens,omitempty"`
 	Stream         bool        `json:"stream"`
 	StreamOptions  *streamOpts `json:"stream_options,omitempty"`
 	Tools          []wireTool  `json:"tools,omitempty"`
@@ -202,9 +205,15 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		tools = append(tools, t)
 	}
 
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = p.maxTokens
+	}
+
 	body := request{
 		Model:          model,
 		Messages:       msgs,
+		MaxTokens:      maxTokens,
 		Stream:         true,
 		StreamOptions:  &streamOpts{IncludeUsage: true},
 		Tools:          tools,
@@ -299,12 +308,14 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 			return
 		}
 		stop := mapFinishReason(finish)
+		stopReason := finish
 		if finish == "" && !sawDone {
 			stop = llm.StopTruncated
+			stopReason = "eof"
 		}
 		msg := agg.Message()
 		usage.ElapsedMS = time.Since(start).Milliseconds()
-		send(ch, llm.Event{Kind: llm.EventDone, Usage: usage, Message: &msg, Stop: stop})
+		send(ch, llm.Event{Kind: llm.EventDone, Usage: usage, Message: &msg, Stop: stop, StopReason: stopReason})
 	}()
 	return ch, nil
 }

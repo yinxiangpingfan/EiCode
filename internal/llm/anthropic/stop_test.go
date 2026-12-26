@@ -34,6 +34,29 @@ func TestStopReasonNormalization(t *testing.T) {
 		if got := evs[len(evs)-1].Stop; got != want {
 			t.Fatalf("%s: 期望 %v 得到 %v", reason, want, got)
 		}
+		if got := evs[len(evs)-1].StopReason; got != reason {
+			t.Fatalf("%s: StopReason 期望 %q 得到 %q", reason, reason, got)
+		}
+	}
+}
+
+func TestMaxTokensOverride(t *testing.T) {
+	var gotBody map[string]any
+	srv := sseServer(t, func(r *http.Request) (int, string) {
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &gotBody)
+		return 200, "data: {\"type\":\"message_stop\"}\n\n"
+	})
+	c := cfg(srv.URL)
+	c.MaxOutputTokens = 32000
+	ch, err := New(c).Stream(context.Background(), llm.Request{History: history()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range ch {
+	}
+	if gotBody["max_tokens"] != float64(32000) {
+		t.Fatalf("应使用配置的 max_output_tokens=32000: %v", gotBody["max_tokens"])
 	}
 }
 

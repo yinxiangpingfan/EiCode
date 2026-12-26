@@ -17,17 +17,19 @@ import (
 const apiVersion = "2023-06-01"
 
 type Provider struct {
-	baseURL string
-	apiKey  string
-	model   string
-	think   *llm.ThinkingOpts
+	baseURL   string
+	apiKey    string
+	model     string
+	maxTokens int
+	think     *llm.ThinkingOpts
 }
 
 func New(cfg *config.Config) *Provider {
 	p := &Provider{
-		baseURL: cfg.BaseURL,
-		apiKey:  cfg.APIKey,
-		model:   cfg.Model,
+		baseURL:   cfg.BaseURL,
+		apiKey:    cfg.APIKey,
+		model:     cfg.Model,
+		maxTokens: cfg.MaxOutputTokens,
 	}
 	if cfg.Thinking.Enabled && cfg.Thinking.BudgetTokens > 0 {
 		p.think = &llm.ThinkingOpts{BudgetTokens: cfg.Thinking.BudgetTokens}
@@ -178,12 +180,21 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		think = p.think
 	}
 
+	explicitMax := req.MaxTokens
+	if explicitMax <= 0 {
+		explicitMax = p.maxTokens
+	}
 	maxTokens := uint(8192)
+	if explicitMax > 0 {
+		maxTokens = uint(explicitMax)
+	}
 	var tc *thinkingCfg
 	if think != nil {
 		tc = &thinkingCfg{Type: "enabled", BudgetTokens: think.BudgetTokens}
 		// 约束:max_tokens 必须大于 budget_tokens
-		maxTokens = think.BudgetTokens + 8192
+		if explicitMax <= 0 || maxTokens <= think.BudgetTokens {
+			maxTokens = think.BudgetTokens + 8192
+		}
 	}
 
 	// 全量历史(思考块按三段式政策回传,不再统一剔除);会话级前缀紧跟 <env> 之后。
@@ -228,6 +239,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		idxTool := map[int]string{} // content_block index → tool_use id
 		streamErr := false          // 流内错误后不再发 Done(契约:Error 后仅关 channel)
 		stop := llm.StopUnspecified
+		stopReason := ""
 		completed := false
 
 		err := llm.HTTP{
@@ -285,6 +297,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 					outTok = ev.Usage.OutputTokens // 最终 usage 以 message_delta 为准
 				}
 				if ev.Delta.StopReason != "" {
+					stopReason = ev.Delta.StopReason
 					stop = mapStopReason(ev.Delta.StopReason)
 				}
 			case "message_stop":
@@ -307,6 +320,9 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 		}
 		if !completed {
 			stop = llm.StopTruncated
+			if stopReason == "" {
+				stopReason = "eof"
+			}
 		}
 		msg := agg.Message()
 		send(ch, llm.Event{
@@ -319,8 +335,9 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (<-chan llm.Even
 				CacheWriteTokens: cacheWriteTok,
 				ElapsedMS:        time.Since(start).Milliseconds(),
 			},
-			Message: &msg,
-			Stop:    stop,
+			Message:    &msg,
+			Stop:       stop,
+			StopReason: stopReason,
 		})
 	}()
 	return ch, nil

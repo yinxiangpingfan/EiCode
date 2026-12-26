@@ -60,7 +60,45 @@ func TestFinishReasonNormalization(t *testing.T) {
 		if last.Stop != want {
 			t.Fatalf("%s: 期望 %v 得到 %v", reason, want, last.Stop)
 		}
+		if last.StopReason != reason {
+			t.Fatalf("%s: StopReason 期望 %q 得到 %q", reason, reason, last.StopReason)
+		}
 		srv.Close()
+	}
+}
+
+func TestMaxTokensPassed(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &gotBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: [DONE]\n\n")
+		w.(http.Flusher).Flush()
+	}))
+	defer srv.Close()
+
+	cfg := chatCfg(srv.URL)
+	cfg.MaxOutputTokens = 16384
+	ch, err := New(cfg).Stream(context.Background(), llm.Request{History: chatHistory()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range ch {
+	}
+	if gotBody["max_tokens"] != float64(16384) {
+		t.Fatalf("cfg max_tokens 应为 16384: %v", gotBody["max_tokens"])
+	}
+
+	gotBody = nil
+	ch, err = New(cfg).Stream(context.Background(), llm.Request{History: chatHistory(), MaxTokens: 32000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range ch {
+	}
+	if gotBody["max_tokens"] != float64(32000) {
+		t.Fatalf("req.MaxTokens 应优先于 cfg: %v", gotBody["max_tokens"])
 	}
 }
 

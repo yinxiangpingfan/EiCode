@@ -69,10 +69,45 @@ func TestIncompleteIsTruncated(t *testing.T) {
 	for ev := range ch {
 		last = ev
 	}
-	if last.Kind != llm.EventDone || last.Stop != llm.StopTruncated {
-		t.Fatalf("应交付截断信号: %+v", last)
+	if last.Kind != llm.EventDone || last.Stop != llm.StopTruncated || last.StopReason != "max_output_tokens" {
+		t.Fatalf("应交付截断信号与原因: %+v", last)
 	}
 	if last.Message == nil || last.Message.Text() != "半段" {
 		t.Fatalf("应保留部分消息: %+v", last.Message)
+	}
+}
+
+func TestMaxOutputTokensPassed(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &gotBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n")
+		w.(http.Flusher).Flush()
+	}))
+	defer srv.Close()
+
+	cfg := respCfg(srv.URL)
+	cfg.MaxOutputTokens = 24000
+	ch, err := New(cfg).Stream(context.Background(), llm.Request{History: respHistory()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range ch {
+	}
+	if gotBody["max_output_tokens"] != float64(24000) {
+		t.Fatalf("cfg max_output_tokens 应为 24000: %v", gotBody["max_output_tokens"])
+	}
+
+	gotBody = nil
+	ch, err = New(cfg).Stream(context.Background(), llm.Request{History: respHistory(), MaxTokens: 32000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range ch {
+	}
+	if gotBody["max_output_tokens"] != float64(32000) {
+		t.Fatalf("req.MaxTokens 应优先于 cfg: %v", gotBody["max_output_tokens"])
 	}
 }

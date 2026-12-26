@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"eicode/internal/compact"
 	"eicode/internal/llm"
 	"eicode/internal/perm"
 	"eicode/internal/prompts"
@@ -90,6 +91,13 @@ func (r *runner) modelRequest(view []llm.Message, final bool) llm.Request {
 	r.skillRequest(&req, final)
 	if !final {
 		r.addDelegation(&req)
+	}
+	if r.a.cmp != nil {
+		if req.Model != "" {
+			req.MaxTokens = compact.LimitsFor(req.Model, 0, 0).MaxOutput
+		} else {
+			req.MaxTokens = r.a.cmp.co.Limits().MaxOutput
+		}
 	}
 	return req
 }

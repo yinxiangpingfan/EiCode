@@ -90,6 +90,12 @@ func GitStatus(repo bool, branch, head string, dirty int) string {
 // NoticeWrapUp 预算收尾指令(触顶前最后一次请求,替代拼入 System 的旧做法)。
 const NoticeWrapUp = `The per-request model call limit has been reached. Do not call any more tools. Summarize now in plain text: what has been completed, what remains unfinished, and what you would do next.`
 
+// NoticeTruncatedText 正文因达到最大输出长度被截断时的续写指令。
+const NoticeTruncatedText = `Your previous response was truncated due to reaching the output token limit. Continue directly from where you stopped without repeating what was already output.`
+
+// NoticeTruncatedTool 工具调用因达到最大输出长度被截断时的拆分重试指令。
+const NoticeTruncatedTool = `Your previous response was truncated due to reaching the output token limit, so the incomplete tool call(s) were NOT executed. Break the work into smaller steps (for example, write one file or smaller chunks at a time) and continue.`
+
 // PlanReminder 按 Plan 模式内的用户轮次选择完整/精简提醒。
 // turn 从 1 起:第 1 轮完整,此后每第 5 轮(6、11…)重复完整,其余精简。
 func PlanReminder(turn int) string {
